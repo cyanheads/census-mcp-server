@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-01
+
+Query and rank intersecting Census geographies, select multiple values per query predicate, and retrieve the known codes from a mixed variable lookup.
+
 ## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-11-26
 
 A limit above a tool's cap is served at the cap with a notice, full GEOIDs and dec/pl 2000 whole-number tracts reach their rows, cbp NAICS sector ranges are named when a two-digit code returns nothing, and the tools accept dataset_id, place_name, keyword, and the resolver's field names as input aliases.

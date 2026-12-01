@@ -7198,6 +7198,19 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     expect(sent()).toEqual([]);
   });
 
+  it('offers per-state queries for cross-state GEOIDs with a predicate list', async () => {
+    const result = await query('county', '53033,06037', {
+      parent_fips: '*',
+      predicates: { GEO_ID: ['0500000US53033', '0500000US06037'] },
+    });
+
+    expect(errorOf(result).data).toMatchObject({ reason: 'parent_required' });
+    expect(hintOf(result)).toContain('make one call per state');
+    expect(hintOf(result)).not.toContain('census_compare_geographies');
+    expect(recoveryShown(result)).toBe(hintOf(result));
+    expect(sent()).toEqual([]);
+  });
+
   it.each([
     [
       'county',

@@ -807,7 +807,11 @@ export const censusQueryData = tool('census_query_data', {
       // GEOIDs that name several codes for a missing parent leave it unread, and no one value of
       // the input fits them all.
       const canCompare =
-        check.wildcardRelaxes && missing.length === 1 && unaccepted.length === 0 && !tractFips;
+        check.wildcardRelaxes &&
+        missing.length === 1 &&
+        unaccepted.length === 0 &&
+        !tractFips &&
+        listedPredicates.length === 0;
       const disagreement = describeGeoidDisagreements(reading.disagreements, missing, canCompare);
       throw ctx.fail(
         'parent_required',

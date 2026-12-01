@@ -7,12 +7,19 @@
 import { McpError, serviceUnavailable, unauthorized } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import { getDiscoveryConfig, getServerConfig } from '@/config/server-config.js';
+import {
+  canonicalGeoid,
+  geoidLayout,
+  listedForm,
+  shortGeoidWidth,
+} from '@/mcp-server/tools/geoid-layout.js';
 import type { CensusGroup } from '@/services/variable-cache/types.js';
 import {
   DATASET_AVAILABLE_YEARS,
   describeSiblingHolders,
   getVariableCacheService,
   isAcsDataset,
+  knownAppliedFilterDefaults,
 } from '@/services/variable-cache/variable-cache-service.js';
 import {
   type CensusRequestContext as Context,
@@ -41,6 +48,28 @@ const CENSUS_API_BASE = 'https://api.census.gov/data';
 
 /** The Census API rejects a request whose `get=` list names more than this many columns. */
 const GET_COLUMN_LIMIT = 50;
+
+/**
+ * Local code widths for compound collection GEOIDs outside the ordinary geography_fips layouts.
+ * Keys are Census summary levels, which can contain letters (e.g. 06V for an estate).
+ */
+const COLLECTION_CODE_WIDTHS = new Map([
+  ['06V', 5], // Estate
+  ['170', 5], // Consolidated city
+  ['251', 3], // Tribal subdivision
+  ['256', 6], // Tribal census tract
+  ['258', 1], // Tribal block group
+  ['420', 5], // Urban area within state
+  ['610', 3], // Upper state legislative district
+  ['620', 3], // Lower state legislative district
+  ['700', 6], // Voting district
+  ['795', 5], // Public use microdata area
+  ['871', 5], // ZCTA (or part) within state
+  ['904', 3], // Planning region within state
+  ['950', 5], // Elementary school district
+  ['960', 5], // Secondary school district
+  ['980', 5], // Administrative school district
+]);
 
 /** Longest one data-endpoint attempt may run, response body included. */
 const DATA_ATTEMPT_TIMEOUT_MS = 15_000;
@@ -91,16 +120,18 @@ export function normalizeVariableCodes(codes: readonly string[]): string[] {
  * `*`, while a blank is what a form-based client sends for a field it left empty — and "blank is
  * treated as omitted" is the rule the scope inputs already follow.
  *
- * `*` stays. A per-category breakdown of one geography is a real query, so its dimensions are
- * returned as `wildcards` for the rows to be labelled with the category each one is.
+ * `*` stays and a list remains a list. Query input validation has already rejected blank or
+ * wildcard list elements.
  */
-export function normalizePredicates(input: Record<string, string> | undefined): {
-  predicates: Record<string, string>;
+export function normalizePredicates(
+  input: Readonly<Record<string, string | readonly string[]>> | undefined,
+): {
+  predicates: Record<string, string | string[]>;
   wildcards: string[];
 } {
-  const predicates: Record<string, string> = {};
+  const predicates: Record<string, string | string[]> = Object.create(null);
   for (const [key, value] of Object.entries(input ?? {})) {
-    const trimmed = value.trim();
+    const trimmed = typeof value === 'string' ? value.trim() : value.map((code) => code.trim());
     if (trimmed) predicates[key.trim().toUpperCase()] = trimmed;
   }
   return {
@@ -513,28 +544,26 @@ function judgeEntry(
   // concrete FIPS target, every required parent must be supplied.
   const cutoff = level.optionalWithWCFor ? required.indexOf(level.optionalWithWCFor) : -1;
   const underWildcard = cutoff >= 0 ? required.slice(0, cutoff) : required;
-  const effective = call.geographyFips === '*' ? underWildcard : required;
+  const wildcardTarget = call.geographyFips === '*';
+  const effective = wildcardTarget ? underWildcard : required;
 
-  // A `*` parent stands in for every code only where the entry lists that parent under
-  // `wildcard`; the Census API answers any other with a 400 ("wildcard not allowed for 'state'
-  // in geography hierarchy"). Under a concrete tract it refuses `county:*` whatever the list says
-  // ("wildcard mismatch"), since a tract code is unique only inside its county — including the
-  // tract a single block group still has to add, so one retry names both. Either way the parent
-  // needs a concrete code, so it counts as one still to add.
+  // A concrete target needs concrete parents, even where the hierarchy permits wildcard listings.
+  // A concrete tract scope also needs a concrete county when the target itself is a wildcard.
   const wildcards = level.wildcard ?? [];
-  const starRefused = (name: string, mandatory: string[]) =>
-    (name === 'state' && call.parentFips === '*' && !wildcards.includes('state')) ||
+  const starRefused = (name: string, mandatory: string[], wildcard: boolean) =>
+    (name === 'state' && call.parentFips === '*' && (!wildcard || !wildcards.includes('state'))) ||
     (name === 'county' &&
       call.countyFips === '*' &&
-      (!wildcards.includes('county') ||
+      (!wildcard ||
+        !wildcards.includes('county') ||
         (required.includes('tract') &&
           (call.tractFips !== undefined || mandatory.includes('tract')))));
-  const lacking = (mandatory: string[]) => (name: string) =>
-    starRefused(name, mandatory) ||
+  const lacking = (mandatory: string[], wildcard: boolean) => (name: string) =>
+    starRefused(name, mandatory, wildcard) ||
     (mandatory.includes(name) && !call.supplied.some((parent) => parent === name));
 
-  const missing = required.filter(lacking(effective));
-  const missingUnderWildcard = required.filter(lacking(underWildcard));
+  const missing = required.filter(lacking(effective, wildcardTarget));
+  const missingUnderWildcard = required.filter(lacking(underWildcard, true));
   // The mirror of the missing-parent case: a parent the level never names produces an
   // `in=` clause the Census API answers with an opaque 400. Acceptance is a property of
   // the level, so it is checked against the full `requires` list rather than `effective` —
@@ -545,8 +574,7 @@ function judgeEntry(
   if (missing.length > 0) {
     // A concrete target can demand parents (e.g. block group needs its tract) that a `*`
     // target would not — worth telling the caller, since `*` is an input they control.
-    const wildcardRelaxes =
-      call.geographyFips !== '*' && missingUnderWildcard.length < missing.length;
+    const wildcardRelaxes = !wildcardTarget && missingUnderWildcard.length < missing.length;
     // A parent to drop rides along, so one retry satisfies the entry rather than meeting
     // `parent_not_accepted` once the additions are in.
     return {
@@ -620,6 +648,8 @@ export class CensusApiService {
     params: QueryColumns & {
       geographyLevel: string;
       geographyFips: string;
+      /** An alternate collection scope that replaces the ordinary for/in clauses. */
+      ucgid?: string;
       /** State FIPS code — required for sub-state geography levels. */
       parentFips?: string;
       /** County FIPS code — required when querying tracts or block groups within a specific county. */
@@ -631,10 +661,10 @@ export class CensusApiService {
       tractFips?: string;
       /**
        * Dataset-specific filter values sent as extra query parameters, keyed by variable code
-       * (e.g. `{ NAICS2017: '5112' }`). Omitting one the dataset requires is not an error
-       * upstream — the API returns the aggregate across that dimension instead.
+       * (e.g. `{ NAICS2017: '5112' }`). Repeated values become separate parameters. An omitted
+       * dimension can apply an upstream default, which varies by dataset and vintage.
        */
-      predicates?: Record<string, string>;
+      predicates?: Readonly<Record<string, string | readonly string[]>>;
       dataset: string;
       year: number;
     },
@@ -650,7 +680,8 @@ export class CensusApiService {
      * rows come back; the label column of each wildcarded dimension, whose code the API already
      * echoes; each measure's flag column; and `group(<ID>)` for a table requested whole.
      */
-    const varList = getColumnsFor(params).join(',');
+    const columns = getColumnsFor(params);
+    const varList = columns.join(',');
     const forClause = `${params.geographyLevel}:${params.geographyFips}`;
 
     // Build compound in= clause, outermost scope first: state, then county, then tract.
@@ -664,10 +695,17 @@ export class CensusApiService {
 
     const predicateKeys = Object.keys(params.predicates ?? {});
     const predicateClause = Object.entries(params.predicates ?? {})
-      .map(([key, value]) => `&${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+      .flatMap(([key, value]) =>
+        (typeof value === 'string' ? [value] : value).map(
+          (code) => `&${encodeURIComponent(key)}=${encodeURIComponent(code)}`,
+        ),
+      )
       .join('');
 
-    const url = `${CENSUS_API_BASE}/${params.year}/${params.dataset}?get=${encodeURIComponent(varList)}&for=${encodeURIComponent(forClause)}${inClause}${predicateClause}&key=${censusApiKey}`;
+    const geographyClause = params.ucgid
+      ? `&ucgid=${encodeURIComponent(params.ucgid)}`
+      : `&for=${encodeURIComponent(forClause)}${inClause}`;
+    const url = `${CENSUS_API_BASE}/${params.year}/${params.dataset}?get=${encodeURIComponent(varList)}${geographyClause}${predicateClause}&key=${censusApiKey}`;
 
     ctx.log.debug('Census API query', {
       dataset: params.dataset,
@@ -712,7 +750,7 @@ export class CensusApiService {
       throw await this.pointAtSibling(error, params, ctx);
     });
 
-    return this.parseResponse(raw, params, ctx);
+    return this.parseResponse(raw, params, columns, ctx);
   }
 
   /**
@@ -802,7 +840,10 @@ export class CensusApiService {
     if (params.countyFips) supplied.push('county');
     if (params.tractFips) supplied.push('tract');
 
-    const verdicts = entries.map((entry) => judgeEntry(entry, { ...params, supplied }));
+    const geographyFips = params.geographyFips.trim();
+    const verdicts = entries.map((entry) =>
+      judgeEntry(entry, { ...params, geographyFips, supplied }),
+    );
     const accepting = verdicts.find((verdict) => verdict.check.status === 'ok');
     if (accepting) return accepting.check;
 
@@ -811,7 +852,7 @@ export class CensusApiService {
     const rank = (verdict: EntryVerdict) => [
       reachable(verdict.missing)
         ? 0
-        : params.geographyFips !== '*' && reachable(verdict.missingUnderWildcard)
+        : geographyFips !== '*' && reachable(verdict.missingUnderWildcard)
           ? 1
           : 2,
       verdict.missing.length + verdict.unaccepted.length,
@@ -1036,6 +1077,7 @@ export class CensusApiService {
   private parseResponse(
     raw: CensusRawResponse,
     params: Parameters<CensusApiService['queryData']>[0],
+    columns: string[],
     ctx: Context,
   ): CensusDataRow[] {
     if (raw.length < 1) return [];
@@ -1050,6 +1092,9 @@ export class CensusApiService {
     // checkGeography does rather than requiring the caller's exact spelling.
     const geoTarget = params.geographyLevel.trim().toLowerCase();
     const geoIdx = headers.findIndex((h) => h.toLowerCase() === geoTarget);
+    const ucgidIdx = params.ucgid ? headers.indexOf('ucgid') : -1;
+    const localWidth = geoidLayout(geoTarget)?.codeWidth;
+    const shortWidth = shortGeoidWidth(geoTarget, params);
 
     // The Census API appends one column per geography level in the resolved hierarchy —
     // a county query returns state + county, a tract query state + county + tract. It also
@@ -1058,7 +1103,7 @@ export class CensusApiService {
     // excluded, what remains is the geography hierarchy, and concatenating it in order composes
     // the full GEOID.
     const nonGeoColumns = new Set([
-      ...getColumnsFor(params),
+      ...columns,
       ...(params.group?.columns ?? []),
       ...Object.keys(params.predicates ?? {}),
     ]);
@@ -1080,6 +1125,12 @@ export class CensusApiService {
     const appliedFilterIdxs = Object.entries(defaultLabelColumns)
       .map(([code, column]) => [code, headers.indexOf(column)] as const)
       .filter(([, idx]) => idx >= 0);
+    const knownDefaults = knownAppliedFilterDefaults(
+      params.dataset,
+      params.year,
+      columns,
+      params.predicates,
+    );
     // A wildcarded dimension labels its rows the way a record dimension does: its code arrives as
     // the predicate echo, its label from the dimension's own label column when that was requested.
     const recordIdxs = [
@@ -1103,8 +1154,29 @@ export class CensusApiService {
     for (let i = 1; i < raw.length; i++) {
       const row = raw[i] as string[];
       const geographyName = nameIdx >= 0 ? (row[nameIdx] ?? '') : '';
-      const geographyFips = geoIdx >= 0 ? (row[geoIdx] ?? '') : '';
-      const geographyGeoid = geoColumnIdxs.map((idx) => row[idx] ?? '').join('') || geographyFips;
+      let geographyFips = geoIdx >= 0 ? (row[geoIdx] ?? '') : '';
+      let geographyGeoid = geoColumnIdxs.map((idx) => row[idx] ?? '').join('') || geographyFips;
+      if (params.ucgid) {
+        // The predicate is echoed even when GEO_ID wasn't requested. Its variant may differ
+        // from the child's selector, and the suffix is the row's own unprefixed GEOID.
+        const [, summary, id] =
+          row[ucgidIdx]?.match(/^([A-Z0-9]{3})[A-Z0-9]{4}US([A-Z0-9]*)$/) ?? [];
+        if (summary === undefined || id === undefined) {
+          throw serviceUnavailable(
+            'Census API collection response is missing a fully qualified ucgid.',
+            {
+              reason: 'upstream_error',
+            },
+          );
+        }
+        geographyGeoid = summary === '010' ? '1' : id;
+        const width =
+          geoTarget === 'tract' && id.length === shortWidth
+            ? 4
+            : (localWidth ?? COLLECTION_CODE_WIDTHS.get(summary));
+        geographyFips =
+          width === undefined ? geographyGeoid : listedForm(geoTarget, id.slice(-width), params);
+      }
 
       const variables: Record<string, CensusVariableValue> = {};
       const rawValues = new Map<string, string | null>();
@@ -1134,7 +1206,7 @@ export class CensusApiService {
         }
       }
 
-      const appliedFilters: Record<string, string> = {};
+      const appliedFilters = { ...knownDefaults };
       for (const [code, idx] of appliedFilterIdxs) {
         const label = row[idx];
         if (label) appliedFilters[code] = label;
@@ -1149,7 +1221,7 @@ export class CensusApiService {
       rows.push({
         geographyName,
         geographyFips,
-        geographyGeoid,
+        geographyGeoid: canonicalGeoid(geoTarget, geographyGeoid, params),
         variables,
         ...(Object.keys(appliedFilters).length > 0 && { appliedFilters }),
         ...(Object.keys(record).length > 0 && { record }),

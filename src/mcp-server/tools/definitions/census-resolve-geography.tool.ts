@@ -4,7 +4,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { CONNECTICUT } from '@/mcp-server/tools/boundary-vintage.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
 import { getGeographyService } from '@/services/geography/geography-service.js';
@@ -165,6 +165,13 @@ export const censusResolveGeography = tool('census_resolve_geography', {
 
   errors: [
     {
+      reason: 'name_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The place name is empty or contains only whitespace.',
+      recovery:
+        'Provide a city, county, state, or street address, such as "King County, WA" or "Washington".',
+    },
+    {
       reason: 'no_match',
       code: JsonRpcErrorCode.NotFound,
       when: 'Place name not recognized at any geography level tried for it.',
@@ -209,11 +216,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
 
   async handler(input, ctx) {
     if (!input.name.trim()) {
-      throw validationError('Place name is required.', {
-        recovery: {
-          hint: 'Provide a city, county, state, or street address, such as "King County, WA" or "Washington".',
-        },
-      });
+      throw ctx.fail('name_required', 'Place name is required.');
     }
 
     ctx.log.info('Resolving geography', {

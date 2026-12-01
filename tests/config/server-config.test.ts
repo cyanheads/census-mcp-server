@@ -14,6 +14,8 @@ const loadConfig = async () => {
   return await import('@/config/server-config.js');
 };
 
+const defaultSwitches = { partialVariableLookup: true, shortTractFips: true, predicateLists: true };
+
 beforeEach(() => {
   vi.stubEnv('CENSUS_DEFAULT_YEAR', undefined);
   vi.stubEnv('CENSUS_VARIABLE_CACHE_TTL_HOURS', undefined);
@@ -33,6 +35,7 @@ describe('getServerConfig', () => {
       censusApiKey: 'abc123',
       variableCacheTtlHours: 24,
       clampLimits: true,
+      ...defaultSwitches,
     });
   });
 
@@ -89,8 +92,13 @@ describe('CENSUS_DEFAULT_YEAR', () => {
       censusApiKey: 'abc123',
       variableCacheTtlHours: 24,
       clampLimits: true,
+      ...defaultSwitches,
     });
-    expect(getDiscoveryConfig()).toStrictEqual({ variableCacheTtlHours: 24, clampLimits: true });
+    expect(getDiscoveryConfig()).toStrictEqual({
+      variableCacheTtlHours: 24,
+      clampLimits: true,
+      ...defaultSwitches,
+    });
   });
 });
 
@@ -136,7 +144,11 @@ describe('activeDiscoveryConfig', () => {
     vi.stubEnv('CENSUS_VARIABLE_CACHE_TTL_HOURS', 'abc');
     const { activeDiscoveryConfig } = await loadConfig();
 
-    expect(activeDiscoveryConfig()).toStrictEqual({ variableCacheTtlHours: 24, clampLimits: true });
+    expect(activeDiscoveryConfig()).toStrictEqual({
+      variableCacheTtlHours: 24,
+      clampLimits: true,
+      ...defaultSwitches,
+    });
   });
 
   it('reads what getServerConfig parsed', async () => {

@@ -22,12 +22,27 @@ const DiscoveryConfigSchema = z.object({
     .describe(
       'Serves a limit above the cap of census_query_data, census_compare_geographies, census_search_variables, or census_list_predicate_values at the cap, with a notice saying so, instead of rejecting it. False advertises and enforces each cap as the schema maximum.',
     ),
+  partialVariableLookup: z
+    .stringbool()
+    .default(true)
+    .describe('Return found metadata alongside missing codes in mixed variable lookups.'),
+  shortTractFips: z
+    .stringbool()
+    .default(true)
+    .describe('Accept four-digit whole-number tract parent codes.'),
+  predicateLists: z
+    .stringbool()
+    .default(true)
+    .describe('Accept repeated values for a query predicate.'),
 });
 
 /** The variable each discovery field is read from, shared by both configs. */
 const DISCOVERY_ENV = {
   variableCacheTtlHours: 'CENSUS_VARIABLE_CACHE_TTL_HOURS',
   clampLimits: 'CENSUS_CLAMP_LIMITS',
+  partialVariableLookup: 'CENSUS_PARTIAL_VARIABLE_LOOKUP',
+  shortTractFips: 'CENSUS_SHORT_TRACT_FIPS',
+  predicateLists: 'CENSUS_PREDICATE_LISTS',
 } as const;
 
 export type DiscoveryConfig = z.infer<typeof DiscoveryConfigSchema>;

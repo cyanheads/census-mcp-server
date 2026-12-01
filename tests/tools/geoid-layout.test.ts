@@ -27,11 +27,15 @@ const ACS: Vintage = { dataset: 'acs/acs5', year: 2022 };
 const PL_2000: Vintage = { dataset: 'dec/pl', year: 2000 };
 
 describe('splitGeoid — the levels a GEOID is read at', () => {
-  it('reads a GEOID at exactly the nine levels whose GEOID carries a fixed parent chain', () => {
+  it('lists the supported GEOID levels', () => {
     expect(GEOID_LEVELS).toEqual([
       'county',
       'place',
+      'school district (elementary)',
+      'school district (secondary)',
       'school district (unified)',
+      'state legislative district (upper chamber)',
+      'state legislative district (lower chamber)',
       'economic place',
       'congressional district',
       'county subdivision',
@@ -78,8 +82,8 @@ describe('splitGeoid — the levels a GEOID is read at', () => {
     ['county', '', 'empty'],
     ['state', '53', 'a level whose GEOID is its code'],
     ['zip code tabulation area', '5398109', 'a level with no layout'],
-    ['state legislative district (upper chamber)', '53001', 'a level with no layout'],
-    ['school district (elementary)', '5303840', 'a level with no layout'],
+    ['state legislative district (upper chamber)', '0200A', 'not all digits'],
+    ['state legislative district (lower chamber)', '01A', 'a bare alphanumeric code'],
   ])('reads %s %j as no GEOID: %s', (level, member) => {
     expect(splitGeoid(level, member, ACS)).toBeUndefined();
   });
@@ -199,6 +203,56 @@ describe('readGeoids — a geography_fips list read against the scope', () => {
 
     expect([...reading.disagreements]).toEqual([['state', ['53', '06']]]);
     expect(reading.scope).toEqual(NO_SCOPE);
+  });
+
+  it.each([
+    ['county', '53033,41051', scope({ state: '*' }), 'state', ['53', '41']],
+    [
+      'tract',
+      '53033007101,53061050100',
+      scope({ state: '53', county: '*' }),
+      'county',
+      ['033', '061'],
+    ],
+  ] as const)(
+    'records disagreements across a wildcard %s scope without narrowing it',
+    (level, fips, given, parent, codes) => {
+      const reading = readGeoids(level, fips, given, ACS);
+
+      expect(reading.scope).toEqual(given);
+      expect(reading.geographyFips).toBe(fips);
+      expect([...reading.disagreements]).toEqual([[parent, codes]]);
+    },
+  );
+
+  it.each([
+    ['state legislative district (upper chamber)', '00A', '02'],
+    ['state legislative district (lower chamber)', '2701A', '27'],
+  ])('preserves nonnumeric %s inputs such as %s', (level, fips, state) => {
+    const given = scope({ state });
+    expect(readGeoids(level, fips, given, ACS)).toMatchObject({
+      geographyFips: fips,
+      scope: given,
+      members: [{ given: fips, sent: fips }],
+    });
+  });
+
+  it.each([
+    ['school district (elementary)', '0600006', '00006'],
+    ['school district (secondary)', '0601650', '01650'],
+    ['state legislative district (upper chamber)', '06001', '001'],
+    ['state legislative district (lower chamber)', '06001', '001'],
+  ])('uses the state and bare code of a numeric %s GEOID', (level, fips, code) => {
+    for (const given of [NO_SCOPE, scope({ state: '06' })]) {
+      expect(readGeoids(level, fips, given, ACS)).toMatchObject({
+        geographyFips: code,
+        scope: scope({ state: '06' }),
+      });
+    }
+    const conflicting = readGeoids(level, fips, scope({ state: '53' }), ACS);
+    expect(conflicting.members).toMatchObject([
+      { given: fips, sent: fips, conflict: { parents: ['state'] } },
+    ]);
   });
 
   /**
@@ -394,6 +448,30 @@ describe('dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits 
     }
   });
 
+  it('uses the same dec/pl 2000 scope for a 4-digit parent and either GEOID width', () => {
+    const tract = scope({ ...KING, tract: '0071' });
+
+    for (const fips of ['530330071001000', '5303300711000']) {
+      expect(readGeoids('block', fips, tract, PL_2000)).toMatchObject({
+        members: [{ given: fips, sent: '1000' }],
+        scope: tract,
+      });
+    }
+    expect(readGeoids('block group', '530330071001', tract, ACS)).toMatchObject({
+      geographyFips: '1',
+      scope: scope({ ...KING, tract: '007100' }),
+    });
+    expect(readGeoids('block', '530330072001000', tract, PL_2000).members).toMatchObject([
+      { conflict: { parents: ['tract'], scope: { tract: '0071' } } },
+    ]);
+  });
+
+  it('matches a legacy or canonical GEOID against the same canonical row ID', () => {
+    for (const fips of ['530330071001000', '5303300711000']) {
+      expect(listedForm('block', fips, PL_2000)).toBe('530330071001000');
+    }
+  });
+
   it('records a contradicted tract in the 6 digits tract_fips takes', () => {
     const [shortForm] = readGeoids(
       'block',
@@ -417,13 +495,13 @@ describe('dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits 
 
   it.each([
     ['tract', '007100', PL_2000, '0071'],
-    ['tract', '53033007100', PL_2000, '530330071'],
-    ['tract', '530330071', PL_2000, '530330071'],
+    ['tract', '53033007100', PL_2000, '53033007100'],
+    ['tract', '530330071', PL_2000, '53033007100'],
     ['tract', '000401', PL_2000, '000401'],
     ['tract', '53033000401', PL_2000, '53033000401'],
     ['tract', '0071', PL_2000, '0071'],
-    ['block', '530330071001000', PL_2000, '5303300711000'],
-    ['block', '5303300711000', PL_2000, '5303300711000'],
+    ['block', '530330071001000', PL_2000, '530330071001000'],
+    ['block', '5303300711000', PL_2000, '530330071001000'],
     ['block', '1000', PL_2000, '1000'],
     ['county', '53053', PL_2000, '53053'],
     ['county', '053', PL_2000, '053'],
@@ -439,18 +517,18 @@ describe('dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits 
   it('says which codes were read in the 4 digits dec/pl 2000 lists them in', () => {
     expect(describeShortenedTracts(PL_2000, new Map())).toBeUndefined();
     expect(describeShortenedTracts(PL_2000, new Map([['007100', '0071']]))).toBe(
-      'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, the form its rows and GEOIDs carry, so "007100" was read as "0071".',
+      'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, so "007100" was read as "0071".',
     );
     expect(
       describeShortenedTracts(
         PL_2000,
         new Map([
-          ['53033007100', '530330071'],
+          ['007100', '0071'],
           ['012300', '0123'],
         ]),
       ),
     ).toBe(
-      'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, the form its rows and GEOIDs carry, so "53033007100" was read as "530330071" and "012300" was read as "0123".',
+      'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, so "007100" was read as "0071" and "012300" was read as "0123".',
     );
   });
 });

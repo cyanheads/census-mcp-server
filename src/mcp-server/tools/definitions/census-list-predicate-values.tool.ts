@@ -496,11 +496,21 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
         `This dictionary list does not validate publication at geography_level "${input.geography_level.trim()}"; its classification and any publication check remain dataset-wide. Confirm a code with census_query_data at the geography you need.`,
       );
     }
+    const singleLiveCode = source === 'live_query' && all.length === 1;
+    if (singleLiveCode && geographyLevel !== 'us') {
+      const industryCheck =
+        naicsCode && !naicsScope
+          ? ' Set within_naics to a sector code (for example "62" or "42") to check publication in that industry at this level.'
+          : '';
+      notices.push(
+        `Only one code came back for ${predicate} at "${geographyLevel}". Try geography_level: "us" to check national publication. Each level can publish codes absent at another level.${industryCheck}`,
+      );
+    }
     if (naicsScope) {
       notices.push(
         `These codes are the ones ${predicate} takes under ${naicsScope.code}=${naicsScope.value}, and are complete for that industry only — a different industry can publish a different set. Send the same ${naicsScope.code} value alongside ${predicate} in predicates.`,
       );
-    } else if (source === 'live_query' && all.length === 1 && naicsCode) {
+    } else if (singleLiveCode && geographyLevel === 'us' && naicsCode) {
       notices.push(
         `Only one code came back for ${predicate}, which is what a dimension published per industry rather than dataset-wide returns unscoped. Set within_naics to a sector code (for example "62" or "42") to see the codes ${predicate} takes there.`,
       );

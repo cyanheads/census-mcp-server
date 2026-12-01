@@ -4,7 +4,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { describeAcsCoverage } from '@/mcp-server/tools/acs-coverage.js';
 import { CONNECTICUT, describeBoundaryChange } from '@/mcp-server/tools/boundary-vintage.js';
 import { countLimit } from '@/mcp-server/tools/count-limit.js';
@@ -15,6 +15,12 @@ import {
   type Vintage,
 } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
+import {
+  emptyUcgidHint,
+  resolveUcgidLevel,
+  ucgidInput,
+  ucgidScopeErrors,
+} from '@/mcp-server/tools/ucgid-scope.js';
 import {
   renderVariable,
   renderVariableLabels,
@@ -36,6 +42,7 @@ import { censusCallContext } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
 import {
+  appliedDefaultDimensions,
   defaultLabelColumnsFor,
   describeAmbiguousRows,
   describeEmptyPredicatedResult,
@@ -101,17 +108,22 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .describe(
         'Variable codes to compare (e.g., ["B19013_001E", "B19013_001M"]); the ranking is on one of them, set by sort_by. Codes are matched regardless of case and sent in the dataset\'s own spelling, which keys each row — uppercase everywhere except the comparison profiles\' significance columns (CP03_2024to2019_062SS). A code the dataset does not list is sent uppercased. At most 49 per call: the Census API accepts 50 columns per request and every query also sends NAME. On datasets where a label column is added for each filter dimension left unset, or record columns are added (cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp), the maximum is lower, and too_many_variables states the exact number for the comparison. On ACS datasets, add the margin-of-error counterpart of a code (same code, E suffix swapped for M) for reliability context. The ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the other dataset families (pep, dec, cbp, ecnbasic, nonemp, geoinfo) publish no margins of error.',
       ),
+    ucgid: ucgidInput,
     geography_level: z
       .string()
+      .optional()
       .describe(
-        'The level to compare across (e.g., "state", "county", "tract"). Use census_list_geographies to see valid values for the dataset.',
+        'The level to compare across (e.g., "state", "county", "tract"). Required for standard scopes; omit for ucgid. Use census_list_geographies to see valid values for the dataset.',
       ),
     within: z
       .union([
         z.literal(''),
         z
           .string()
-          .regex(/^(\*|\d{1,2})$/)
+          .regex(/^(\*|\d{1,2})$/, {
+            error:
+              'Use one state FIPS. To compare several states, omit within where the level supports a national comparison and pass full GEOIDs in geographies, or make one call per state.',
+          })
           .describe('1 to 2 digits, zero-padded here to the 2 the Census stores, or "*".'),
       ])
       .optional()
@@ -134,7 +146,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .array(z.string())
       .optional()
       .describe(
-        'Optional list of specific geographies to include; only these are returned. Prefer full GEOIDs — the level concatenated with its parents, e.g. "53033" for King County WA and "06037" for Los Angeles County CA — which are nationally unique and so work across states. Bare level codes ("033") are also accepted but match that code under every parent the comparison leaves open: in every state unless within names one, and in every county unless within_county does. A GEOID is easiest taken from the geography_geoid field of a census_query_data or census_compare_geographies row; from census_resolve_geography, concatenate state_fips, then county_fips when it is present, then fips_summary. dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits (Tract 71 is "0071", GEOID "530330071"), so there an entry carrying such a tract in 6 digits ("007100", "53033007100") matches it, and the notice names the form it was read as. Entries that match nothing, and bare codes that match more than one geography, are named in the response notice.',
+        'Optional list of specific geographies to include; only these are returned. Prefer full GEOIDs — the level concatenated with its parents, e.g. "53033" for King County WA and "06037" for Los Angeles County CA — which are nationally unique and so work across states. Bare level codes ("033") are also accepted but match that code under every parent the comparison leaves open: in every state unless within names one, and in every county unless within_county does. A GEOID is easiest taken from the geography_geoid field of a census_query_data or census_compare_geographies row; from census_resolve_geography, concatenate state_fips, then county_fips when it is present, then fips_summary. On dec/pl 2000, whole-number tracts have a 4-digit bare code ("0071") and a full GEOID ("53033007100"). The 6-digit bare code ("007100") and legacy short GEOID ("530330071") also match. Entries that match nothing, and bare codes that match more than one geography, are named in the response notice.',
       ),
     predicates: z
       .record(z.string(), z.string())
@@ -200,7 +212,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
             geography_geoid: z
               .string()
               .describe(
-                'Full GEOID — the compared level concatenated with its parent levels (e.g., "53033" for King County, "53033000101" for a tract). Nationally unique, unlike geography_fips, so this is the value to pass back in the geographies filter.',
+                'Full GEOID — the compared level concatenated with its parent levels (e.g., "53033" for King County, "53033000101" for a tract). The tract segment always has six digits, including on dec/pl 2000. Nationally unique, unlike geography_fips, so this is the value to pass back in the geographies filter.',
               ),
             variables: z
               .object({})
@@ -213,7 +225,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
               .passthrough()
               .optional()
               .describe(
-                'Filter dimensions the comparison left unset, mapped to the label of the default the Census API applied (e.g. {"POPGROUP": "European alone"}). Present only on datasets that declare filter dimensions. The label is what tells an all-categories total apart from one ordinary category, so a ranking whose rows carry "European alone" ranks that group rather than total population. Set the dimension in predicates to choose it yourself.',
+                'Filter dimensions the comparison left unset, mapped to the defaults the Census API applied. A published label identifies the category (e.g. {"POPGROUP": "European alone"}); a verified default may be shown by code where there is no label (e.g. {"YEAR": "2020"} on pep/charv 2023). Set the dimension in predicates to choose it yourself.',
               ),
             record: z
               .object({})
@@ -240,6 +252,10 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
   }),
 
   enrichment: {
+    ucgid: z
+      .string()
+      .optional()
+      .describe('Census geography collection used for the query, when supplied.'),
     totalCount: z
       .number()
       .describe('Total geographies matched after the geographies filter, before offset and limit.'),
@@ -254,7 +270,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .number()
       .optional()
       .describe(
-        'Number of fetched geographies before the nonempty geographies filter; the denominator for scope_rank. Absent without that filter.',
+        'Number of fetched geographies before paging and the geographies filter; the denominator for scope_rank. Present for a ucgid collection or when the geographies filter is nonempty.',
       ),
     sortVariable: z
       .string()
@@ -274,6 +290,19 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
   enrichmentTrailer: { notice: { render: renderNotice } },
 
   errors: [
+    ...ucgidScopeErrors,
+    {
+      reason: 'geography_scope_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The request has neither ucgid nor all required standard geography inputs.',
+      recovery: 'Pass geography_level, or use ucgid as the geography scope.',
+    },
+    {
+      reason: 'variables_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No nonblank variable codes were supplied for the comparison.',
+      recovery: 'Pass variable codes such as B01003_001E — census_search_variables finds them.',
+    },
     {
       reason: 'dataset_not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -385,11 +414,8 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     const upstream = censusCallContext(ctx);
     const requestedCodes = normalizeVariableCodes(input.variables);
     if (requestedCodes.length === 0) {
-      throw validationError('At least one variable code is required.', {
+      throw ctx.fail('variables_required', 'At least one variable code is required.', {
         variableCount: 0,
-        recovery: {
-          hint: 'Pass variable codes such as B01003_001E — census_search_variables finds them.',
-        },
       });
     }
 
@@ -398,7 +424,10 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     const { limit, clampNotice } = LIMIT.apply(ctx, input.limit);
     // The Census API matches a level name regardless of case and surrounding space, so every check
     // and request below works on the name as geography.json writes it.
-    const level = input.geography_level.trim().toLowerCase();
+    const { ucgid } = input;
+    if (ucgid === undefined && input.geography_level === undefined) {
+      throw ctx.fail('geography_scope_required', 'The request is missing its geography scope.');
+    }
     const vintage: Vintage = { dataset, year };
     const sortDir = input.sort_dir ?? 'desc';
     // Compared uppercased, as the variables are: a sort key in the caller's casing would match
@@ -419,6 +448,20 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     // dataset does not serve has no geography metadata either, so leaving the check downstream
     // spends a round trip and reports the wrong problem for a year that is simply wrong.
     variableCacheService.validateYear(dataset, year);
+    const level =
+      ucgid === undefined
+        ? (input.geography_level?.trim().toLowerCase() ?? '')
+        : await resolveUcgidLevel(
+            ucgid,
+            {
+              geography_level: input.geography_level,
+              within: input.within,
+              within_county: input.within_county,
+            },
+            dataset,
+            year,
+            upstream,
+          );
 
     ctx.log.info('Comparing geographies', {
       variables: requestedCodes,
@@ -440,19 +483,22 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
 
     // Validate the level and its parents against the dataset's own geography.json before
     // spending a data query the Census API would reject with an opaque 400.
-    const check = await apiService.checkGeography(
-      {
-        dataset,
-        year,
-        geographyLevel: level,
-        geographyFips,
-        // No tract input: a hierarchy that needs one is out of this tool's reach.
-        scopeParents: ['state', 'county'],
-        ...(parentFips !== undefined && { parentFips }),
-        ...(countyFips !== undefined && { countyFips }),
-      },
-      upstream,
-    );
+    const check =
+      ucgid !== undefined
+        ? { status: 'ok' as const }
+        : await apiService.checkGeography(
+            {
+              dataset,
+              year,
+              geographyLevel: level,
+              geographyFips,
+              // No tract input: a hierarchy that needs one is out of this tool's reach.
+              scopeParents: ['state', 'county'],
+              ...(parentFips !== undefined && { parentFips }),
+              ...(countyFips !== undefined && { countyFips }),
+            },
+            upstream,
+          );
 
     if (check.status === 'level_not_supported') {
       throw ctx.fail(
@@ -562,7 +608,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     const sortBy = variables[requestedCodes.indexOf(sortKey)] as string;
     const tableSplit = describeTableSplit(variables, dataset, false);
 
-    const unfiltered = predicateCheck.unset;
+    const unfiltered = appliedDefaultDimensions(predicateCheck.unset, dataset, year, variables);
     const defaultLabelColumns = defaultLabelColumnsFor(unfiltered);
 
     // A dataset that publishes several records per geography answers with one row each. The
@@ -608,6 +654,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         variables,
         geographyLevel: level,
         geographyFips,
+        ...(ucgid !== undefined && { ucgid }),
         ...(parentFips !== undefined && { parentFips }),
         ...(countyFips !== undefined && { countyFips }),
         ...(Object.keys(predicates).length > 0 && { predicates }),
@@ -631,6 +678,14 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         variables,
       );
       const coverage = describeAcsCoverage(dataset);
+      if (ucgid !== undefined) {
+        throw ctx.fail('no_data', `No data returned for ${ucgid} in ${dataset} (${year}).`, {
+          dataset,
+          year,
+          ucgid,
+          recovery: { hint: [emptyUcgidHint, predicateHint, coverage].filter(Boolean).join(' ') },
+        });
+      }
       // The fetch is a "*" listing, so no tract is named yet; a Connecticut within_county in the
       // county scheme the vintage does not publish empties it.
       const boundary = describeBoundaryChange({
@@ -712,10 +767,11 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     let unmatchedBoundary: ReturnType<typeof describeBoundaryChange>;
     let ambiguousGeographies: string[] = [];
     let shortened: string | undefined;
+    const collectionFilterHint =
+      'A valid GEOID can fall outside this collection. Pass full geography_geoid values from census_query_data using the same ucgid, or omit geographies to see all collection members.';
     if (input.geographies && input.geographies.length > 0) {
-      // Accept both the full GEOID and the bare level code — the latter only disambiguates
-      // when within scopes the comparison to a single state. Each entry is matched in the form the
-      // vintage's rows carry it (a 4-digit tract on dec/pl 2000) and named as written.
+      // Match canonical GEOIDs and the vintage's bare level codes. A bare code can match in
+      // multiple parents when a comparison leaves those parents open.
       const requested = [...new Set(input.geographies.map((g) => g.trim()).filter(Boolean))].map(
         (given) => ({ given, form: listedForm(level, given, vintage) }),
       );
@@ -743,7 +799,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         vintage,
         new Map(
           requested
-            .filter((entry) => entry.form !== entry.given)
+            .filter((entry) => entry.form.length < entry.given.length)
             .map((entry) => [entry.given, entry.form]),
         ),
       );
@@ -776,9 +832,10 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
             dataset,
             year,
             geographyLevel: level,
+            ...(ucgid !== undefined && { ucgid }),
             unmatchedGeographies,
             recovery: {
-              hint: `${shortened ? `${shortened} ` : ''}${unmatchedBoundary ? `${unmatchedBoundary.text} ` : ''}The geographies filter matches a row's full GEOID (level plus parents, e.g. "53033" for a WA county) or its bare level code ("033") when within scopes the comparison to one state. Take a GEOID from the geography_geoid field of a census_query_data row, or build it from census_resolve_geography by concatenating state_fips, then county_fips when present, then fips_summary.${coverage ? ` ${coverage}` : ''}${tableSplit ? ` ${tableSplit}` : ''}`,
+              hint: `${shortened ? `${shortened} ` : ''}${unmatchedBoundary ? `${unmatchedBoundary.text} ` : ''}${ucgid !== undefined ? collectionFilterHint : 'The geographies filter matches a row\'s full GEOID (level plus parents, e.g. "53033" for a WA county) or its bare level code ("033") when within scopes the comparison to one state. Take a GEOID from the geography_geoid field of a census_query_data row, or build it from census_resolve_geography by concatenating state_fips, then county_fips when present, then fips_summary.'}${coverage ? ` ${coverage}` : ''}${tableSplit ? ` ${tableSplit}` : ''}`,
             },
           },
           unmatchedBoundary && { literals: unmatchedBoundary.literals },
@@ -812,10 +869,11 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     });
 
     ctx.enrich({
+      ...(ucgid !== undefined && { ucgid }),
       totalCount,
       truncated,
       ...(truncated && { nextOffset: end }),
-      ...(hasSubset && { scopeCount: rows.length }),
+      ...((hasSubset || ucgid !== undefined) && { scopeCount: rows.length }),
       sortVariable: sortBy,
       dataset,
       year,
@@ -892,7 +950,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     if (shortened) notices.push(shortened);
     if (unmatchedGeographies.length > 0) {
       notices.push(
-        `No ${level} matched ${unmatchedGeographies.length} of the requested geographies: ${unmatchedGeographies.join(', ')}.${unmatchedBoundary ? ` ${unmatchedBoundary.text}` : ''} Entries must be a full GEOID (level plus parents, e.g. "53033"), or a bare level code when within scopes the comparison to one state.`,
+        `No ${level} matched ${unmatchedGeographies.length} of the requested geographies: ${unmatchedGeographies.join(', ')}.${unmatchedBoundary ? ` ${unmatchedBoundary.text}` : ''} ${ucgid !== undefined ? collectionFilterHint : 'Entries must be a full GEOID (level plus parents, e.g. "53033"), or a bare level code when within scopes the comparison to one state.'}`,
       );
       const coverage = describeAcsCoverage(dataset);
       if (coverage) notices.push(coverage);

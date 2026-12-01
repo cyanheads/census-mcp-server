@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-11-26 21:06:14
+Generated on: 2026-12-01 17:03:23
 
 ```text
 census-mcp-server/
@@ -172,6 +172,8 @@ census-mcp-server/
 │   │       ├── count-limit.ts
 │   │       ├── geoid-layout.ts
 │   │       ├── notice-trailer.ts
+│   │       ├── query-predicate-schema.ts
+│   │       ├── ucgid-scope.ts
 │   │       └── variable-entry.ts
 │   ├── services/
 │   │   ├── census-api/
@@ -221,6 +223,7 @@ census-mcp-server/
 │   │   ├── count-limit.test.ts
 │   │   ├── geoid-layout.test.ts
 │   │   ├── notice-trailer.test.ts
+│   │   ├── query-predicate-schema.test.ts
 │   │   ├── tool-input-contract.test.ts
 │   │   └── variable-entry.test.ts
 │   └── index.test.ts

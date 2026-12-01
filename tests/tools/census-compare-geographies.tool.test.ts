@@ -604,7 +604,7 @@ describe('censusCompareGeographies', () => {
       {
         geographyName: 'Census Tract 71, King County, Washington',
         geographyFips: '0071',
-        geographyGeoid: '530330071',
+        geographyGeoid: '53033007100',
         variables: { PL001001: { estimate: 1809, suppressed: false } },
       },
       {

@@ -65,7 +65,11 @@ const TRACT = layoutOf(['state', 'county'], 6);
 const LAYOUTS: ReadonlyMap<string, GeoidLayout> = new Map([
   ['county', layoutOf(['state'], 3)],
   ['place', layoutOf(['state'], 5)],
+  ['school district (elementary)', layoutOf(['state'], 5)],
+  ['school district (secondary)', layoutOf(['state'], 5)],
   ['school district (unified)', layoutOf(['state'], 5)],
+  ['state legislative district (upper chamber)', layoutOf(['state'], 3)],
+  ['state legislative district (lower chamber)', layoutOf(['state'], 3)],
   ['economic place', layoutOf(['state'], 8)],
   ['congressional district', layoutOf(['state'], 2)],
   ['county subdivision', layoutOf(['state', 'county'], 5)],
@@ -94,8 +98,9 @@ function tractPartOf(layout: GeoidLayout): 'code' | 'parent' | undefined {
  * form.
  */
 export function shortGeoidWidth(level: string, vintage: Vintage): number | undefined {
+  if (!shortensWholeTracts(vintage)) return;
   const layout = geoidLayout(level);
-  if (!layout || !tractPartOf(layout) || !shortensWholeTracts(vintage)) return;
+  if (!layout || !tractPartOf(layout)) return;
   return layout.width - 2;
 }
 
@@ -109,8 +114,8 @@ export interface GeoidParts {
  * Read a trimmed `member` as a GEOID of `level`: all digits, exactly the level's GEOID width — or,
  * on a vintage that lists a whole-number tract in 4 digits, 2 digits shorter at a level whose GEOID
  * carries a tract, read as carrying that 4-digit tract. The tract comes back in 6 digits either
- * way, the form tract_fips takes, so GEOIDs and the scope compare as one code. Anything else — a
- * bare level code, `*`, a level with no layout — is not one.
+ * way, so GEOIDs and the scope compare as one code. A bare level code, `*`, or a code at an
+ * unsupported level passes through.
  */
 export function splitGeoid(
   level: string,
@@ -137,24 +142,24 @@ export function splitGeoid(
 }
 
 /**
- * A `census_compare_geographies` `geographies` entry in the form the vintage's rows carry it: a
- * bare tract code, or the tract inside a full GEOID, in the 4 digits dec/pl 2000 lists a
- * whole-number tract by ("53033007100" is "530330071" there). Every other entry, and every entry
- * on another vintage, comes back as written.
+ * Canonicalize a GEOID containing a 4-digit dec/pl 2000 tract, including a legacy input GEOID.
+ */
+export function canonicalGeoid(level: string, entry: string, vintage: Vintage): string {
+  if (entry.length !== shortGeoidWidth(level, vintage)) return entry;
+  const geoid = splitGeoid(level, entry, vintage);
+  if (!geoid) return entry;
+  const { state, county, tract } = geoid.parents;
+  return [state, county, tract, geoid.code].join('');
+}
+
+/**
+ * A comparison entry in the form the vintage's rows carry it: a canonical GEOID or a bare tract
+ * code as published. Legacy short GEOIDs and canonical ones match the same row.
  */
 export function listedForm(level: string, entry: string, vintage: Vintage): string {
-  const layout = geoidLayout(level);
-  const tract = layout && tractPartOf(layout);
-  if (!layout || !tract) return entry;
-  const geoid = splitGeoid(level, entry, vintage);
-  if (!geoid) return tract === 'code' ? tractAsListed(entry, vintage) : entry;
-  const listed = (code: string, isTract: boolean) =>
-    isTract ? tractAsListed(code, vintage) : code;
-  // splitGeoid sets every parent the layout carries.
-  const parents = layout.parents.map((parent) =>
-    listed(geoid.parents[parent] as string, parent === 'tract'),
-  );
-  return [...parents, listed(geoid.code, tract === 'code')].join('');
+  return geoidLayout(level) === TRACT
+    ? canonicalGeoid(level, tractAsListed(entry, vintage), vintage)
+    : canonicalGeoid(level, entry, vintage);
 }
 
 const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
@@ -170,7 +175,7 @@ export function describeShortenedTracts(
 ): string | undefined {
   if (read.size === 0) return;
   const pairs = [...read].map(([written, listed]) => `"${written}" was read as "${listed}"`);
-  return `${dataset} (${year}) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, the form its rows and GEOIDs carry, so ${LIST.format(pairs)}.`;
+  return `${dataset} (${year}) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, so ${LIST.format(pairs)}.`;
 }
 
 /** The parent codes a call is scoped by, padded; `*` spans every code and is never compared. */
@@ -181,7 +186,7 @@ export interface GeoidMember {
   /**
    * Set for a GEOID naming a parent other than the concrete one the scope gives, which is sent as
    * written: the parents that differ, outermost first, the GEOID's own parts, and the scope's codes
-   * for those parents as given, a tract in the 6 digits tract_fips takes.
+   * for those parents as given.
    */
   readonly conflict?: {
     readonly parents: readonly SuppliedParent[];
@@ -199,7 +204,7 @@ export interface GeoidMember {
 
 /** A `geography_fips` list read against a call's scope. */
 export interface GeoidReading {
-  /** Omitted parents the members' GEOIDs name more than one code for, each code once, in order. */
+  /** Omitted or wildcard parents the GEOIDs name more than one code for, in order. */
   readonly disagreements: ReadonlyMap<SuppliedParent, readonly string[]>;
   /** What to send: `geography_fips` unchanged when no member was read, else each sent code once. */
   readonly geographyFips: string;
@@ -225,7 +230,7 @@ export interface GeoidReading {
  * written, with the contradiction recorded; one under a `*` or still-missing parent is sent as
  * written. Bare codes, `*`, and levels with no layout pass through untouched, except that a tract
  * code — a bare one at the tract level, the scope's tract, or a GEOID's — goes out in the form the
- * vintage lists it. Parents compare with a tract in 6 digits, whichever width a GEOID carries.
+ * vintage lists it. Parents compare with a tract in 6 digits, whichever width the input carries.
  */
 export function readGeoids(
   level: string,
@@ -237,13 +242,14 @@ export function readGeoids(
   const layout = geoidLayout(level);
   const geoids = written.map((member) => splitGeoid(level, member, vintage));
   const scope: Record<SuppliedParent, string | undefined> = { ...given };
+  if (scope.tract?.length === 4) scope.tract = `${scope.tract}00`;
   const disagreements = new Map<SuppliedParent, string[]>();
   if (layout && geoids.every((parts): parts is GeoidParts => parts !== undefined)) {
     for (const parent of layout.parents) {
-      if (scope[parent] !== undefined) continue;
+      if (scope[parent] !== undefined && scope[parent] !== '*') continue;
       const codes = [...new Set(geoids.flatMap((parts) => parts.parents[parent] ?? []))];
-      if (codes.length === 1) scope[parent] = codes[0];
-      else disagreements.set(parent, codes);
+      if (codes.length > 1) disagreements.set(parent, codes);
+      else if (scope[parent] === undefined) scope[parent] = codes[0];
     }
   }
 
@@ -259,7 +265,7 @@ export function readGeoids(
         scoped[at] !== undefined && scoped[at] !== '*' && scoped[at] !== geoid.parents[parent],
     );
     if (parents.length > 0) {
-      const contradicted = Object.fromEntries(parents.map((parent) => [parent, scope[parent]]));
+      const contradicted = Object.fromEntries(parents.map((parent) => [parent, given[parent]]));
       return { given: member, sent: member, conflict: { parents, geoid, scope: contradicted } };
     }
     const complete = scoped.every((code) => code !== undefined && code !== '*');

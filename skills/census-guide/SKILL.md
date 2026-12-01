@@ -4,7 +4,7 @@ description: "Census Bureau data through the census_* tools: choose the dataset 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -61,10 +61,14 @@ In CT, ME, MA, MI, MN, NH, NJ, NY, PA, RI, VT, and WI, put the state after the n
 ### Levels the resolver cannot name
 
 1. Call census_list_geographies for the dataset and year to get the level's exact name and the parents it requires.
-2. Call census_query_data at that level with geography_fips `"*"`, requesting `GEO_ID`, and supply the parents the level still requires. With `"*"` some levels need fewer parents than a single code does: on the 2020 decennial files county subdivision needs only the state, and the national American Indian area/Alaska Native area/Hawaiian home land level needs none.
-3. Pick the row by its geography name, then carry its code and the same parents into the real query, or pass its GEOID (geography_geoid) to census_compare_geographies. census_query_data also takes the GEOID as geography_fips at congressional district and school district (unified), reading it as its parents plus the level code; at the other levels here, elementary and secondary school districts among them, send the code.
+2. Call census_query_data at that level with geography_fips `"*"`, requesting `GEO_ID`, and supply the parents the level still requires. With `"*"` some levels need fewer parents than a single code does: on the 2020 decennial files county subdivision needs only the state, and the national American Indian area/Alaska Native area/Hawaiian home land level needs none. When following up with a concrete code, replace wildcard parents with the row's concrete parent codes.
+3. Pick the row by its geography name, then carry its code and the same parents into the real query, or pass its GEOID (geography_geoid) to census_compare_geographies. census_query_data reads numeric GEOIDs for congressional districts, all three school district levels, and both state legislative chambers. For a legislative district with letters in its code, pass the published level code and state.
 
 Towns in the states above are county subdivisions ("Brookline town, Norfolk County, Massachusetts"), not places. To rank every town in a state, call census_compare_geographies at county subdivision within the state, after dropping the placeholder rows.
+
+### Intersecting geographies
+
+For counties in a metro, tracts in a city, or ZCTAs in a county, query the parent’s `GEO_ID` in the target dataset and vintage. Keep its variant prefix. Pass a collection such as `pseudo(310M700US42660$0500000)` as `ucgid` to either data tool and omit the standard geography level and parents. Comparison can still narrow the collection with `geographies`. Each estimate describes the entire child geography, even when it only partly overlaps the parent. Adding tract populations can therefore overcount a city’s residents.
 
 ### Density and other per-area measures
 

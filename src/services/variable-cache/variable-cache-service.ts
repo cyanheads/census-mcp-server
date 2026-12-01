@@ -454,8 +454,8 @@ function splittingRecordColumns(
  * a record the query never asked for. The values observed in the response are what a caller pins
  * the record with.
  *
- * A dimension the caller set to `"*"` splits the rows too, but that split is the breakdown the
- * caller asked for, so it is worded as one row per category rather than as a choice to make.
+ * Wildcard and listed predicates can split rows as requested. Only the other record dimensions
+ * are presented as choices the caller still needs to make.
  *
  * Rows nothing in the response separates are pinned by a filter dimension when the dataset declares
  * one. One that declares none (`filterDimensions` empty) has no predicate to pick a record by, and
@@ -469,13 +469,19 @@ export function describeRecordRows(
   observed: Record<string, Array<{ code: string; label: string }>>,
   wildcards: readonly string[],
   filterDimensions: readonly string[],
+  listedPredicates: readonly string[] = [],
 ): string {
   const rows = rowsPerGeography.toLocaleString('en-US');
   const breakdowns = Object.entries(observed).filter(([code]) => wildcards.includes(code));
+  const listed = Object.entries(observed).filter(([code]) => listedPredicates.includes(code));
   const splitting = splittingRecordColumns(
-    Object.fromEntries(Object.entries(observed).filter(([code]) => !wildcards.includes(code))),
+    Object.fromEntries(
+      Object.entries(observed).filter(
+        ([code]) => !wildcards.includes(code) && !listedPredicates.includes(code),
+      ),
+    ),
   );
-  const breakdown =
+  const wildcardNotice =
     breakdowns.length > 0
       ? `Each geography came back on ${rows} rows: ${breakdowns
           .map(
@@ -484,6 +490,11 @@ export function describeRecordRows(
           )
           .join('; ')}.`
       : undefined;
+  const listNotice =
+    listed.length > 0
+      ? `The query returns the published combinations for the listed predicates. The record field names the codes returned for ${listed.map(([code, values]) => `${code}: ${quoteValues(values)}`).join('; ')}.`
+      : undefined;
+  const breakdown = [wildcardNotice, listNotice].filter(Boolean).join(' ');
   if (!splitting) {
     if (breakdown) return breakdown;
     return filterDimensions.length > 0
@@ -534,9 +545,8 @@ export function describeAmbiguousRows(
  * total would be wrong, so `applied` carries the label the API echoed back per dimension and the
  * warning names it — that label is what separates a total from one ordinary category.
  *
- * A dimension that publishes no label attribute (`pep/charv` `YEAR`, the `nonemp` NAICS codes
- * before 2012) echoes nothing, so it is named as unreadable rather than left looking like a
- * dimension no default was applied to.
+ * A verified default such as `pep/charv` `YEAR` can be named without an echo. When neither a
+ * value nor a label is available, the notice names the dimension and says its default is unknown.
  */
 export function describeUnsetPredicates(
   unset: UnsetPredicate[],
@@ -552,12 +562,48 @@ export function describeUnsetPredicates(
         : `${p.code} (${p.label}) — which value the API applied is not visible, since this dimension publishes no label`;
     })
     .join('; ');
-  const example = unset[0]?.code ?? '';
+  const defaultYear = pepEstimateYearDefault(dataset, year);
+  const yearDefaultApplied = defaultYear !== undefined && applied.YEAR === defaultYear;
+  const control = yearDefaultApplied
+    ? ` Set predicates {"YEAR": "${year}"} to select the vintage's own estimate year`
+    : ` Set a dimension explicitly to control what the numbers cover, e.g. {"${unset[0]?.code ?? ''}": "<code>"}`;
   const echo =
     Object.keys(applied).length > 0
-      ? ' The labels quoted above are repeated on every row under applied_filters, and reading them is what separates a value that is a total from one that is not: a default is the all-categories total on some dimensions and one ordinary category on others.'
+      ? ` The ${yearDefaultApplied ? 'applied values' : 'labels'} quoted above are repeated on every row under applied_filters, and reading them is what separates a value that is a total from one that is not: a default is the all-categories total on some dimensions and one ordinary category on others.`
       : ' A default is the all-categories total on some dimensions and one ordinary category on others, and nothing in the response says which this one is.';
-  return `${dataset} (${year}) filters on dimensions this query left unset: ${named}. The Census API applied its own default to each rather than rejecting the query.${echo} Set a dimension explicitly to control what the numbers cover, e.g. {"${example}": "<code>"}; census_list_predicate_values enumerates the codes each one accepts.`;
+  return `${dataset} (${year}) filters on dimensions this query left unset: ${named}. The Census API applied its own default to each rather than rejecting the query.${echo}${control}; census_list_predicate_values enumerates the codes each one accepts.`;
+}
+
+function pepEstimateYearDefault(dataset: string, year: number): '2020' | undefined {
+  return dataset === 'pep/charv' && year === 2023 ? '2020' : undefined;
+}
+
+/** Selecting YEAR in get= enumerates estimates, so it must be excluded from default notices. */
+export function appliedDefaultDimensions(
+  unset: UnsetPredicate[],
+  dataset: string,
+  year: number,
+  columns: readonly string[],
+): UnsetPredicate[] {
+  return pepEstimateYearDefault(dataset, year) && columns.includes('YEAR')
+    ? unset.filter((predicate) => predicate.code !== 'YEAR')
+    : unset;
+}
+
+/**
+ * Defaults known for this request without an upstream label. The 2023 pep/charv vintage applies
+ * YEAR=2020 only when YEAR is absent from both the predicate map and the selected columns.
+ */
+export function knownAppliedFilterDefaults(
+  dataset: string,
+  year: number,
+  columns: readonly string[],
+  predicates: Readonly<Record<string, string | readonly string[]>> = {},
+): Record<string, string> {
+  const yearDefault = pepEstimateYearDefault(dataset, year);
+  return yearDefault && !Object.hasOwn(predicates, 'YEAR') && !columns.includes('YEAR')
+    ? { YEAR: yearDefault }
+    : {};
 }
 
 /**
@@ -631,10 +677,11 @@ const EMPTYING_DEFAULTS: ReadonlyMap<string, RegExp> = new Map([
  */
 export function describeEmptyPredicatedResult(
   unset: UnsetPredicate[],
-  predicates: Readonly<Record<string, string>>,
+  predicates: Readonly<Record<string, string | readonly string[]>>,
   dataset: string,
   year: number,
   variables: readonly string[],
+  predicateLists = false,
 ): string {
   const split = describeTableSplit(variables, dataset, false);
   const parts: string[] = split ? [split] : [];
@@ -648,15 +695,27 @@ export function describeEmptyPredicatedResult(
   }
 
   for (const [code, value] of Object.entries(predicates)) {
-    if (!NAICS_DIMENSION.test(code)) continue;
-    const range = describeNaicsSectorRange(dataset, year, code, value);
-    if (range) parts.push(range);
+    if (NAICS_DIMENSION.test(code)) {
+      for (const codeValue of typeof value === 'string' ? [value] : new Set(value)) {
+        const range = describeNaicsSectorRange(dataset, year, code, codeValue);
+        if (range) parts.push(range);
+      }
+    }
+    if (predicateLists && typeof value === 'string' && value.includes(',')) {
+      const values = value.split(',').map((part) => part.trim());
+      if (values.every((part) => part && part !== '*')) {
+        parts.push(
+          `A comma in ${code} is sent as part of one code. To select multiple codes, pass an array, e.g. ${JSON.stringify({ [code]: values })}.`,
+        );
+      }
+    }
   }
 
   const supplied = Object.keys(predicates);
   if (supplied.length > 0) {
+    const single = supplied.length === 1 && typeof predicates[supplied[0] ?? ''] === 'string';
     parts.push(
-      `A predicate value that does not exist in ${dataset} (${year}) also returns nothing rather than an error, so check the ${listCodes(supplied)} ${supplied.length === 1 ? 'value' : 'values'} this query sent — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.`,
+      `A predicate value that does not exist in ${dataset} (${year}) also returns nothing rather than an error, so check the ${listCodes(supplied)} ${single ? 'value' : 'values'} this query sent — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.`,
     );
   }
 
@@ -718,6 +777,7 @@ interface CacheEntry {
    * the uppercased spelling.
    */
   spellings: Map<string, string>;
+  supportsUcgid: boolean;
   /** Each table's ID and member columns, keyed by the ID uppercased; built by `tablesOf`. */
   tables?: Map<string, TableMembers>;
   /**
@@ -726,6 +786,49 @@ interface CacheEntry {
    */
   universes?: Map<string, string>;
   variables: Map<string, CensusVariable>;
+}
+
+/** A lookup keeps the original failure and its sibling hints when no partial result is available. */
+function missingVariablesError(
+  missing: string[],
+  holders: ReadonlyMap<string, string>,
+  dataset: string,
+  year: number,
+) {
+  const search = 'census_search_variables to find valid codes for this dataset and year.';
+  // One probe runs per table, so a code whose table a probe placed in a sibling is pointed
+  // there too — never back at the dataset that cannot hold it.
+  const tableHolders = new Map([...holders].map(([code, sibling]) => [tableOfCode(code), sibling]));
+  const sameTable = new Map<string, string[]>();
+  const unplaced: string[] = [];
+  for (const code of missing) {
+    if (holders.has(code)) continue;
+    const sibling = tableHolders.get(tableOfCode(code));
+    if (sibling === undefined) {
+      unplaced.push(code);
+    } else {
+      const codes = sameTable.get(sibling) ?? [];
+      codes.push(code);
+      sameTable.set(sibling, codes);
+    }
+  }
+  const hints = [
+    ...(holders.size > 0 ? [describeSiblingHolders(holders)] : []),
+    ...[...sameTable].map(
+      ([sibling, sameCodes]) =>
+        `${listCodes(sameCodes)} ${sameCodes.length === 1 ? 'is' : 'are'} from a table found in ${sibling}; look ${sameCodes.length === 1 ? 'it' : 'them'} up there.`,
+    ),
+    ...(unplaced.length === 0
+      ? []
+      : [holders.size === 0 ? `Use ${search}` : `For ${listCodes(unplaced)}, use ${search}`]),
+  ];
+  return notFound(`Variable codes not found in ${dataset} (${year}): ${missing.join(', ')}`, {
+    reason: 'variable_not_found',
+    missingCodes: missing,
+    dataset,
+    year,
+    recovery: { hint: hints.join(' ') },
+  });
 }
 
 /** The entry's spelling of a code given in any case, or the code uppercased when it lists none. */
@@ -768,6 +871,11 @@ export type CodeMiss =
 
 export class VariableCacheService {
   private readonly cache = new Map<string, CacheEntry>();
+
+  /** Whether the dataset's raw variables metadata declares the geography predicate. */
+  async supportsUcgid(dataset: string, year: number, ctx: Context): Promise<boolean> {
+    return (await this.getEntry(dataset, year, ctx)).supportsUcgid;
+  }
 
   /**
    * Search variables by a code or by keywords across label and concept fields. `rankVariables`
@@ -936,9 +1044,8 @@ export class VariableCacheService {
 
   /**
    * Get metadata for specific variable codes, in the order given, with each one's table universe.
-   * Throws `variable_not_found` naming every code the dataset has no column for, before any
-   * further request to it goes out; its recovery names the sibling dataset that publishes a
-   * missing code where one is confirmed (`findSiblingDatasets`).
+   * Report missing codes alongside the found variables, naming a sibling only on confirmation.
+   * A wholly unknown batch, or any miss with partial lookup disabled, fails before enrichment.
    *
    * A code variables.json lists only inside an entry's `attributes` is resolved from the
    * per-variable endpoint, which publishes its label and the column it belongs to. A code in any
@@ -952,49 +1059,30 @@ export class VariableCacheService {
     dataset: string,
     year: number,
     ctx: Context,
-  ): Promise<CensusVariable[]> {
+  ): Promise<{ variables: CensusVariable[]; notFound: { code: string; dataset?: string }[] }> {
     const entry = await this.getEntry(dataset, year, ctx);
     const codes = requested.map((code) => spellingIn(entry, code));
-    const missing = codes.filter(
-      (code) => !entry.variables.has(code) && !entry.attributeNames.has(code),
-    );
+    const missing: string[] = [];
+    const requestedAttributes = new Set<string>();
+    for (const code of codes) {
+      if (entry.variables.has(code)) continue;
+      if (!entry.attributeNames.has(code)) missing.push(code);
+      else requestedAttributes.add(code);
+    }
 
+    let notFound: { code: string; dataset?: string }[] = [];
     if (missing.length > 0) {
       const holders = await this.findSiblingDatasets(missing, dataset, year, ctx);
-      const search = 'census_search_variables to find valid codes for this dataset and year.';
-      // One probe runs per table, so a code whose table a probe placed in a sibling is pointed
-      // there too — never back at the dataset that cannot hold it.
-      const tableHolders = new Map(
-        [...holders].map(([code, sibling]) => [tableOfCode(code), sibling]),
-      );
-      const rest = missing.filter((code) => !holders.has(code));
-      const sameTable = Map.groupBy(
-        rest.filter((code) => tableHolders.has(tableOfCode(code))),
-        (code) => tableHolders.get(tableOfCode(code)) as string,
-      );
-      const unplaced = rest.filter((code) => !tableHolders.has(tableOfCode(code)));
-      const hints = [
-        ...(holders.size > 0 ? [describeSiblingHolders(holders)] : []),
-        ...[...sameTable].map(
-          ([sibling, sameCodes]) =>
-            `${listCodes(sameCodes)} ${sameCodes.length === 1 ? 'is' : 'are'} from a table found in ${sibling}; look ${sameCodes.length === 1 ? 'it' : 'them'} up there.`,
-        ),
-        ...(unplaced.length === 0
-          ? []
-          : [holders.size === 0 ? `Use ${search}` : `For ${listCodes(unplaced)}, use ${search}`]),
-      ];
-      throw notFound(`Variable codes not found in ${dataset} (${year}): ${missing.join(', ')}`, {
-        reason: 'variable_not_found',
-        missingCodes: missing,
-        dataset,
-        year,
-        recovery: { hint: hints.join(' ') },
+      if (codes.length === missing.length || !getDiscoveryConfig().partialVariableLookup) {
+        throw missingVariablesError(missing, holders, dataset, year);
+      }
+      notFound = missing.map((code) => {
+        const sibling = holders.get(code);
+        return sibling ? { code, dataset: sibling } : { code };
       });
     }
 
-    const unresolved = [
-      ...new Set(codes.filter((code) => !entry.variables.has(code) && !entry.attributes.has(code))),
-    ];
+    const unresolved = [...requestedAttributes].filter((code) => !entry.attributes.has(code));
     for (let i = 0; i < unresolved.length; i += ATTRIBUTE_FETCH_CONCURRENCY) {
       await Promise.all(
         unresolved.slice(i, i + ATTRIBUTE_FETCH_CONCURRENCY).map(async (code) => {
@@ -1012,13 +1100,14 @@ export class VariableCacheService {
       ? await this.getUniverses(entry, dataset, year, ctx)
       : new Map<string, string>();
 
-    return resolved.map((variable) => {
+    const variables = resolved.map<CensusVariable>((variable) => {
       const table = tableOf(variable);
       if (!table) return variable;
       if (!universes) return { ...variable, universeUnavailable: true };
       const universe = universes.get(table);
       return universe ? { ...variable, universe } : variable;
     });
+    return { variables, notFound };
   }
 
   /**
@@ -1537,6 +1626,7 @@ export class VariableCacheService {
       attributeNames,
       attributes: new Map(),
       fetchedAt: Date.now(),
+      supportsUcgid: Object.hasOwn(rawVars, 'ucgid'),
       spellings,
     };
     this.cache.set(cacheKey, fresh);

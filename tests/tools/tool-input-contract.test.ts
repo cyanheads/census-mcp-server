@@ -26,7 +26,8 @@
  */
 
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import * as config from '@/config/server-config.js';
 import { censusCompareGeographies } from '@/mcp-server/tools/definitions/census-compare-geographies.tool.js';
 import { censusGetVariable } from '@/mcp-server/tools/definitions/census-get-variable.tool.js';
 import { censusListDatasets } from '@/mcp-server/tools/definitions/census-list-datasets.tool.js';
@@ -295,8 +296,8 @@ describe('bounded count inputs', () => {
 });
 
 /**
- * A tract code is exactly 6 digits with no padding and no wildcard: `*` under a concrete block
- * group is an upstream 400, and "7101" or "71" could each mean Tract 71.01 or another tract.
+ * Four digits represent a whole-number tract. The switch keeps the original six-digit rule
+ * available, and neither variant accepts a wildcard or a dotted tract label.
  */
 describe('census_query_data tract_fips', () => {
   const base = {
@@ -307,7 +308,7 @@ describe('census_query_data tract_fips', () => {
     county_fips: '033',
   };
 
-  it.each(['*', '7101', '0071011', '71.01'])(
+  it.each(['*', '007', '00710', '0071011', '71.01'])(
     'rejects %j as an InvalidParams envelope naming tract_fips',
     async (tract_fips) => {
       const { isError, text, code, data } = errorOf(
@@ -323,33 +324,57 @@ describe('census_query_data tract_fips', () => {
     },
   );
 
-  it('names the 6-digit form when a dec/pl 2000 row lists the tract in 4 digits', async () => {
-    // dec/pl 2000 rows carry a whole-number tract as 4 digits ("0071"), which tract_fips rejects.
-    const { text, data } = errorOf(
-      await runToolContract(censusQueryData, {
-        variables: ['PL001001'],
-        dataset: 'dec/pl',
-        year: 2000,
-        geography_level: 'block',
-        geography_fips: '*',
-        parent_fips: '53',
-        county_fips: '033',
-        tract_fips: '0071',
-      } as never),
+  it('restores the six-digit rejection and hint when CENSUS_SHORT_TRACT_FIPS is off', async () => {
+    const current = config.activeDiscoveryConfig();
+    using mock = vi.spyOn(config, 'activeDiscoveryConfig').mockReturnValue({
+      ...current,
+      shortTractFips: false,
+    });
+    const { text, data, code } = errorOf(
+      await runToolContract(censusQueryData, { ...base, tract_fips: '0071' } as never),
     );
 
+    expect(code).toBe(INVALID_PARAMS);
     expect((data.recovery as { hint?: string } | undefined)?.hint).toContain('"007100"');
     expect(text).toContain('"007100"');
+    expect(censusQueryData.input.toJSONSchema()).toMatchObject({
+      properties: { tract_fips: { anyOf: [{ const: '' }, { pattern: '^\\d{6}$' }] } },
+    });
+    expect(mock).toHaveBeenCalled();
   });
 
-  it('publishes the 6-digit pattern and the blank alternative', () => {
+  it('publishes the 4-or-6-digit pattern and the blank alternative by default', () => {
     const schema = censusQueryData.input.toJSONSchema() as {
       properties: Record<string, { anyOf?: Array<{ const?: string; pattern?: string }> }>;
     };
     const variants = schema.properties.tract_fips?.anyOf ?? [];
 
-    expect(variants.map((v) => v.const ?? v.pattern)).toEqual(['', '^\\d{6}$']);
+    expect(variants.map((v) => v.const ?? v.pattern)).toEqual(['', '^\\d{4}(\\d{2})?$']);
+    expect(censusQueryData.input.safeParse({ ...base, tract_fips: '0071' }).success).toBe(true);
   });
+});
+
+describe('one state per explicit scope', () => {
+  it.each([
+    [censusQueryData, { geography_fips: '033,051', parent_fips: '53,41' }],
+    [censusCompareGeographies, { within: '53,41' }],
+  ] as const)(
+    '$0.name gives recovery when the state input is a list',
+    async (definition, scope) => {
+      const result = await runToolContract(definition, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        ...scope,
+      });
+      const { text, code, data } = errorOf(result);
+      expect(code).toBe(INVALID_PARAMS);
+      expect(data).toMatchObject({
+        reason: 'invalid_arguments',
+        recovery: { hint: expect.stringContaining('one call per state') },
+      });
+      expect(text).toContain('one call per state');
+    },
+  );
 });
 
 /**

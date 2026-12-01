@@ -2,7 +2,7 @@
 
 **Server:** census-mcp-server
 **Version:** 0.8.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.23`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.25`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -138,12 +138,18 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 const DiscoveryConfigSchema = z.object({
   variableCacheTtlHours: z.coerce.number().default(24).describe('Variable cache TTL in hours'),
   clampLimits: z.stringbool().default(true).describe('Serve an over-cap limit at the cap instead of rejecting it'),
+  partialVariableLookup: z.stringbool().default(true),
+  shortTractFips: z.stringbool().default(true),
+  predicateLists: z.stringbool().default(true),
 });
 
 // One env-var map for both configs.
 const DISCOVERY_ENV = {
   variableCacheTtlHours: 'CENSUS_VARIABLE_CACHE_TTL_HOURS',
   clampLimits: 'CENSUS_CLAMP_LIMITS',
+  partialVariableLookup: 'CENSUS_PARTIAL_VARIABLE_LOOKUP',
+  shortTractFips: 'CENSUS_SHORT_TRACT_FIPS',
+  predicateLists: 'CENSUS_PREDICATE_LISTS',
 } as const;
 
 let _discoveryConfig: z.infer<typeof DiscoveryConfigSchema> | undefined;
@@ -167,9 +173,9 @@ export function getServerConfig() {
 }
 ```
 
-`setup()` in `src/index.ts` calls `getServerConfig()` after `createApp()` has loaded `.env`, so a malformed `CENSUS_VARIABLE_CACHE_TTL_HOURS` or `CENSUS_CLAMP_LIMITS` stops startup with the configuration banner instead of failing a tool at call time. Input schemas read `activeDiscoveryConfig()`, which returns the parsed config once one exists and the schema defaults before, and never parses: `tool()` serializes input schemas at import, before `createApp()` loads `.env`. The Census API service calls `getServerConfig()`, through one helper (`requireApiKey`) that its two keyed methods — `queryData` and `fetchPredicateValues` — call before building a request. An unset key there throws `missing_api_key` (Unauthorized), so the keyless tools keep working without `CENSUS_API_KEY` and the keyed ones (`census_query_data`, `census_compare_geographies`, and `census_list_predicate_values`'s live route and publication check) fail with a typed reason rather than a config error. The "Invalid Key" page the Census API answers a rejected key with is the same reason, read once by the shared body parser, so it is never retried.
+`setup()` in `src/index.ts` calls `getServerConfig()` after `createApp()` has loaded `.env`, so a malformed cache TTL or Census boolean switch stops startup with the configuration banner instead of failing a tool at call time. Input schemas read `activeDiscoveryConfig()`, which returns the parsed config once one exists and the schema defaults before, and never parses: `tool()` serializes input schemas at import, before `createApp()` runs. The Census API service calls `getServerConfig()`, through one helper (`requireApiKey`) that its two keyed methods — `queryData` and `fetchPredicateValues` — call before building a request. An unset key there throws `missing_api_key` (Unauthorized), so the keyless tools keep working without `CENSUS_API_KEY` and the keyed ones (`census_query_data`, `census_compare_geographies`, and `census_list_predicate_values`'s live route and publication check) fail with a typed reason rather than a config error. The "Invalid Key" page the Census API answers a rejected key with is the same reason, read once by the shared body parser, so it is never retried.
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`CENSUS_VARIABLE_CACHE_TTL_HOURS`) not the path (`variableCacheTtlHours`), and reads a blank, whitespace-only, or unsubstituted `${…}` value as unset. Throws `ConfigurationError`, which the framework prints as a clean startup banner — a malformed TTL or clamp switch still does; the key no longer can.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`CENSUS_VARIABLE_CACHE_TTL_HOURS`) not the path (`variableCacheTtlHours`), and reads a blank, whitespace-only, or unsubstituted `${…}` value as unset. Loads the working directory's `.env` before reading variables, including under Node. Invalid configuration throws `ConfigurationError`, which the framework prints as a startup banner.
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
@@ -179,9 +185,15 @@ The three keyed handlers construct `censusCallContext(ctx)` once and pass that s
 
 `census_query_data`, `census_compare_geographies`, `census_search_variables`, and `census_list_predicate_values` page the complete ordered match set with `offset` and `limit`. `truncated` means rows remain after this page; `nextOffset` is present only then. Totals precede slicing. Final and past-end pages have no continuation, and an empty slice of existing matches is not a no-match error.
 
-Comparison numeric ties use competition ranks (`1, 2, 2, 4`), ordered by GEOID within each tie and assigned before paging. Nonnumeric rows follow numbers with sequential ordinals; an entirely nonnumeric comparison preserves upstream order and says it is unranked. With a nonempty `geographies` filter, `rank` is within the matched subset and `scope_rank` is within the fetched scope, whose size is `scopeCount`.
+Comparison numeric ties use competition ranks (`1, 2, 2, 4`), ordered by GEOID within each tie and assigned before paging. Nonnumeric rows follow numbers with sequential ordinals; an entirely nonnumeric comparison preserves upstream order and says it is unranked. With a nonempty `geographies` filter, `rank` is within the matched subset and `scope_rank` is within the fetched scope, whose size is `scopeCount`. A `ucgid` collection reports `scopeCount` even without a subset filter.
 
-Live predicate discovery takes `geography_level` (default `us`); an explicit level must permit an unparented wildcard in the dataset/year metadata. Its effective level is echoed and included in the cache identity. Dictionary lists do not validate publication at a supplied level. `acs-coverage.ts` supplies dataset-specific publication guidance as a possible cause of missing data, never a population diagnosis; fallback datasets require rediscovering their variable codes.
+Both data tools accept a single `ucgid` collection as an alternate scope. Query requires `geography_level` and `geography_fips` for standard scopes, and comparison requires `geography_level`. Collection requests validate support against the vintage's variable metadata and use the echoed child identifier. Each child's estimate covers the whole geography. A concrete target needs concrete parents wherever the corresponding wildcard listing would have allowed a wildcard parent. Comparison fetches a wildcard scope upstream before applying its local `geographies` filter.
+
+For `dec/pl` 2000, retain the upstream four-digit whole-number tract level code and use six digits for the tract segment of `geography_geoid`. Keep accepting legacy short full GEOIDs. Predicate arrays select published combinations in query only. Comparison accepts scalar predicates and requires one record per geography. In the 2023 `pep/charv` vintage, an omitted `YEAR` defaults to 2020 and is echoed in `applied_filters.YEAR` unless the caller selects or enumerates it.
+
+`census_get_variable` preserves input order and duplicates for found codes in a mixed lookup and confirms each sibling dataset separately before attaching it to `not_found`. An all-missing batch fails with `variable_not_found`. An empty batch returns a notice.
+
+Live predicate discovery takes `geography_level` (default `us`); an explicit level must permit an unparented wildcard in the dataset/year metadata. Its effective level is echoed and included in the cache identity. For a complete one-code subnational result, suggest checking national publication and, where available, an industry scope. Dictionary lists do not validate publication at a supplied level. `acs-coverage.ts` supplies dataset-specific publication guidance as a possible cause of missing data, never a population diagnosis; fallback datasets require rediscovering their variable codes.
 
 ### Server identity and instructions
 
@@ -233,7 +245,7 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches those failures as `data.retryable` unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -297,6 +309,8 @@ src/
     tools/acs-coverage.ts               # ACS publication guidance for missing geographies
     tools/count-limit.ts                # `limit` schema and over-cap clamp (LIMIT.schema / LIMIT.apply) for the four paged tools
     tools/geoid-layout.ts               # Parent codes and level-code width of a full GEOID, and the reading of a geography_fips list of GEOIDs
+    tools/query-predicate-schema.ts     # Config-aware scalar and repeated-value predicate input
+    tools/ucgid-scope.ts                # Collection scope syntax, metadata support and recovery
     tools/boundary-vintage.ts           # Tract-vintage and Connecticut county-scheme guidance for a named code with no row
     tools/notice-trailer.ts             # Notice render that escapes quoted caller and upstream text in content[]
     tools/variable-entry.ts             # Per-variable output entry, variable_labels legend, and rendering shared by both data tools
@@ -378,7 +392,7 @@ Available skills:
 | `api-services` | LLM, Speech, Graph services |
 | `api-testing` | createMockContext, test patterns |
 | `api-utils` | Formatting, parsing, security, pagination, scheduling, telemetry helpers |
-| `api-telemetry` | OTel catalog: spans, metrics, completion logs, env config, cardinality rules |
+| `api-telemetry` | OTel catalog and opt-in usage reports: spans, metrics, completion logs, env config, cardinality rules |
 | `api-workers` | Cloudflare Workers runtime |
 
 **Chaining skills into pipelines.** When the user wants a multi-phase effort — build this server out, QA-and-fix the surface, update-and-ship — *and you can spawn sub-agents*, `framework-skills/orchestrations/SKILL.md` sequences the task skills above into a gated pipeline with verification at each step. Read it to drive the run. Optional: skip it if you can't orchestrate sub-agents, and ignore it entirely if you were *spawned* as one — you've already been scoped to a single phase.
@@ -400,7 +414,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -475,7 +489,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage

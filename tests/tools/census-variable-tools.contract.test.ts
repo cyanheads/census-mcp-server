@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getServerConfig } from '@/config/server-config.js';
+import { getDiscoveryConfig, getServerConfig } from '@/config/server-config.js';
 import { censusGetVariable } from '@/mcp-server/tools/definitions/census-get-variable.tool.js';
 import { censusListPredicateValues } from '@/mcp-server/tools/definitions/census-list-predicate-values.tool.js';
 import { censusSearchVariables } from '@/mcp-server/tools/definitions/census-search-variables.tool.js';
@@ -21,7 +21,13 @@ import { readNotice } from '../helpers/markdown-readback.js';
 
 vi.mock('@/config/server-config.js', () => ({
   activeDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
-  getDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
+  getDiscoveryConfig: vi.fn(() => ({
+    variableCacheTtlHours: 24,
+    clampLimits: true,
+    partialVariableLookup: true,
+    shortTractFips: true,
+    predicateLists: true,
+  })),
   getServerConfig: vi.fn(() => ({
     censusApiKey: 'test-key',
     variableCacheTtlHours: 24,
@@ -1388,6 +1394,53 @@ describe('census_get_variable names the sibling dataset that holds a missing cod
     ]);
   });
 
+  it('keeps repeated hits in order and reports exact sibling matches separately', async () => {
+    serveAcs();
+    serveSiblings();
+    const result = await runToolContract(censusGetVariable, {
+      variables: ['b19013_001e', 'DP03_0062E', 'ZZZ_999E', 'B19013_001E'],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(structured(result).variables.map((v) => v.variable_code)).toEqual([
+      'B19013_001E',
+      'B19013_001E',
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      not_found: [{ code: 'DP03_0062E', dataset: 'acs/acs5/profile' }, { code: 'ZZZ_999E' }],
+    });
+    expect(textOf(result)).toContain('DP03');
+    expect(textOf(result)).toContain('acs/acs5/profile');
+    expect(textOf(result)).toContain('ZZZ');
+  });
+
+  it('returns an empty list and a notice when no codes were supplied', async () => {
+    serveAcs();
+    const result = await runToolContract(censusGetVariable, { variables: [] });
+    expect(result.structuredContent).toMatchObject({
+      variables: [],
+      notice: 'No variable codes were supplied.',
+    });
+    expect(textOf(result)).toContain('No variable codes were supplied.');
+  });
+
+  it('restores the complete missing-code error with partial lookup disabled', async () => {
+    serveAcs();
+    const current = getDiscoveryConfig();
+    vi.mocked(getDiscoveryConfig).mockReturnValue({ ...current, partialVariableLookup: false });
+    try {
+      const result = await runToolContract(censusGetVariable, {
+        variables: ['B19013_001E', 'ZZZ_999E'],
+      });
+      expect(structured(result).error?.data).toMatchObject({
+        reason: 'variable_not_found',
+        missingCodes: ['ZZZ_999E'],
+      });
+      expect(textOf(result)).toContain('reason variable_not_found');
+    } finally {
+      vi.mocked(getDiscoveryConfig).mockReturnValue(current);
+    }
+  });
+
   it('keeps the search hint for the codes no sibling holds, after the ones it found', async () => {
     serveAcs();
     serveSiblings();
@@ -2432,7 +2485,7 @@ describe('census_list_predicate_values publication check under cancellation and 
 
     it('sends no probe when the key is unset', async () => {
       serveDdhca();
-      vi.mocked(getServerConfig).mockReturnValue({ variableCacheTtlHours: 24, clampLimits: true });
+      vi.mocked(getServerConfig).mockReturnValue({ ...getDiscoveryConfig() });
 
       const result = await runToolContract(censusListPredicateValues, {
         predicate: 'POPGROUP',

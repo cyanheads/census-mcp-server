@@ -27,6 +27,7 @@ import {
   initVariableCacheService,
   isAcsDataset,
   KNOWN_DATASETS,
+  knownAppliedFilterDefaults,
   latestYearOf,
   resolveDataset,
   SIBLING_LOOKUP_DEADLINE_MS,
@@ -219,12 +220,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
   it('infers the unlisted M sibling of an E-suffix estimate', async () => {
     queue(acsVariablesJson);
 
-    const [estimate] = await service.getVariablesByCode(
-      ['B19013_001E'],
-      'acs/acs5',
-      2024,
-      createMockContext(),
-    );
+    const {
+      variables: [estimate],
+    } = await service.getVariablesByCode(['B19013_001E'], 'acs/acs5', 2024, createMockContext());
 
     expect(estimate?.moeCode).toBe('B19013_001M');
   });
@@ -232,12 +230,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
   it('synthesizes the M entry so a direct lookup of it resolves', async () => {
     queue(acsVariablesJson);
 
-    const [moe] = await service.getVariablesByCode(
-      ['B19013_001M'],
-      'acs/acs5',
-      2024,
-      createMockContext(),
-    );
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(['B19013_001M'], 'acs/acs5', 2024, createMockContext());
 
     expect(moe?.code).toBe('B19013_001M');
     expect(moe?.label).toContain('Margin of Error');
@@ -252,12 +247,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
   it('labels the synthesized M entry the way the Census publishes it (#58)', async () => {
     queue(acsVariablesJson);
 
-    const [moe] = await service.getVariablesByCode(
-      ['B19013_001M'],
-      'acs/acs5',
-      2024,
-      createMockContext(),
-    );
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(['B19013_001M'], 'acs/acs5', 2024, createMockContext());
 
     expect(moe).toMatchObject({
       label: 'Margin of Error!!Median household income in the past 12 months',
@@ -284,12 +276,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
       },
     });
 
-    const [moe] = await service.getVariablesByCode(
-      ['B01003_001M'],
-      'acs/acs5',
-      2024,
-      createMockContext(),
-    );
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(['B01003_001M'], 'acs/acs5', 2024, createMockContext());
 
     expect(moe).toMatchObject({
       label: 'Margin of Error!!Total',
@@ -313,7 +302,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
       },
     });
 
-    const [moe] = await service.getVariablesByCode(
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(
       ['DP03_0062PM'],
       'acs/acs5/profile',
       2024,
@@ -337,12 +328,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
       },
     });
 
-    const [moe] = await service.getVariablesByCode(
-      ['B01003_001M'],
-      'acs/acs5',
-      2024,
-      createMockContext(),
-    );
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(['B01003_001M'], 'acs/acs5', 2024, createMockContext());
 
     expect(moe?.label).toBe('Margin of Error!!Total population');
   });
@@ -361,7 +349,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
       },
     });
 
-    const [moe] = await service.getVariablesByCode(
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(
       ['S1701_C03_001M'],
       'acs/acs5/subject',
       2024,
@@ -390,12 +380,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
       },
     });
 
-    const [moe] = await service.getVariablesByCode(
-      ['B25035_001M'],
-      'acs/acs5',
-      2024,
-      createMockContext(),
-    );
+    const {
+      variables: [moe],
+    } = await service.getVariablesByCode(['B25035_001M'], 'acs/acs5', 2024, createMockContext());
 
     expect(moe?.predicateType).toBe('int');
   });
@@ -442,12 +429,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
         },
       });
 
-      const [moe] = await service.getVariablesByCode(
-        [`${stem}M`],
-        dataset,
-        year,
-        createMockContext(),
-      );
+      const {
+        variables: [moe],
+      } = await service.getVariablesByCode([`${stem}M`], dataset, year, createMockContext());
 
       expect(moe?.label).toBe(expected);
     },
@@ -477,12 +461,9 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
     });
     const ctx = createMockContext();
 
-    const [state, name] = await service.getVariablesByCode(
-      ['STATE', 'LSAD_NAME'],
-      'acs/acs5',
-      2009,
-      ctx,
-    );
+    const {
+      variables: [state, name],
+    } = await service.getVariablesByCode(['STATE', 'LSAD_NAME'], 'acs/acs5', 2009, ctx);
     expect(state?.moeCode).toBeUndefined();
     expect(name?.moeCode).toBeUndefined();
     await expect(
@@ -523,7 +504,7 @@ describe('VariableCacheService — margin-of-error inference off outside ACS', (
   it('leaves a pep/charv E-suffix code with no moeCode', async () => {
     queue(pepVariablesJson);
 
-    const vars = await service.getVariablesByCode(
+    const { variables: vars } = await service.getVariablesByCode(
       ['UNIVERSE', 'MEDAGE'],
       'pep/charv',
       2023,
@@ -558,7 +539,9 @@ describe('VariableCacheService — margin-of-error inference off outside ACS', (
   it('does not fabricate a margin of error for the cbp STATE geography field', async () => {
     queue(cbpVariablesJson);
 
-    const [state] = await service.getVariablesByCode(['STATE'], 'cbp', 2023, createMockContext());
+    const {
+      variables: [state],
+    } = await service.getVariablesByCode(['STATE'], 'cbp', 2023, createMockContext());
     expect(state?.moeCode).toBeUndefined();
 
     queue(cbpVariablesJson);
@@ -600,7 +583,7 @@ describe('VariableCacheService — no margin-of-error inference on the compariso
     async (dataset) => {
       queue(cprofileVariablesJson);
 
-      const vars = await service.getVariablesByCode(
+      const { variables: vars } = await service.getVariablesByCode(
         ['CP03_2024_062E', 'CP03_2019_062E'],
         dataset,
         2024,
@@ -1119,9 +1102,47 @@ describe('describeUnsetPredicates', () => {
     expect(text).toContain('census_list_predicate_values');
     expect(text).not.toContain('census_get_variable');
   });
+
+  it('names the applied 2020 estimate year and the filter for the vintage year', () => {
+    const text = describeUnsetPredicates(
+      [
+        { code: 'AGE', label: 'Age group' },
+        { code: 'YEAR', label: 'Vintage Year' },
+      ],
+      'pep/charv',
+      2023,
+      { AGE: 'All ages', YEAR: '2020' },
+    );
+    expect(text).toContain('YEAR (Vintage Year) — the API applied "2020"');
+    expect(text).toContain('{"YEAR": "2023"}');
+    expect(text).toContain('applied_filters');
+  });
 });
 
 describe('describeEmptyPredicatedResult', () => {
+  it('suggests the array form for a comma-containing scalar only while enabled', () => {
+    const predicates = { NAICS2017: '5112, 518210' };
+    const enabled = describeEmptyPredicatedResult([], predicates, 'cbp', 2023, ['ESTAB'], true);
+    expect(enabled).toContain('{"NAICS2017":["5112","518210"]}');
+    expect(enabled).toContain('NAICS2017 value this query sent');
+    const disabled = describeEmptyPredicatedResult([], predicates, 'cbp', 2023, ['ESTAB']);
+    expect(disabled).not.toContain('pass an array');
+  });
+
+  it('keeps range and publication recovery for a list with no rows', () => {
+    const text = describeEmptyPredicatedResult(
+      [],
+      { NAICS2017: ['48', '999999'] },
+      'cbp',
+      2023,
+      ['ESTAB'],
+      true,
+    );
+    expect(text).toContain('send "48-49"');
+    expect(text).toContain('check the NAICS2017 values');
+    expect(text).toContain('unpublished at the queried geography level');
+  });
+
   it('names an unset ecnbasic NAICS dimension as the likely cause of an empty result', () => {
     const text = describeEmptyPredicatedResult(
       [{ code: 'NAICS2022', label: '2022 NAICS code' }],
@@ -1286,6 +1307,20 @@ describe('describeEmptyPredicatedResult', () => {
     expect(text).toBe(
       'A predicate value that does not exist in dec/ddhca (2020) also returns nothing rather than an error, so check the POPGROUP value this query sent — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.',
     );
+  });
+});
+
+describe('knownAppliedFilterDefaults', () => {
+  it('reports YEAR only for the 2023 vintage while neither selected nor filtered', () => {
+    expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP'], { MONTH: '7' })).toEqual({
+      YEAR: '2020',
+    });
+    expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP', 'YEAR'])).toEqual({});
+    for (const YEAR of ['2023', '*', ['2020', '2023']]) {
+      expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP'], { YEAR })).toEqual({});
+    }
+    expect(knownAppliedFilterDefaults('pep/charv', 2024, ['POP'])).toEqual({});
+    expect(knownAppliedFilterDefaults('cbp', 2023, ['ESTAB'])).toEqual({});
   });
 });
 
@@ -2620,7 +2655,9 @@ describe('VariableCacheService — columns shared across tables (#33)', () => {
       '/data/2024/acs/acs5/groups.json': { groups: [] },
     });
 
-    const [geoId, income, moe] = await service.getVariablesByCode(
+    const {
+      variables: [geoId, income, moe],
+    } = await service.getVariablesByCode(
       ['GEO_ID', 'B19013_001E', 'B19013_001M'],
       'acs/acs5',
       2024,
@@ -2710,7 +2747,9 @@ describe('VariableCacheService — annotation and flag columns (#48)', () => {
   };
 
   const lookup = (codes: string[], dataset = 'acs/acs5', year = 2024) =>
-    service.getVariablesByCode(codes, dataset, year, createMockContext());
+    service
+      .getVariablesByCode(codes, dataset, year, createMockContext())
+      .then((result) => result.variables);
 
   it('resolves an estimate annotation from the per-variable endpoint', async () => {
     serve(acsRoutes);
@@ -3021,7 +3060,9 @@ describe('VariableCacheService — universe from groups.json (#53)', () => {
   };
 
   const lookup = (codes: string[]) =>
-    service.getVariablesByCode(codes, 'acs/acs5', 2024, createMockContext());
+    service
+      .getVariablesByCode(codes, 'acs/acs5', 2024, createMockContext())
+      .then((result) => result.variables);
 
   it('joins the universe onto a variable through its group', async () => {
     serve({

@@ -5,11 +5,18 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   getVariableCacheService,
   latestYearOf,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
+
+const partialLookups = createCounter(
+  'census.variable_lookup.partial',
+  'Variable lookups returning both found and missing codes',
+  '{calls}',
+);
 
 export const censusGetVariable = tool('census_get_variable', {
   title: 'Get Census Variable Metadata',
@@ -82,7 +89,21 @@ export const censusGetVariable = tool('census_get_variable', {
           })
           .describe('Full metadata for a single Census variable.'),
       )
-      .describe('Variable metadata in the same order as the input array.'),
+      .describe('Metadata for found codes, in input order.'),
+    not_found: z
+      .array(
+        z
+          .object({
+            code: z.string().describe('Requested code absent from this dataset and year.'),
+            dataset: z
+              .string()
+              .optional()
+              .describe('Sibling dataset confirmed to publish this code for the same year.'),
+          })
+          .describe('A missing variable and its confirmed sibling dataset when known.'),
+      )
+      .optional()
+      .describe('Missing codes when the lookup also found variables.'),
     dataset: z.string().describe('Dataset queried.'),
     year: z.number().describe('Vintage year queried.'),
   }),
@@ -92,7 +113,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .string()
       .optional()
       .describe(
-        "Present when the dataset's universe lookup failed: names the codes returned without universe for that reason, and says to retry.",
+        "Reports an empty input list, or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
       ),
   },
 
@@ -100,7 +121,7 @@ export const censusGetVariable = tool('census_get_variable', {
     {
       reason: 'variable_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'One or more variable codes were not found in the dataset and year.',
+      when: 'None of the requested codes were found, or a code was missing with partial lookup disabled.',
       thrownBy: 'service',
       recovery:
         'When a lookup confirms a sibling dataset publishes a missing code, the error names it, so look the code up there. Otherwise use census_search_variables to discover valid variable codes for this dataset and year.',
@@ -150,7 +171,15 @@ export const censusGetVariable = tool('census_get_variable', {
     ctx.log.info('Getting Census variable metadata', { variables: codes, dataset, year });
 
     const service = getVariableCacheService();
-    const variables = await service.getVariablesByCode(codes, dataset, year, ctx);
+    const { variables, notFound } = await service.getVariablesByCode(codes, dataset, year, ctx);
+    if (codes.length === 0) ctx.enrich.notice('No variable codes were supplied.');
+    if (notFound.length > 0) {
+      ctx.log.info('Returning partial variable metadata', {
+        found: variables.length,
+        missing: notFound.length,
+      });
+      partialLookups.add(1);
+    }
 
     const universeless = [
       ...new Set(variables.filter((v) => v.universeUnavailable).map((v) => v.code)),
@@ -175,6 +204,7 @@ export const censusGetVariable = tool('census_get_variable', {
       })),
       dataset,
       year,
+      ...(notFound.length > 0 && { not_found: notFound }),
     };
   },
 
@@ -194,6 +224,14 @@ export const censusGetVariable = tool('census_get_variable', {
       lines.push('');
     }
 
+    if (result.not_found) {
+      lines.push('### Missing variables');
+      for (const { code, dataset } of result.not_found) {
+        lines.push(
+          `- ${escapeMarkdownInline(code)}${dataset ? ` — ${escapeMarkdownInline(dataset)}` : ''}`,
+        );
+      }
+    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

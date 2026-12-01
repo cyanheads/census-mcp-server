@@ -23,7 +23,11 @@ vi.mock('@/services/variable-cache/variable-cache-service.js', async (importOrig
 }));
 
 vi.mock('@/config/server-config.js', () => ({
-  activeDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
+  activeDiscoveryConfig: vi.fn(() => ({
+    variableCacheTtlHours: 24,
+    clampLimits: true,
+    shortTractFips: true,
+  })),
   getDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
   getServerConfig: vi.fn(() => ({
     censusApiKey: 'test-key',
@@ -622,7 +626,7 @@ describe('censusQueryData', () => {
     expect(mockQueryData.mock.calls[0]?.[0]).not.toHaveProperty('tractFips');
   });
 
-  it.each(['007101', ''])('accepts tract_fips %j at the schema', (tract_fips) => {
+  it.each(['007101', '0071', ''])('accepts tract_fips %j at the schema', (tract_fips) => {
     expect(
       censusQueryData.input.safeParse({
         variables: ['B19013_001E'],
@@ -633,8 +637,8 @@ describe('censusQueryData', () => {
     ).toBe(true);
   });
 
-  it.each(['*', '7101', '71.01', '0071011', ' 007101'])(
-    'rejects tract_fips %j at the schema — a tract is exactly 6 digits',
+  it.each(['*', '071', '71.01', '0071011', ' 007101'])(
+    'rejects tract_fips %j outside the four- or six-digit forms',
     (tract_fips) => {
       expect(
         censusQueryData.input.safeParse({

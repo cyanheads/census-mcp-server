@@ -31,16 +31,19 @@ beforeEach(async () => {
 
 describe('censusGetVariable', () => {
   it('returns full metadata for a valid variable code', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'B19013_001E',
-        label: 'Estimate!!Median household income in the past 12 months',
-        concept: 'MEDIAN HOUSEHOLD INCOME IN THE PAST 12 MONTHS',
-        predicateType: 'int',
-        universe: 'Households',
-        moeCode: 'B19013_001M',
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'B19013_001E',
+          label: 'Estimate!!Median household income in the past 12 months',
+          concept: 'MEDIAN HOUSEHOLD INCOME IN THE PAST 12 MONTHS',
+          predicateType: 'int',
+          universe: 'Households',
+          moeCode: 'B19013_001M',
+        },
+      ],
+      notFound: [],
+    });
 
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({ variables: ['B19013_001E'] });
@@ -56,22 +59,25 @@ describe('censusGetVariable', () => {
   });
 
   it('returns metadata for multiple variables', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'B19013_001E',
-        label: 'Estimate!!Median household income',
-        concept: 'MEDIAN HOUSEHOLD INCOME',
-        predicateType: 'int',
-        moeCode: 'B19013_001M',
-      },
-      {
-        code: 'B19013_001M',
-        label: 'Margin of Error!!Median household income',
-        concept: 'MEDIAN HOUSEHOLD INCOME',
-        predicateType: 'int',
-        estimateCode: 'B19013_001E',
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'B19013_001E',
+          label: 'Estimate!!Median household income',
+          concept: 'MEDIAN HOUSEHOLD INCOME',
+          predicateType: 'int',
+          moeCode: 'B19013_001M',
+        },
+        {
+          code: 'B19013_001M',
+          label: 'Margin of Error!!Median household income',
+          concept: 'MEDIAN HOUSEHOLD INCOME',
+          predicateType: 'int',
+          estimateCode: 'B19013_001E',
+        },
+      ],
+      notFound: [],
+    });
 
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({
@@ -99,15 +105,18 @@ describe('censusGetVariable', () => {
   });
 
   it('omits optional fields when not present in upstream variable', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'NAME',
-        label: 'Geographic Area Name',
-        concept: '',
-        predicateType: 'string',
-        // no universe, estimateCode, or moeCode
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'NAME',
+          label: 'Geographic Area Name',
+          concept: '',
+          predicateType: 'string',
+          // no universe, estimateCode, or moeCode
+        },
+      ],
+      notFound: [],
+    });
 
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({ variables: ['NAME'] });
@@ -119,15 +128,18 @@ describe('censusGetVariable', () => {
   });
 
   it('returns moe_code inferred by pattern for E-suffix variables', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'B19013_001E',
-        label: 'Estimate!!Median household income',
-        concept: 'MEDIAN HOUSEHOLD INCOME',
-        predicateType: 'int',
-        moeCode: 'B19013_001M',
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'B19013_001E',
+          label: 'Estimate!!Median household income',
+          concept: 'MEDIAN HOUSEHOLD INCOME',
+          predicateType: 'int',
+          moeCode: 'B19013_001M',
+        },
+      ],
+      notFound: [],
+    });
 
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({ variables: ['B19013_001E'] });
@@ -161,14 +173,17 @@ describe('censusGetVariable', () => {
   });
 
   it('defaults to acs/acs5 dataset when not provided', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'B01001_001E',
-        label: 'Total population',
-        concept: 'SEX BY AGE',
-        predicateType: 'int',
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'B01001_001E',
+          label: 'Total population',
+          concept: 'SEX BY AGE',
+          predicateType: 'int',
+        },
+      ],
+      notFound: [],
+    });
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({ variables: ['B01001_001E'] });
     const result = await censusGetVariable.handler(input, ctx);
@@ -176,14 +191,17 @@ describe('censusGetVariable', () => {
   });
 
   it('trims whitespace from dataset before forwarding to service', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'B01001_001E',
-        label: 'Total population',
-        concept: 'SEX BY AGE',
-        predicateType: 'int',
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'B01001_001E',
+          label: 'Total population',
+          concept: 'SEX BY AGE',
+          predicateType: 'int',
+        },
+      ],
+      notFound: [],
+    });
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({
       variables: ['B01001_001E'],
@@ -266,14 +284,17 @@ describe('censusGetVariable', () => {
   });
 
   it('handles unicode variable labels without crashing', async () => {
-    mockGetVariablesByCode.mockResolvedValue([
-      {
-        code: 'B03001_003E',
-        label: 'Estimate!!Hispanic or Latino—Mexican',
-        concept: 'HISPANIC OR LATINO ORIGIN BY SPECIFIC ORIGIN',
-        predicateType: 'int',
-      },
-    ]);
+    mockGetVariablesByCode.mockResolvedValue({
+      variables: [
+        {
+          code: 'B03001_003E',
+          label: 'Estimate!!Hispanic or Latino—Mexican',
+          concept: 'HISPANIC OR LATINO ORIGIN BY SPECIFIC ORIGIN',
+          predicateType: 'int',
+        },
+      ],
+      notFound: [],
+    });
     const ctx = createMockContext({ errors: censusGetVariable.errors });
     const input = censusGetVariable.input.parse({ variables: ['B03001_003E'] });
     const result = await censusGetVariable.handler(input, ctx);

@@ -324,11 +324,13 @@ describe('censusResolveGeography', () => {
     ).error;
 
     expect(error.message).toBe('Place name is required.');
+    expect(error.data).toMatchObject({ reason: 'name_required' });
     expect(error.data.recovery.hint).toBe(
       'Provide a city, county, state, or street address, such as "King County, WA" or "Washington".',
     );
     const text = result.content.map((c) => ('text' in c ? c.text : '')).join('\n');
     expect(text).toContain('Error: Place name is required.');
+    expect(text).toContain('reason name_required');
     expect(text).toContain(`Recovery: ${error.data.recovery.hint}`);
   });
 

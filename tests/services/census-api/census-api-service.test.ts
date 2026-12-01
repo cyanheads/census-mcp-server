@@ -101,6 +101,70 @@ const query = (
   );
 
 describe('CensusApiService.parseResponse — GEOID composition', () => {
+  it.each([
+    ['tract', ['state', 'county'], ['53', '033'], '0071', '53033007100'],
+    ['block', ['state', 'county', 'tract'], ['53', '033', '0071'], '1000', '530330071001000'],
+    ['tract', ['state', 'county'], ['53', '033'], '000401', '53033000401'],
+  ] as const)(
+    'emits canonical dec/pl 2000 %s GEOID for %s / %s / %s',
+    async (level, parents, scope, fips, geoid) => {
+      queue([
+        ['NAME', 'PL001001', ...parents, level],
+        ['Geography', '87', ...scope, fips],
+      ]);
+      const rows = await query(level, { variables: ['PL001001'], dataset: 'dec/pl', year: 2000 });
+      expect(rows).toMatchObject([{ geographyFips: fips, geographyGeoid: geoid }]);
+    },
+  );
+  it('sends the collection alone and reads the row GEOID without requesting GEO_ID', async () => {
+    queue([
+      ['NAME', 'B19013_001E', 'ucgid'],
+      ['King County, Washington', '122148', '0500000US53033'],
+    ]);
+
+    const collection = { ucgid: 'pseudo(310M700US42660$0500000)' };
+    const rows = await query('county', collection);
+    const params = new URL(requestedUrls[0] as string).searchParams;
+    expect(params.get('ucgid')).toBe(collection.ucgid);
+    expect(params.has('for')).toBe(false);
+    expect(params.has('in')).toBe(false);
+    expect(params.get('get')).toBe('NAME,B19013_001E');
+    expect(rows[0]).toMatchObject({
+      geographyFips: '033',
+      geographyGeoid: '53033',
+      variables: { B19013_001E: { estimate: 122148 } },
+    });
+    expect(rows[0]?.variables).not.toHaveProperty('GEO_ID');
+  });
+
+  it('reads an alphanumeric summary code for a county-qualified estate', async () => {
+    queue([
+      ['NAME', 'B19013_001E', 'ucgid'],
+      ['Estate', '12000', '06V0000US7801012345'],
+    ]);
+
+    const rows = await query('estate', { ucgid: 'pseudo(0500000US78010$06V0000)' });
+    expect(rows[0]).toMatchObject({ geographyFips: '12345', geographyGeoid: '7801012345' });
+  });
+
+  it('keeps the canonical historic GEOID and uses the local code the ordinary API expects', async () => {
+    queue([
+      ['NAME', 'B19013_001E', 'ucgid'],
+      ['Census Tract 1', '5530', '1400000US53033000100'],
+      ['Census Tract 1.01', '3417', '1400000US53033000101'],
+    ]);
+
+    const rows = await query('tract', {
+      dataset: 'dec/pl',
+      year: 2000,
+      ucgid: 'pseudo(0500000US53033$1400000)',
+    });
+    expect(rows.map((row) => [row.geographyFips, row.geographyGeoid])).toEqual([
+      ['0001', '53033000100'],
+      ['000101', '53033000101'],
+    ]);
+  });
+
   it('composes the state-qualified GEOID for a nationwide county query', async () => {
     queue([
       ['NAME', 'B19013_001E', 'state', 'county'],
@@ -854,10 +918,23 @@ describe('CensusApiService.checkGeography', () => {
   });
 
   describe('a "*" parent', () => {
+    it.each([
+      ['county', { geographyFips: '033', parentFips: '*' }, 'state'],
+      ['tract', { geographyFips: '950100', parentFips: '53', countyFips: '*' }, 'county'],
+    ] as const)(
+      'requires a concrete parent for a specific %s under %j',
+      async (level, scope, parent) => {
+        await expect(check(level, scope)).resolves.toEqual({
+          status: 'parent_required',
+          missingParents: [parent],
+          wildcardRelaxes: true,
+        });
+      },
+    );
     /** The shapes the Census API answers: each `*` sits on a parent the entry lists under `wildcard`. */
     it.each([
       ['county', { parentFips: '*' }, ['state']],
-      ['county', { geographyFips: '033', parentFips: '*' }, ['state']],
+      ['county', { geographyFips: ' * ', parentFips: '*' }, ['state']],
       ['tract', { parentFips: '53', countyFips: '*' }, ['state', 'county']],
       ['block group', { parentFips: '53', countyFips: '*' }, ['state', 'county', 'tract']],
     ] as const)(
@@ -1485,7 +1562,13 @@ describe('CensusApiService — the API key', () => {
   it.each(keyed)(
     '%s fails missing_api_key before any request when no key is set',
     async (_m, call) => {
-      vi.mocked(getServerConfig).mockReturnValue({ variableCacheTtlHours: 24, clampLimits: true });
+      vi.mocked(getServerConfig).mockReturnValue({
+        variableCacheTtlHours: 24,
+        clampLimits: true,
+        shortTractFips: true,
+        predicateLists: true,
+        partialVariableLookup: true,
+      });
 
       const error = await rejectionOf(call);
 
@@ -2529,7 +2612,80 @@ describe('CensusApiService.parseResponse — business-dataset flag columns', () 
  * code on every row; its own `_LABEL`/`_DESC` column adds the label without changing which rows
  * come back (1,552 rows for King County `NAICS2017=*` either way).
  */
+describe('CensusApiService.queryData — known defaults', () => {
+  it('attributes every pep/charv row to the applied estimate year without requesting YEAR', async () => {
+    queue([
+      ['NAME', 'POP', 'MONTH', 'MONTH_DESC', 'state'],
+      ['Washington', '7705267', '4', 'April', '53'],
+      ['Washington', '7724566', '7', 'July', '53'],
+    ]);
+
+    const rows = await query('state', {
+      dataset: 'pep/charv',
+      variables: ['POP'],
+      recordColumns: { MONTH: 'MONTH_DESC' },
+    });
+
+    expect(rows.map((r) => r.appliedFilters)).toEqual([{ YEAR: '2020' }, { YEAR: '2020' }]);
+    expect(getColumns()).not.toContain('YEAR');
+    expect(new URL(requestedUrls[0]!).searchParams.has('YEAR')).toBe(false);
+  });
+
+  it('does not annotate a default when selecting or filtering YEAR (characterization)', async () => {
+    queue(
+      [
+        ['NAME', 'POP', 'YEAR', 'state'],
+        ['Washington', '7724566', '2020', '53'],
+        ['Washington', '7812880', '2023', '53'],
+      ],
+      [
+        ['NAME', 'POP', 'YEAR', 'state'],
+        ['Washington', '7812880', '2023', '53'],
+      ],
+    );
+    const enumeration = await query('state', { dataset: 'pep/charv', variables: ['POP', 'YEAR'] });
+    const explicit = await query('state', {
+      dataset: 'pep/charv',
+      variables: ['POP'],
+      predicates: { YEAR: '2023' },
+    });
+    expect(enumeration.map((r) => r.variables.YEAR?.estimate)).toEqual([2020, 2023]);
+    expect([...enumeration, ...explicit].map((r) => r.appliedFilters)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+});
+
 describe('CensusApiService.queryData — wildcarded dimensions', () => {
+  it('sends repeated keys once per requested value and labels echoed combinations', async () => {
+    queue([
+      ['NAME', 'ESTAB', 'NAICS2017_LABEL', 'NAICS2017', 'EMPSZES', 'LFO', 'state', 'county'],
+      ['King County', '577', 'Software publishers', '5112', '001', '001', '53', '033'],
+      ['King County', '299', 'Software publishers', '5112', '210', '001', '53', '033'],
+      ['King County', '277', 'Data processing', '518210', '001', '001', '53', '033'],
+    ]);
+    const rows = await query('county', {
+      dataset: 'cbp',
+      variables: ['ESTAB'],
+      geographyFips: '033',
+      parentFips: '53',
+      predicates: { NAICS2017: ['5112', '518210'], EMPSZES: ['001', '210'], LFO: '001' },
+      wildcardColumns: [{ code: 'NAICS2017', labelColumn: 'NAICS2017_LABEL' }, { code: 'EMPSZES' }],
+    });
+    const sent = new URL(requestedUrls[0]!).searchParams;
+    expect(sent.getAll('NAICS2017')).toEqual(['5112', '518210']);
+    expect(sent.getAll('EMPSZES')).toEqual(['001', '210']);
+    expect(sent.getAll('LFO')).toEqual(['001']);
+    expect(getColumns()).toEqual(['NAME', 'ESTAB', 'NAICS2017_LABEL']);
+    expect(rows.map((row) => row.geographyGeoid)).toEqual(['53033', '53033', '53033']);
+    expect(rows[2]?.record).toEqual({
+      NAICS2017: { code: '518210', label: 'Data processing' },
+      EMPSZES: { code: '001', label: '001' },
+    });
+  });
+
   it('labels each per-category row with the code and label of its category', async () => {
     queue([
       ['NAME', 'ESTAB', 'NAICS2017_LABEL', 'NAICS2017', 'LFO', 'EMPSZES', 'state', 'county'],

@@ -24,7 +24,12 @@ import { readNotice, readParagraphs } from '../helpers/markdown-readback.js';
 import { readVariableLabels } from '../helpers/variable-labels-readback.js';
 
 vi.mock('@/config/server-config.js', () => ({
-  activeDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
+  activeDiscoveryConfig: vi.fn(() => ({
+    variableCacheTtlHours: 24,
+    clampLimits: true,
+    predicateLists: true,
+    shortTractFips: true,
+  })),
   getDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
   getServerConfig: vi.fn(() => ({
     censusApiKey: 'test-key',
@@ -163,6 +168,200 @@ const errorOf = (result: { structuredContent?: unknown }) =>
       error: { code: number; message: string; data: Record<string, unknown> };
     }
   ).error;
+
+describe('Census geography collections', () => {
+  const ucgid = 'pseudo(310M700US42660$0500000)';
+  const base = { ucgid, year: 2024, variables: ['B01003_001E'] };
+  const tools = [censusQueryData, censusCompareGeographies] as const;
+  const measure = { label: 'Population', predicateType: 'int' };
+
+  function collectionMetadata() {
+    serveMetadata('acs/acs5', 2024, {
+      ucgid: { label: 'Census Geographies' },
+      B01003_001E: measure,
+    });
+  }
+
+  it('keeps the full collection order and scope on both surfaces when paging', async () => {
+    collectionMetadata();
+    serveData('acs/acs5', 2024, () => [
+      ['NAME', 'B01003_001E', 'ucgid'],
+      ['Snohomish County', '8', '0500000US53061'],
+      ['King County', '9', '0500000US53033'],
+      ['Pierce County', '8', '0500000US53053'],
+    ]);
+    const first = await runToolContract(censusQueryData, { ...base, limit: 1 });
+    const last = await runToolContract(censusQueryData, { ...base, limit: 2, offset: 1 });
+    const past = await runToolContract(censusQueryData, { ...base, offset: 3 });
+
+    expect(first.structuredContent).toMatchObject({
+      ucgid,
+      totalCount: 3,
+      nextOffset: 1,
+      rows: [{ geography_fips: '033', geography_geoid: '53033' }],
+    });
+    expect(textOf(first)).toContain(ucgid);
+    expect(textOf(first)).toContain('**FIPS:** `033` · **GEOID:** `53033`');
+    expect(last.structuredContent).toMatchObject({
+      truncated: false,
+      rows: [{ geography_geoid: '53053' }, { geography_geoid: '53061' }],
+    });
+    expect(past.structuredContent).toMatchObject({ totalCount: 3, truncated: false, rows: [] });
+    expect(textOf(past)).toContain('past the last');
+    expect(dataCalls('acs/acs5', 2024).map((u) => [...u.searchParams.keys()])).toEqual(
+      Array.from({ length: 3 }, () => ['get', 'ucgid', 'key']),
+    );
+
+    const ranked = await runToolContract(censusCompareGeographies, { ...base, limit: 1 });
+    expect(ranked.structuredContent).toMatchObject({
+      ucgid,
+      scopeCount: 3,
+      totalCount: 3,
+      nextOffset: 1,
+      rows: [{ geography_geoid: '53033', rank: 1 }],
+    });
+    const subset = await runToolContract(censusCompareGeographies, {
+      ...base,
+      geographies: ['53053', '061'],
+      limit: 1,
+      offset: 1,
+    });
+    expect(subset.structuredContent).toMatchObject({
+      ucgid,
+      scopeCount: 3,
+      totalCount: 2,
+      truncated: false,
+      rows: [{ geography_geoid: '53061', rank: 1, scope_rank: 2 }],
+    });
+    expect(textOf(subset)).toContain(ucgid);
+    expect(textOf(subset)).toContain('**scopeCount:** 3');
+    expect(textOf(subset)).toContain('**Scope rank:** 2');
+  });
+
+  it('explains that an unmatched full GEOID can fall outside a collection', async () => {
+    collectionMetadata();
+    serveData('acs/acs5', 2024, () => [
+      ['NAME', 'B01003_001E', 'ucgid'],
+      ['King County', '9', '0500000US53033'],
+    ]);
+
+    const empty = await runToolContract(censusCompareGeographies, {
+      ...base,
+      geographies: ['06037'],
+    });
+    const partial = await runToolContract(censusCompareGeographies, {
+      ...base,
+      geographies: ['53033', '06037'],
+    });
+    expect(errorOf(empty).data).toMatchObject({
+      reason: 'no_data',
+      ucgid,
+      recovery: { hint: expect.stringContaining('outside this collection') },
+    });
+    expect(textOf(empty)).toContain('outside this collection');
+    expect(partial.structuredContent).toMatchObject({
+      notice: expect.stringContaining('outside this collection'),
+    });
+    expect(textOf(partial)).toContain('outside this collection');
+  });
+
+  it.each(tools)('rejects conflicting scopes before fetching metadata (%s)', async (tool) => {
+    const result = await runToolContract(tool, { ...base, geography_level: 'county' });
+    expect(errorOf(result).data.reason).toBe('ucgid_scope_conflict');
+    expect(textOf(result)).toContain('Pass ucgid by itself');
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(tools)('rejects a vintage that does not declare ucgid (%s)', async (tool) => {
+    serveMetadata('nonemp', 1997, { NESTAB: measure });
+    const result = await runToolContract(tool, {
+      ...base,
+      dataset: 'nonemp',
+      year: 1997,
+      variables: ['NESTAB'],
+    });
+    expect(errorOf(result).data.reason).toBe('ucgid_not_supported');
+    expect(textOf(result)).toContain('variables.json');
+    expect(calls.map((url) => url.pathname)).toEqual(['/data/1997/nonemp/variables.json']);
+  });
+
+  it.each(tools)(
+    'distinguishes an empty collection from an unsupported vintage (%s)',
+    async (tool) => {
+      collectionMetadata();
+      serveData('acs/acs5', 2024, () => new Response(null, { status: 204 }));
+      const result = await runToolContract(tool, base);
+      expect(errorOf(result).data).toMatchObject({ reason: 'no_data', ucgid });
+      expect(textOf(result)).toContain('Check the parent with GEO_ID');
+      expect(textOf(result)).toContain(ucgid);
+    },
+  );
+
+  it.each(tools)('rejects individual IDs and multiple collections (%s)', async (tool) => {
+    for (const invalid of ['0500000US53033', `${ucgid},${ucgid}`]) {
+      const result = await runToolContract(tool, { ...base, ucgid: invalid });
+      expect(result.isError).toBe(true);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('does not spend a get column on the ucgid echo and preserves explicit GEO_ID', async () => {
+    collectionMetadata();
+    const extra = Array.from({ length: 47 }, (_, i) => `V${i}`);
+    serveData('acs/acs5', 2024, () => [
+      ['NAME', 'B01003_001E', 'GEO_ID', ...extra, 'ucgid'],
+      ['ZCTA 98001', '12', '860Z200US98001', ...extra.map(() => '1'), '860Z200US98001'],
+    ]);
+    const result = await runToolContract(censusQueryData, {
+      ...base,
+      ucgid: 'pseudo(0500000US53033$8600000)',
+      variables: ['B01003_001E', 'GEO_ID', ...extra],
+    });
+    expect(getList(dataCalls('acs/acs5', 2024)[0])).toEqual([
+      'NAME',
+      'B01003_001E',
+      'GEO_ID',
+      ...extra,
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      rows: [
+        {
+          geography_fips: '98001',
+          geography_geoid: '98001',
+          variables: { GEO_ID: { value: '860Z200US98001' } },
+        },
+      ],
+    });
+    expect(textOf(result)).toContain('860Z200US98001');
+  });
+
+  it('matches both the historic shortened tract GEOID and its canonical collection GEOID', async () => {
+    const vintage = {
+      dataset: 'dec/pl',
+      year: 2000,
+      variables: ['PL001001'],
+      ucgid: 'pseudo(0500000US53033$1400000)',
+    };
+    serveMetadata('dec/pl', 2000, { ucgid: {}, PL001001: measure });
+    serveData('dec/pl', 2000, () => [
+      ['NAME', 'PL001001', 'ucgid'],
+      ['Census Tract 1', '5530', '1400000US53033000100'],
+      ['Census Tract 1.01', '3417', '1400000US53033000101'],
+    ]);
+    for (const entry of ['530330001', '53033000100']) {
+      const result = await runToolContract(censusCompareGeographies, {
+        ...vintage,
+        geographies: [entry],
+      });
+      expect(result.structuredContent).toMatchObject({
+        scopeCount: 2,
+        totalCount: 1,
+        rows: [{ geography_fips: '0001', geography_geoid: '53033000100', rank: 1, scope_rank: 1 }],
+      });
+      expect(textOf(result)).toContain('**FIPS:** `0001` · **GEOID:** `53033000100`');
+    }
+  });
+});
 
 describe('ACS missing-geography coverage on both client surfaces', () => {
   it.each([
@@ -1933,6 +2132,104 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     expect(pages[0]?.notice).not.toContain('census_compare_geographies');
   });
 
+  it('pages listed categories and identifies published values on both surfaces', async () => {
+    serveMetadata('cbp', 2023, cbpVariables);
+    const published = [
+      ['518210', 'Data processing, hosting, and related services', '277'],
+      ['5112', 'Software publishers', '577'],
+    ] as const;
+    serveData('cbp', 2023, (url) => {
+      const codes = url.searchParams.getAll('NAICS2017');
+      const rows = published.filter(([code]) => codes.includes(code));
+      return rows.length > 0
+        ? [
+            ['NAME', 'ESTAB', 'NAICS2017_LABEL', 'NAICS2017', 'state', 'county'],
+            ...rows.map(([code, label, estimate]) => [
+              'King County',
+              estimate,
+              label,
+              code,
+              '53',
+              '033',
+            ]),
+          ]
+        : new Response(null, { status: 204 });
+    });
+    const input = {
+      variables: ['ESTAB'],
+      geography_level: 'county',
+      geography_fips: '033',
+      parent_fips: '53',
+      dataset: 'cbp',
+      predicates: { naics2017: [' 5112 ', '518210', '999999'] },
+      limit: 1,
+    };
+    const first = await runToolContract(censusQueryData, input);
+    const second = await runToolContract(censusQueryData, { ...input, offset: 1 });
+    const past = await runToolContract(censusQueryData, { ...input, offset: 2 });
+    expect(paged(first)).toMatchObject({ totalCount: 2, nextOffset: 1, truncated: true });
+    expect(paged(first).notice).not.toContain('census_compare_geographies');
+    expect(textOf(first)).not.toContain('census_compare_geographies');
+    expect(paged(second)).toMatchObject({ totalCount: 2, totalRows: 1, truncated: false });
+    expect(paged(past)).toMatchObject({ totalCount: 2, rows: [], truncated: false });
+    expect(paged(past).notice).toContain('offset 2 is past');
+    expect(textOf(past)).toContain('offset 2 is past');
+    for (const [result, code, label, estimate] of [
+      [first, '5112', 'Software publishers', 577],
+      [second, '518210', 'Data processing, hosting, and related services', 277],
+    ] as const) {
+      expect(paged(result).rows[0]).toMatchObject({
+        geography_geoid: '53033',
+        variables: { ESTAB: { estimate } },
+        record: { NAICS2017: { code, label } },
+      });
+      expect(paged(result).notice).toContain('published combinations');
+      expect(textOf(result)).toContain(code);
+      expect(textOf(result)).toContain(label);
+      expect(textOf(result)).toContain('published combinations');
+    }
+    expect(dataCalls('cbp', 2023).map((url) => url.searchParams.getAll('NAICS2017'))).toEqual(
+      Array.from({ length: 3 }, () => ['5112', '518210', '999999']),
+    );
+    for (const [value, hint] of [
+      [['999998', '999999'], 'check the NAICS2017 values'],
+      ['5112,518210', '{"NAICS2017":["5112","518210"]}'],
+    ] as const) {
+      const empty = await runToolContract(censusQueryData, {
+        ...input,
+        predicates: { NAICS2017: value },
+      });
+      expect(errorOf(empty).data).toMatchObject({
+        reason: 'no_data',
+        recovery: { hint: expect.stringContaining(hint) },
+      });
+      expect(readParagraphs(textOf(empty)).join('\n')).toContain(hint);
+    }
+    const unknown = await runToolContract(censusQueryData, {
+      ...input,
+      predicates: { unknown: ['5112'] },
+    });
+    expect(errorOf(unknown).data.reason).toBe('predicate_not_supported');
+    expect(dataCalls('cbp', 2023)).toHaveLength(5);
+  });
+
+  it('rejects invalid list elements and keeps rankings scalar-only', async () => {
+    const query = await runToolContract(censusQueryData, { predicates: { NAICS2017: ['*'] } });
+    const rank = await runToolContract<(typeof allToolDefinitions)[number]>(
+      censusCompareGeographies,
+      {
+        variables: ['ESTAB'],
+        geography_level: 'county',
+        predicates: { NAICS2017: ['5112', '518210'] },
+      },
+    );
+    for (const result of [query, rank]) {
+      expect(errorOf(result).data.reason).toBe('invalid_arguments');
+      expect(textOf(result)).toContain('predicates.NAICS2017');
+    }
+    expect(calls).toEqual([]);
+  });
+
   /** `pep/charv` with its MONTH record dimension and one unset filter dimension. */
   const charvVariables = {
     POP: { label: 'Population', predicateType: 'int' },
@@ -1993,6 +2290,35 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     expect(notice).toContain('MONTH separates them');
     expect(notice).toContain('"4" (April) and "7" (July)');
     expect(textOf(result)).toContain('MONTH separates them');
+  });
+
+  it('renders the applied estimate year and specific recovery on query and rank surfaces', async () => {
+    serveCharvCounties(3);
+    const query = await runToolContract(
+      censusQueryData,
+      charvCounties({ predicates: { MONTH: '7' } }),
+    );
+    const rankInput = {
+      variables: ['POP'],
+      geography_level: 'county',
+      within: '53',
+      dataset: 'pep/charv',
+    };
+    const rank = await runToolContract(censusCompareGeographies, {
+      ...rankInput,
+      predicates: { MONTH: '7' },
+    });
+    for (const result of [query, rank]) {
+      expect(structured(result).rows.map((r) => r.applied_filters)).toEqual([
+        { YEAR: '2020' },
+        { YEAR: '2020' },
+        { YEAR: '2020' },
+      ]);
+      expect(structured(result).notice).toContain('{"YEAR": "2023"}');
+      expect(textOf(result)).toContain('{"YEAR": "2023"}');
+    }
+    const unpinned = await runToolContract(censusCompareGeographies, rankInput);
+    expect(errorOf(unpinned).data.reason).toBe('ambiguous_rows');
   });
 
   it('counts both pep/charv records per county against limit and keeps every notice', async () => {
@@ -2300,6 +2626,7 @@ describe('census_compare_geographies refuses a ranking it cannot make', () => {
     // #62: the message states what is missing; where to find codes is the hint's.
     expect(error.message).toBe('At least one variable code is required.');
     expect(error.data).toMatchObject({
+      reason: 'variables_required',
       variableCount: 0,
       recovery: {
         hint: 'Pass variable codes such as B01003_001E — census_search_variables finds them.',
@@ -2791,12 +3118,12 @@ const answerSplit =
                 key.startsWith(`${state}:`) &&
                 (fips === '*' || fips.split(',').some((one) => key === `${state}:${one}`)),
             );
-    const sent = url.searchParams.get('POPGROUP');
+    const sent = url.searchParams.getAll('POPGROUP');
     const published = (table: string, key: string) => model.publishes[key]?.[table] ?? [];
     const first = tableOf(measures[0] as string);
 
     const rows = keys.flatMap((key) => {
-      const groups = sent === '*' ? published(first, key) : [sent ?? '1002'];
+      const groups = sent.includes('*') ? published(first, key) : sent.length ? sent : ['1002'];
       return groups
         .filter((group) => published(first, key).includes(group))
         .map((group) => [
@@ -2808,13 +3135,13 @@ const answerSplit =
               ? (model.cells[`${code}|${group}|${key}`] ?? '100')
               : null;
           }),
-          ...(sent ? [group] : []),
+          ...(sent.length ? [group] : []),
           ...(level === 'county' ? [state, key.split(':')[1]] : [key === 'us' ? '1' : key]),
         ]);
     });
     if (rows.length === 0) return new Response(null, { status: 204 });
     const geoColumns = level === 'county' ? ['state', 'county'] : [level];
-    return [[...get, ...(sent ? ['POPGROUP'] : []), ...geoColumns], ...rows];
+    return [[...get, ...(sent.length ? ['POPGROUP'] : []), ...geoColumns], ...rows];
   };
 
 const popgroupDimension = (group: string) => ({
@@ -3056,6 +3383,22 @@ describe('dec/ddhcb results that can miss a group or geography carry the table g
 
 describe('dec/ddhca T02001–T02003 carry the same guidance (#68)', () => {
   const atUs = { dataset: 'dec/ddhca', geography_level: 'us', geography_fips: '1' };
+
+  it('names sibling tables when a POPGROUP list on one geography is partially published', async () => {
+    serveDdhca();
+
+    const result = await runToolContract(censusQueryData, {
+      dataset: 'dec/ddhca',
+      geography_level: 'state',
+      geography_fips: '02',
+      variables: ['T02002_001N'],
+      predicates: { POPGROUP: ['1360', '1002'] },
+    });
+
+    expect(structured(result).rows.map((row) => row.record?.POPGROUP?.code)).toEqual(['1360']);
+    expect(structured(result).notice).toContain('T02001 or T02003');
+    expect(readNotice(result)).toBe(structured(result).notice);
+  });
 
   it('no_data on T02003_001N for 1360 names T02001 and T02002', async () => {
     serveDdhca();
@@ -4471,7 +4814,13 @@ describe('no error repeats itself between its message and its recovery hint (#62
 
   /** Configure the server with no key, as an unset, blank, or unsubstituted one parses. */
   const unsetKey = () => {
-    vi.mocked(getServerConfig).mockReturnValue({ variableCacheTtlHours: 24, clampLimits: true });
+    vi.mocked(getServerConfig).mockReturnValue({
+      variableCacheTtlHours: 24,
+      clampLimits: true,
+      shortTractFips: true,
+      predicateLists: true,
+      partialVariableLookup: true,
+    });
   };
 
   interface Scenario {
@@ -4633,6 +4982,34 @@ describe('no error repeats itself between its message and its recovery hint (#62
   const atState = { geography_level: 'state', geography_fips: '53' };
 
   const scenarios: Scenario[] = [
+    ...[query, compare].flatMap((definition) => {
+      const collection = {
+        ucgid: 'pseudo(310M700US42660$0500000)',
+        variables: ['B19013_001E'],
+        year: 2024,
+      };
+      return [
+        {
+          tool: definition,
+          reason: 'ucgid_scope_conflict',
+          label: 'competing geography scopes',
+          input: { ...collection, geography_level: 'county' },
+        },
+        {
+          tool: definition,
+          reason: 'ucgid_not_supported',
+          label: 'a vintage without collection support',
+          input: collection,
+          serve: serveAcs,
+        },
+        {
+          tool: definition,
+          reason: 'geography_scope_required',
+          label: 'no collection or standard geography',
+          input: { variables: ['B19013_001E'] },
+        },
+      ];
+    }),
     // census_search_variables
     ...(['bogus', 'profile'] as const).map((dataset) => ({
       tool: tool('census_search_variables'),
@@ -4915,7 +5292,7 @@ describe('no error repeats itself between its message and its recovery hint (#62
     },
     {
       tool: tool('census_resolve_geography'),
-      reason: undefined,
+      reason: 'name_required',
       label: 'a blank name',
       input: { name: '   ' },
     },
@@ -5128,8 +5505,7 @@ describe('no error repeats itself between its message and its recovery hint (#62
         },
         {
           tool: definition,
-          // census_query_data also takes a table in group, so its refusal names a reason (#88).
-          reason: definition === query ? 'variables_or_group_required' : undefined,
+          reason: definition === query ? 'variables_or_group_required' : 'variables_required',
           label: 'only blank codes',
           input: { ...base, variables: ['  '] },
         },
@@ -6511,6 +6887,18 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     ['county', ['53', '053'], 'Pierce County, Washington', '918993'],
     ['county', ['53', '061'], 'Snohomish County, Washington', '8200'],
     ['place', ['53', '53545'], 'Pasco city, Washington', '7700'],
+    [
+      'state legislative district (upper chamber)',
+      ['53', '001'],
+      'Senate District 1, Washington',
+      '9000',
+    ],
+    [
+      'state legislative district (upper chamber)',
+      ['02', '00A'],
+      'Senate District A, Alaska',
+      '35000',
+    ],
     ['tract', ['29', '213', '480108'], 'Census Tract 4801.08; Taney County; Missouri', '4100'],
     ['tract', ['53', '033', '007101'], 'Census Tract 71.01; King County; Washington', '3700'],
     [
@@ -6661,9 +7049,8 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
 
   it.each([
     ['county', '51', { parent_fips: '53' }, 'state:53'],
-    ['county', '53053', { parent_fips: '*' }, 'state:*'],
     ['zip code tabulation area', '5398109', {}, null],
-    ['state legislative district (upper chamber)', '53001', { parent_fips: '53' }, 'state:53'],
+    ['state legislative district (upper chamber)', '0200A', { parent_fips: '02' }, 'state:02'],
   ])(
     'sends %s %j as written and finds no row (characterization)',
     async (level, fips, extra, scope) => {
@@ -6676,15 +7063,26 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     },
   );
 
-  it.each([
-    ['zip code tabulation area', '5398109', {}],
-    ['state legislative district (upper chamber)', '53001', { parent_fips: '53' }],
-  ])(
-    'adds no GEOID form to the no_data hint of %s, a level the reading leaves alone (characterization)',
-    async (level, fips, extra) => {
-      const result = await query(level, fips, extra);
+  it('adds no GEOID form to the no_data hint of a ZCTA (characterization)', async () => {
+    const result = await query('zip code tabulation area', '5398109');
+    expect(hintOf(result)).not.toContain('GEOID');
+  });
 
-      expect(hintOf(result)).not.toContain('GEOID');
+  it.each([
+    ['53001', {}, '001', '53', '53001'],
+    ['53001', { parent_fips: '53' }, '001', '53', '53001'],
+    ['00A', { parent_fips: '02' }, '00A', '02', '0200A'],
+  ] as const)(
+    'matches upper legislative district input %j under %j',
+    async (input, extra, code, state, geoid) => {
+      const result = await query('state legislative district (upper chamber)', input, extra);
+      expect(sent()).toEqual([
+        [`state legislative district (upper chamber):${code}`, `state:${state}`],
+      ]);
+      expect(structured(result).rows).toMatchObject([
+        { geography_fips: code, geography_geoid: geoid },
+      ]);
+      expect(textOf(result)).toContain(`\`${geoid}\``);
     },
   );
 
@@ -6786,6 +7184,20 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     expect(sent()).toEqual([]);
   });
 
+  it('retains cross-state GEOID guidance for a wildcard state before any data request', async () => {
+    const result = await query('county', '53033,06037', { parent_fips: '*' });
+    expect(errorOf(result).data).toMatchObject({
+      reason: 'parent_required',
+      missingParents: ['state'],
+    });
+    expect(hintOf(result)).toContain('set parent_fips to one 2-digit state FIPS');
+    expect(hintOf(result)).toContain(
+      'pass them as geographies to census_compare_geographies, or make one call per state',
+    );
+    expect(recoveryShown(result)).toBe(hintOf(result));
+    expect(sent()).toEqual([]);
+  });
+
   it.each([
     [
       'county',
@@ -6872,7 +7284,7 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     const description = censusQueryData.input.shape.geography_fips.description;
 
     expect(description).toContain(
-      'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (unified), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53".',
+      'A full numeric GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53".',
     );
     expect(description).toContain(
       'The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row.',
@@ -6943,7 +7355,7 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
 
 /**
  * Modelled on api.census.gov answers probed on 2026-11-26. dec/pl 2000 lists King County's Tract 71
- * as "0071" (GEOID 530330071, PL001001 1,809) beside Tract 4.01 as "000401", and answers
+ * as "0071" (GEOID 53033007100, PL001001 1,809) beside Tract 4.01 as "000401", and answers
  * `for=tract:007100` and blocks under `in=…tract:007100` with a 204, as it answers `tract:0004`.
  * acs/acs5 2009 and dec/pl 2010 list Tract 71 as "007100". Tract 71's and Block 1000's (87)
  * populations are the published ones; the rest are the fixture's own.
@@ -6958,7 +7370,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     PL001001: { label: 'Total', concept: 'RACE', predicateType: 'int' },
   };
   const SHORTENED =
-    'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, the form its rows and GEOIDs carry, so';
+    'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, so';
 
   /** A published geography: its level, its codes from the state down, its name, its population. */
   type Published = [level: string, codes: string[], name: string, population: string];
@@ -7090,7 +7502,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     expect(row).toMatchObject({
       geography_name: 'Census Tract 71, King County, Washington',
       geography_fips: '0071',
-      geography_geoid: '530330071',
+      geography_geoid: '53033007100',
     });
     expect(structured(result).rows[0]?.variables.PL001001?.estimate).toBe(1809);
     expect(textOf(result)).toContain('1,809');
@@ -7111,23 +7523,40 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     expect(structured(result).notice).toBe(`${SHORTENED} "007100" was read as "0071".`);
   });
 
+  it('accepts the short parent through paging and emits canonical block GEOIDs', async () => {
+    const args = { geography_level: 'block', ...KING, tract_fips: '0071', limit: 1 };
+    const first = await query('*', args);
+    const second = await query('*', { ...args, offset: 1 });
+    const past = await query('*', { ...args, offset: 2 });
+
+    expect(sent()).toEqual(
+      Array.from({ length: 3 }, () => ['block:*', 'state:53 county:033 tract:0071']),
+    );
+    expect(geoidsOf(first)).toEqual(['530330071001000']);
+    expect(textOf(first)).toContain('`530330071001000`');
+    expect(first.structuredContent).toMatchObject({ truncated: true, nextOffset: 1 });
+    expect(geoidsOf(second)).toEqual(['530330071001001']);
+    expect(geoidsOf(past)).toEqual([]);
+    expect(past.structuredContent).toMatchObject({ truncated: false, totalCount: 2 });
+  });
+
   it('returns "0071,007100,000401" as two rows with no unmatched-code notice', async () => {
     const result = await query('0071,007100,000401', KING);
 
     expect(sent()).toEqual([['tract:0071,000401', 'state:53 county:033']]);
-    expect(geoidsOf(result)).toEqual(['53033000401', '530330071']);
+    expect(geoidsOf(result)).toEqual(['53033000401', '53033007100']);
     expect(structured(result).notice).toBe(`${SHORTENED} "007100" was read as "0071".`);
   });
 
   it.each([
-    ['tract', '53033007100', 'tract:0071', 'state:53 county:033', ['530330071'], true],
-    ['tract', '530330071', 'tract:0071', 'state:53 county:033', ['530330071'], false],
+    ['tract', '53033007100', 'tract:0071', 'state:53 county:033', ['53033007100'], true],
+    ['tract', '530330071', 'tract:0071', 'state:53 county:033', ['53033007100'], false],
     [
       'block',
       '530330071001000',
       'block:1000',
       'state:53 county:033 tract:0071',
-      ['5303300711000'],
+      ['530330071001000'],
       true,
     ],
     [
@@ -7135,7 +7564,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
       '5303300711000',
       'block:1000',
       'state:53 county:033 tract:0071',
-      ['5303300711000'],
+      ['530330071001000'],
       false,
     ],
   ])(
@@ -7239,42 +7668,43 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
       ...input,
     });
 
-  it.each([['53033007100'], ['007100']])(
-    'census_compare_geographies matches Tract 71 for [%j], naming the form it was read as',
-    async (entry) => {
+  it.each([
+    ['53033007100', undefined],
+    ['530330071', undefined],
+    ['007100', `${SHORTENED} "007100" was read as "0071".`],
+  ])(
+    'census_compare_geographies matches Tract 71 for [%j] using the canonical GEOID',
+    async (entry, expectedNotice) => {
       const result = await compare({ geographies: [entry] });
 
       expect(result.isError).toBeFalsy();
-      expect(geoidsOf(result)).toEqual(['530330071']);
+      expect(geoidsOf(result)).toEqual(['53033007100']);
+      expect(textOf(result)).toContain('`53033007100`');
       const notice = structured(result).notice;
-      expect(notice).toBe(
-        `${SHORTENED} "${entry}" was read as "${entry === '007100' ? '0071' : '530330071'}".`,
-      );
-      expect(readNotice(result)).toBe(notice);
+      expect(notice).toBe(expectedNotice);
+      if (expectedNotice) expect(readNotice(result)).toBe(expectedNotice);
     },
   );
 
-  it('census_compare_geographies matches "530330071" and "000401" as written, with no notice', async () => {
+  it('census_compare_geographies matches "530330071" and "000401" with no notice', async () => {
     const result = await compare({ geographies: ['530330071', '000401'] });
 
     // Ranked by PL001001, highest first.
-    expect(geoidsOf(result)).toEqual(['53033000401', '530330071']);
+    expect(geoidsOf(result)).toEqual(['53033000401', '53033007100']);
     expect(structured(result)).not.toHaveProperty('notice');
   });
 
   it('census_compare_geographies names an entry it read in neither listed form as unmatched, as written', async () => {
     const result = await compare({ geographies: ['53033007100', '53033999900'] });
 
-    expect(geoidsOf(result)).toEqual(['530330071']);
+    expect(geoidsOf(result)).toEqual(['53033007100']);
     const notice = structured(result).notice ?? '';
-    expect(notice).toContain(
-      `${SHORTENED} "53033007100" was read as "530330071" and "53033999900" was read as "530339999".`,
-    );
+    expect(notice).not.toContain(SHORTENED);
     expect(notice).toContain('No tract matched 1 of the requested geographies: 53033999900.');
     expect(readNotice(result)).toBe(notice);
   });
 
-  it('census_compare_geographies names the form a lone unmatched entry was read as in its no_data hint', async () => {
+  it('census_compare_geographies names a lone unmatched canonical entry as written in no_data', async () => {
     const result = await compare({ geographies: ['53033999900'] });
 
     const error = errorOf(result);
@@ -7283,9 +7713,8 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
       'None of the 1 requested geographies matched a tract in dec/pl (2000): 53033999900.',
     );
     const hint = hintOf(result);
-    expect(hint).toContain(
-      `${SHORTENED} "53033999900" was read as "530339999". dec/pl (2000) publishes census tracts as drawn for the 2000 Census`,
-    );
+    expect(hint).not.toContain(SHORTENED);
+    expect(hint).toContain('dec/pl (2000) publishes census tracts as drawn for the 2000 Census');
     expect(recoveryShown(result)).toBe(hint);
   });
 
@@ -7305,7 +7734,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     [
       'census_query_data geography_fips',
       censusQueryData.input.shape.geography_fips.description,
-      'On dec/pl 2000 a tract or block GEOID carrying a 4-digit tract (9 or 13 digits) is read the same way.',
+      'On dec/pl 2000, legacy GEOIDs carrying a 4-digit tract still work.',
     ],
     [
       'census_query_data tract_fips',
@@ -7315,7 +7744,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     [
       'census_compare_geographies geographies',
       censusCompareGeographies.input.shape.geographies.description,
-      'dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits (Tract 71 is "0071", GEOID "530330071"), so there an entry carrying such a tract in 6 digits ("007100", "53033007100") matches it, and the notice names the form it was read as.',
+      'On dec/pl 2000, whole-number tracts have a 4-digit bare code ("0071") and a full GEOID ("53033007100"). The 6-digit bare code ("007100") and legacy short GEOID ("530330071") also match.',
     ],
   ])(
     '%s describes the 4-digit form dec/pl 2000 lists a tract by',

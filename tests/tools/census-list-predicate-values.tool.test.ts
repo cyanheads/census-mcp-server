@@ -316,6 +316,57 @@ describe('censusListPredicateValues — dimensions with no published value list'
     expect(getEnrichment(ctx).notice).not.toContain('within_naics');
   });
 
+  it('offers both publication scopes for one unscoped county code on both client surfaces', async () => {
+    mockFindVariable.mockResolvedValue({ ...empszes, code: 'LFO', labelAttribute: 'LFO_LABEL' });
+    mockGetFilterDimensions.mockResolvedValue([
+      { code: 'NAICS2017', label: 'Industry', concept: '', predicateType: 'string' },
+    ]);
+    mockFetchPredicateValues.mockResolvedValue([{ code: '001', label: 'All establishments' }]);
+    const input = { predicate: 'LFO', dataset: 'cbp', geography_level: 'county' };
+
+    for (const args of [input, { ...input, within_naics: '62', offset: 1 }]) {
+      const result = await runToolContract(censusListPredicateValues, args);
+      const structured = result.structuredContent;
+      expect(structured).toMatchObject({ totalCount: 1 });
+      const surfaces = [
+        typeof structured === 'object' && structured !== null && 'notice' in structured
+          ? structured.notice
+          : undefined,
+        result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n'),
+      ];
+      for (const surface of surfaces) {
+        expect(surface).toContain('geography_level: "us"');
+        expect(surface).toContain('Only one code came back for LFO');
+        expect(surface).not.toContain('which is what a dimension published per industry');
+        expect(surface).toContain(args === input ? 'within_naics' : 'NAICS2017=62');
+      }
+    }
+    expect(mockFetchPredicateValues).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not treat one search match as a one-code live enumeration', async () => {
+    mockFindVariable.mockResolvedValue(empszes);
+    mockGetFilterDimensions.mockResolvedValue([
+      { code: 'NAICS2017', label: 'Industry', concept: '', predicateType: 'string' },
+    ]);
+    mockFetchPredicateValues.mockResolvedValue([
+      { code: '001', label: 'All establishments' },
+      { code: '273', label: '5,000 employees or more' },
+    ]);
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'EMPSZES',
+      dataset: 'cbp',
+      geography_level: 'county',
+      query: '273',
+      limit: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      values: [{ code: '273' }],
+      notice: expect.not.stringContaining('Only one code came back'),
+    });
+  });
+
   it('scopes the enumeration by the dataset own NAICS dimension and flags the limit', async () => {
     mockFindVariable.mockResolvedValue({
       code: 'TAXSTAT',

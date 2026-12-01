@@ -42,6 +42,9 @@ describe('server startup', () => {
   it.each([
     ['CENSUS_VARIABLE_CACHE_TTL_HOURS', 'abc'],
     ['CENSUS_CLAMP_LIMITS', 'maybe'],
+    ['CENSUS_PARTIAL_VARIABLE_LOOKUP', 'maybe'],
+    ['CENSUS_SHORT_TRACT_FIPS', 'maybe'],
+    ['CENSUS_PREDICATE_LISTS', 'maybe'],
   ])('fails to start on %s=%s, naming the variable in the banner', async (name, value) => {
     const { code, stderr } = await start({ [name]: value });
 

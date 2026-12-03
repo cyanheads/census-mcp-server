@@ -82,10 +82,39 @@ describe('splitGeoid — the levels a GEOID is read at', () => {
     ['county', '', 'empty'],
     ['state', '53', 'a level whose GEOID is its code'],
     ['zip code tabulation area', '5398109', 'a level with no layout'],
-    ['state legislative district (upper chamber)', '0200A', 'not all digits'],
     ['state legislative district (lower chamber)', '01A', 'a bare alphanumeric code'],
+    ['place', '53A3000', 'a letter in a code only digits make up'],
+    ['school district (unified)', '53038A0', 'a letter in a code only digits make up'],
+    ['tract', '53033A07101', 'a letter in a code only digits make up'],
+    ['state legislative district (upper chamber)', '0A00B', 'a letter in the state'],
+    [
+      'state legislative district (upper chamber)',
+      '0200b',
+      'a lowercase letter the Census never serves',
+    ],
+    ['state legislative district (lower chamber)', '50A 1', 'a space inside the code'],
+    ['congressional district', '06-1', 'a hyphen in a congressional district'],
   ])('reads %s %j as no GEOID: %s', (level, member) => {
     expect(splitGeoid(level, member, ACS)).toBeUndefined();
+  });
+
+  /**
+   * The Census serves letters in a state legislative district's own code (Alaska's senate "00B",
+   * Vermont's "WAS" and "WA4", Massachusetts' "D18"), a hyphen in Vermont's house districts
+   * ("A-1"), and "ZZ" for the part of a state no congressional district covers. The state before
+   * them stays two digits.
+   */
+  it.each([
+    ['state legislative district (upper chamber)', '0200B', '02', '00B'],
+    ['state legislative district (upper chamber)', '50WAS', '50', 'WAS'],
+    ['state legislative district (upper chamber)', '25D18', '25', 'D18'],
+    ['state legislative district (upper chamber)', '53036', '53', '036'],
+    ['state legislative district (lower chamber)', '50WA4', '50', 'WA4'],
+    ['state legislative district (lower chamber)', '50A-1', '50', 'A-1'],
+    ['state legislative district (lower chamber)', '50ZZZ', '50', 'ZZZ'],
+    ['congressional district', '09ZZ', '09', 'ZZ'],
+  ])('reads a %s GEOID %j with the letters its code carries', (level, member, state, code) => {
+    expect(splitGeoid(level, member, ACS)).toEqual({ parents: { state }, code });
   });
 });
 
@@ -137,6 +166,27 @@ describe('readGeoids — a geography_fips list read against the scope', () => {
       scope({ state: '53', county: '033', tract: '007101' }),
     ],
     ['county subdivision', '0900133620', NO_SCOPE, '33620', scope({ state: '09', county: '001' })],
+    [
+      'state legislative district (upper chamber)',
+      '0200B',
+      NO_SCOPE,
+      '00B',
+      scope({ state: '02' }),
+    ],
+    [
+      'state legislative district (lower chamber)',
+      '50WA4,50A-1',
+      scope({ state: '50' }),
+      'WA4,A-1',
+      scope({ state: '50' }),
+    ],
+    [
+      'state legislative district (lower chamber)',
+      '2701A',
+      scope({ state: '27' }),
+      '01A',
+      scope({ state: '27' }),
+    ],
   ])('sends %s %j under %j as %j, with the scope %j', (level, fips, given, sent, expectedScope) => {
     const reading = readGeoids(level, fips, given, ACS);
 
@@ -227,8 +277,8 @@ describe('readGeoids — a geography_fips list read against the scope', () => {
 
   it.each([
     ['state legislative district (upper chamber)', '00A', '02'],
-    ['state legislative district (lower chamber)', '2701A', '27'],
-  ])('preserves nonnumeric %s inputs such as %s', (level, fips, state) => {
+    ['state legislative district (lower chamber)', '01A', '27'],
+  ])('preserves a bare alphanumeric %s code such as %s', (level, fips, state) => {
     const given = scope({ state });
     expect(readGeoids(level, fips, given, ACS)).toMatchObject({
       geographyFips: fips,

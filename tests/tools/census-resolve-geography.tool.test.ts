@@ -7,6 +7,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusResolveGeography } from '@/mcp-server/tools/definitions/census-resolve-geography.tool.js';
+import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
 import { readNotice } from '../helpers/markdown-readback.js';
 
 vi.mock('@/services/geography/geography-service.js', () => ({
@@ -448,6 +449,221 @@ describe('censusResolveGeography', () => {
     expect(shape.place_fips.description).toContain('street address');
   });
 
+  /** What the service resolves "400 Broad St, Seattle, WA 98109" to, with every address field. */
+  const broadStResolved = {
+    name: '400 BROAD ST, SEATTLE, WA, 98109',
+    geographyType: 'tract',
+    stateFips: '53',
+    countyFips: '033',
+    tractFips: '007101',
+    fipsSummary: '007101',
+    congressionalDistrictFips: '07',
+    congress: 119,
+    stateLegislativeDistrictUpperFips: '036',
+    stateLegislativeDistrictLowerFips: '036',
+    legislativeDistrictYear: 2024,
+    schoolDistrictUnifiedFips: '07710',
+    // No address has all three; each is rendered on its own.
+    schoolDistrictElementaryFips: '06300',
+    schoolDistrictSecondaryFips: '06330',
+    zctaFips: '98109',
+    cbsaFips: '42660',
+    latitude: 47.619822816651,
+    longitude: -122.348868336565,
+  };
+
+  it("hands over an address's districts, ZCTA, metro area, and coordinates, on both surfaces", async () => {
+    mockResolveGeography.mockResolvedValue(broadStResolved);
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '400 Broad St, Seattle, WA 98109',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      congressional_district_fips: '07',
+      congress: 119,
+      state_legislative_district_upper_fips: '036',
+      state_legislative_district_lower_fips: '036',
+      legislative_district_year: 2024,
+      school_district_unified_fips: '07710',
+      school_district_elementary_fips: '06300',
+      school_district_secondary_fips: '06330',
+      zcta_fips: '98109',
+      cbsa_fips: '42660',
+      latitude: 47.619822816651,
+      longitude: -122.348868336565,
+    });
+    const text = result.content.map((c) => (c as { text?: string }).text ?? '').join('\n');
+    for (const line of [
+      '**Congressional district FIPS:** `07` (119th Congress) — use as `geography_fips` at `geography_level` "congressional district" with `state_fips` as `parent_fips`',
+      '**State legislative district (upper chamber) FIPS:** `036` — use as `geography_fips` at `geography_level` "state legislative district (upper chamber)" with `state_fips` as `parent_fips`',
+      '**State legislative district (lower chamber) FIPS:** `036` — use as `geography_fips` at `geography_level` "state legislative district (lower chamber)" with `state_fips` as `parent_fips`',
+      '**Legislative district year:** `2024` — the state legislative district plan both chamber codes come from',
+      '**School district (unified) FIPS:** `07710` — use as `geography_fips` at `geography_level` "school district (unified)" with `state_fips` as `parent_fips`',
+      '**School district (elementary) FIPS:** `06300` — use as `geography_fips` at `geography_level` "school district (elementary)" with `state_fips` as `parent_fips`',
+      '**School district (secondary) FIPS:** `06330` — use as `geography_fips` at `geography_level` "school district (secondary)" with `state_fips` as `parent_fips`',
+      '**ZCTA FIPS:** `98109` — use as `geography_fips` at `geography_level` "zip code tabulation area", with no `parent_fips` on acs/acs5 from 2020',
+      '**Metro/micro area FIPS:** `42660` — use as `geography_fips` at `geography_level` "metropolitan statistical area/micropolitan statistical area", with no `parent_fips`',
+      '**Coordinates:** latitude `47.619822816651`, longitude `-122.348868336565`',
+    ]) {
+      expect(text).toContain(line);
+    }
+  });
+
+  it('renders none of the address lines for a result that carries none of their fields', () => {
+    const text = (
+      censusResolveGeography.format!({
+        name: 'King County, Washington',
+        geography_type: 'county',
+        state_fips: '53',
+        county_fips: '033',
+        fips_summary: '033',
+      })[0] as { text: string }
+    ).text;
+
+    for (const label of [
+      'Congressional',
+      'legislative',
+      'School district',
+      'ZCTA FIPS',
+      'Metro/micro',
+      'Coordinates',
+    ]) {
+      expect(text).not.toContain(label);
+    }
+  });
+
+  it.each([
+    [111, '111th'],
+    [112, '112th'],
+    [113, '113th'],
+    [121, '121st'],
+    [122, '122nd'],
+    [123, '123rd'],
+  ])('names congress %d as the %s Congress', (congress, ordinal) => {
+    const text = (
+      censusResolveGeography.format!({
+        name: '1 MAIN ST',
+        geography_type: 'tract',
+        state_fips: '53',
+        fips_summary: '007101',
+        congressional_district_fips: '07',
+        congress,
+      })[0] as { text: string }
+    ).text;
+
+    expect(text).toContain(`\`07\` (${ordinal} Congress)`);
+  });
+
+  it('describes each address field with the level it is queried at, and the vintage it is drawn from', () => {
+    const shape = censusResolveGeography.output.shape;
+    const year = latestYearOf('acs/acs5');
+
+    expect(shape.congressional_district_fips.description).toContain('"congressional district"');
+    expect(shape.congress.description).toContain(`acs/acs5 ${year}`);
+    expect(shape.state_legislative_district_upper_fips.description).toContain(
+      '"state legislative district (upper chamber)"',
+    );
+    expect(shape.state_legislative_district_lower_fips.description).toContain(
+      '"state legislative district (lower chamber)"',
+    );
+    expect(shape.legislative_district_year.description).toContain(`acs/acs5 ${year}`);
+    expect(shape.school_district_unified_fips.description).toContain('"school district (unified)"');
+    expect(shape.school_district_elementary_fips.description).toContain(
+      '"school district (elementary)"',
+    );
+    expect(shape.school_district_secondary_fips.description).toContain(
+      '"school district (secondary)"',
+    );
+    expect(shape.zcta_fips.description).toContain('"zip code tabulation area"');
+    expect(shape.cbsa_fips.description).toContain(
+      '"metropolitan statistical area/micropolitan statistical area"',
+    );
+    expect(shape.latitude.description).toContain('as the Census Geocoder returns it');
+    expect(shape.longitude.description).toContain('as the Census Geocoder returns it');
+    expect(censusResolveGeography.description).toContain('congressional district');
+    expect(censusResolveGeography.description).toContain(`acs/acs5 ${year}`);
+  });
+
+  /** An address whose matches share every core code but split on a district and the metro area. */
+  const splitResolved = {
+    name: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+    geographyType: 'tract',
+    stateFips: '25',
+    countyFips: '013',
+    tractFips: '800202',
+    fipsSummary: '800202',
+    zctaFips: '01151',
+    latitude: 42.16,
+    longitude: -72.51,
+    addressMatches: {
+      omitted: ['congressionalDistrictFips', 'cbsaFips'],
+      matches: [
+        {
+          matchedAddress: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+          values: { congressionalDistrictFips: '01', cbsaFips: '44140' },
+        },
+        {
+          matchedAddress: '1 MAIN STREET, SPRINGFIELD, MA, 01151',
+          values: { congressionalDistrictFips: '02' },
+        },
+      ],
+    },
+  };
+
+  it("names each match's value of the codes left out, an absent one included, on both surfaces", async () => {
+    mockResolveGeography.mockResolvedValue(splitResolved);
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '1 Main St, Springfield, MA',
+    });
+
+    const split =
+      'The Census Geocoder matched 2 addresses that share every code this result reports but differ in congressional_district_fips and cbsa_fips, which are left out: "1 MAIN ST, SPRINGFIELD, MA, 01151" (congressional_district_fips 01, cbsa_fips 44140) and "1 MAIN STREET, SPRINGFIELD, MA, 01151" (congressional_district_fips 02, no cbsa_fips). The name and coordinates are the first\'s; re-call census_resolve_geography with one of these addresses to resolve it alone.';
+    const structured = result.structuredContent as Record<string, unknown>;
+    // The split leads, and the 2020-tract note every address result carries follows it.
+    expect(
+      String(structured.notice).startsWith(`${split} Tract 800202 is a 2020 census tract`),
+    ).toBe(true);
+    expect(readNotice(result)).toBe(structured.notice);
+    expect(structured).toMatchObject({ zcta_fips: '01151', fips_summary: '800202' });
+    for (const field of ['congressional_district_fips', 'cbsa_fips', 'address_matches']) {
+      expect(structured).not.toHaveProperty(field);
+    }
+  });
+
+  it('offers no re-call by address when two matches carry the same address', async () => {
+    mockResolveGeography.mockResolvedValue({
+      ...splitResolved,
+      addressMatches: {
+        omitted: ['zctaFips'],
+        matches: [
+          { matchedAddress: '1 MAIN ST, SPRINGFIELD, MA, 01151', values: { zctaFips: '01151' } },
+          { matchedAddress: '1 MAIN ST, SPRINGFIELD, MA, 01151', values: { zctaFips: '01105' } },
+        ],
+      },
+    });
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '1 Main St, Springfield, MA',
+    });
+
+    expect((result.structuredContent as { notice: string }).notice).toContain(
+      '"1 MAIN ST, SPRINGFIELD, MA, 01151" (zcta_fips 01151) and "1 MAIN ST, SPRINGFIELD, MA, 01151" (zcta_fips 01105). The name and coordinates are the first\'s. Tract',
+    );
+  });
+
+  it('describes which multiple matches fail and which resolve with the codes they agree on', () => {
+    const name = censusResolveGeography.input.shape.name.description ?? '';
+    const notice = censusResolveGeography.enrichment?.notice.description ?? '';
+    const entry = censusResolveGeography.errors?.find((e) => e.reason === 'ambiguous_name');
+
+    expect(name).toContain('block group');
+    expect(name).toContain('"100 State St, Chicago, IL"');
+    expect(entry?.when).toContain('block group');
+    expect(notice).toContain('matched addresses');
+  });
+
   it('says a census-designated place is one, on both surfaces', async () => {
     mockResolveGeography.mockResolvedValue({
       name: 'Bethesda CDP',
@@ -655,6 +871,17 @@ describe('censusResolveGeography', () => {
     expect(recovery('county_scope_unsupported')).toBe(
       'Drop county_fips, or set geography_type to "county", "county subdivision", or "tract" to use it.',
     );
+  });
+
+  it('declares ambiguous_name for a street address matched in several geographies, and says how to pick one', () => {
+    const entry = censusResolveGeography.errors?.find((e) => e.reason === 'ambiguous_name');
+
+    expect(entry?.when).toContain('street address');
+    // A street address takes no county_fips, so its step is the matched address or a ZIP.
+    expect(entry?.recovery).toMatch(/street address, re-call with the matched address .*ZIP code/);
+    const name = censusResolveGeography.input.shape.name.description ?? '';
+    expect(name).toContain('"1 Main St, Springfield, MA"');
+    expect(name).toContain('ambiguous_name');
   });
 
   it('throws ambiguous_name when service rejects with ambiguity', async () => {
@@ -909,6 +1136,102 @@ describe('censusResolveGeography — a resolved tract is a 2020 tract (#94)', ()
     expect(entry?.when).toContain("the call's 50-second upstream budget");
     expect(entry?.recovery).toBe(
       'Retry the request; if it keeps failing, the Census geography service is temporarily unavailable.',
+    );
+  });
+});
+
+describe('censusResolveGeography — an Island Area names where its data is (#118)', () => {
+  const GUAM_NOTICE =
+    'Guam (state 66) is an Island Area: of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.';
+
+  it.each([
+    ['the area itself', 'Guam', { name: 'Guam', geographyType: 'state', fipsSummary: '66' }],
+    [
+      'a place in it',
+      'Dededo, GU',
+      { name: 'Dededo CDP', geographyType: 'place', placeFips: '27400', fipsSummary: '27400' },
+    ],
+    [
+      'a county in it',
+      'Guam, GU',
+      { name: 'Guam', geographyType: 'county', countyFips: '010', fipsSummary: '010' },
+    ],
+  ])('carries the notice on both surfaces for %s', async (_kind, name, fields) => {
+    mockResolveGeography.mockResolvedValue({ stateFips: '66', ...fields });
+
+    const result = await runToolContract(censusResolveGeography, { name });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ state_fips: '66', notice: GUAM_NOTICE });
+    expect(readNotice(result)).toBe(GUAM_NOTICE);
+  });
+
+  it('keys on the resolved state, naming each Island Area', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: 'Saipan Municipality',
+      geographyType: 'county',
+      stateFips: '69',
+      countyFips: '110',
+      fipsSummary: '110',
+    });
+
+    const result = await runToolContract(censusResolveGeography, { name: 'Saipan, MP' });
+
+    expect((result.structuredContent as { notice: string }).notice).toBe(
+      'The Commonwealth of the Northern Mariana Islands (state 69) is an Island Area: of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.',
+    );
+  });
+
+  it('replaces the tract notice, whose ACS and 2020 Census claims do not hold there', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: 'Census Tract 9501; Guam; Guam',
+      geographyType: 'tract',
+      stateFips: '66',
+      countyFips: '010',
+      tractFips: '950100',
+      fipsSummary: '950100',
+    });
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: 'Census Tract 9501, Guam, GU',
+    });
+
+    expect((result.structuredContent as { notice: string }).notice).toBe(GUAM_NOTICE);
+    expect(readNotice(result)).toBe(GUAM_NOTICE);
+  });
+
+  it.each([
+    ['Puerto Rico', { name: 'Puerto Rico', geographyType: 'state', stateFips: '72' }, '72'],
+    ['a state', { name: 'Washington', geographyType: 'state', stateFips: '53' }, '53'],
+    ['DC', { name: 'District of Columbia', geographyType: 'state', stateFips: '11' }, '11'],
+    [
+      'a place in Puerto Rico',
+      { name: 'San Juan zona urbana', geographyType: 'place', stateFips: '72', placeFips: '76770' },
+      '76770',
+    ],
+    [
+      'a metro area, which has no state',
+      {
+        name: 'Seattle-Tacoma-Bellevue, WA Metro Area',
+        geographyType: 'metropolitan statistical area/micropolitan statistical area',
+      },
+      '42660',
+    ],
+  ])('carries none for %s', async (kind, fields, fipsSummary) => {
+    mockResolveGeography.mockResolvedValue({ ...fields, fipsSummary });
+
+    const result = await runToolContract(censusResolveGeography, { name: kind });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(result.content.map((c) => ('text' in c ? c.text : '')).join('\n')).not.toContain(
+      'Island Area',
+    );
+  });
+
+  it('states it in the notice description', () => {
+    expect(censusResolveGeography.enrichment?.notice.description).toContain(
+      'a geography in an Island Area (state 60, 66, 69, or 78), naming the few datasets that publish values for it',
     );
   });
 });

@@ -554,6 +554,37 @@ describe('census_search_variables on both surfaces', () => {
     expect(out.notice).toContain('"median **zzqqx** income"');
     expect(readNotice(result)).toBe(out.notice);
   });
+
+  it('ranks a national table ahead of its Puerto Rico twin and a B99 table on both surfaces (#117)', async () => {
+    const row = (code: string, concept: string) => [
+      code,
+      { label: 'Estimate!!Total:', concept, predicateType: 'int', group: code.split('_')[0] },
+    ];
+    routes['/data/2024/acs/acs5/variables.json'] = {
+      variables: Object.fromEntries([
+        row('B99061_001E', 'Allocation of Place of Birth'),
+        row('B06001PR_001E', 'Place of Birth by Age in Puerto Rico'),
+        row('B06001_001E', 'Place of Birth by Age in the United States'),
+      ]),
+    };
+
+    const result = await runToolContract(censusSearchVariables, { query: 'place of birth' });
+
+    const codes = [
+      'B06001_001E',
+      'B06001_001M',
+      'B99061_001E',
+      'B99061_001M',
+      'B06001PR_001E',
+      'B06001PR_001M',
+    ];
+    expect(structured(result).variables.map((v) => v.variable_code)).toEqual(codes);
+    // content[] lists the same codes under their headings, in the same order.
+    const text = textOf(result);
+    const positions = codes.map((code) => text.indexOf(`### \`${code}\``));
+    expect(positions.every((position) => position >= 0)).toBe(true);
+    expect(positions).toEqual(positions.toSorted((a, b) => a - b));
+  });
 });
 
 describe('census_search_variables matches a variable or table code (#63)', () => {

@@ -16,6 +16,15 @@ import {
 } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
 import {
+  describePlaceholderRanks,
+  isPlaceholderRow,
+} from '@/mcp-server/tools/placeholder-geographies.js';
+import {
+  describeTerritoryGap,
+  explainTerritoryMisses,
+  type TerritoryMisses,
+} from '@/mcp-server/tools/territory-coverage.js';
+import {
   emptyUcgidHint,
   resolveUcgidLevel,
   ucgidInput,
@@ -46,6 +55,7 @@ import {
   defaultLabelColumnsFor,
   describeAmbiguousRows,
   describeEmptyPredicatedResult,
+  describeSentPredicateValues,
   describeTableSplit,
   describeUnsetPredicates,
   flagColumnsFor,
@@ -65,6 +75,8 @@ const LIMIT = countLimit({
   describe: (bounds) =>
     `Geographies per page. ${bounds} totalCount counts the matched set before paging; nextOffset reaches the next page.`,
 });
+
+const OR = new Intl.ListFormat('en', { type: 'disjunction' });
 
 /** The input that supplies a parent this tool can scope by — it has none for a tract. */
 const scopeInput = (parent: string) => (parent === 'state' ? 'within' : 'within_county');
@@ -218,7 +230,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
               .object({})
               .passthrough()
               .describe(
-                'Map of variable code to value entry. Each key is a variable code from the variables input, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; the older ACS profile vintages write not-applicable as "(X)" in a column that is a number elsewhere), and neither is a cell with nothing in it. suppression_reason carries the meaning the Census publishes for the sentinel or flag, and a suppressed value ranks after every number in either sort direction. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0. open_ended true marks an ACS median that falls in the lowest or highest interval of an open-ended distribution, so the estimate is that interval\'s boundary (250001 for "250,000+") — it ranks by that figure, so geographies sharing it are tied, and it appears only when the matching M code was requested. flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag comes with suppressed true, and so does a noise or data-quality band beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note keeps the estimate. Text has no ordering, so sorting on a column of it leaves every row tied and ranked in the order the Census returned them, and the notice says so.',
+                'Map of variable code to value entry. Each key is a variable code from the variables input, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; the older ACS profile vintages write not-applicable as "(X)" in a column that is a number elsewhere), and neither is a cell with nothing in it — how a Puerto Rico–only table reads outside Puerto Rico and its national twin inside it; the notice names the table to use. suppression_reason carries the meaning the Census publishes for the sentinel or flag, and a suppressed value ranks after every number in either sort direction. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0. open_ended true marks an ACS median that falls in the lowest or highest interval of an open-ended distribution, so the estimate is that interval\'s boundary (250001 for "250,000+") — it ranks by that figure, so geographies sharing it are tied, and it appears only when the matching M code was requested. flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag comes with suppressed true, and so does a noise or data-quality band beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note keeps the estimate. Text has no ordering, so sorting on a column of it leaves every row tied and ranked in the order the Census returned them, and the notice says so.',
               ),
             applied_filters: z
               .object({})
@@ -237,7 +249,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
             rank: z
               .number()
               .describe(
-                'Competition rank in the matched set before paging (1 = highest when sort_dir is desc). Equal numeric estimates share a rank, with gaps after ties: 1, 2, 2, 4. Nonnumeric rows follow every number with sequential ordinals; an entirely nonnumeric comparison retains Census return order.',
+                'Competition rank in the matched set before paging (1 = highest when sort_dir is desc). Equal numeric estimates share a rank, with gaps after ties: 1, 2, 2, 4. Nonnumeric rows follow every number with sequential ordinals; an entirely nonnumeric comparison retains Census return order. Placeholder rows follow every other row, nonnumeric ones included, with sequential ordinals in GEOID order: geography_fips "00000" at the county subdivision level, "ZZ" at congressional district, and "ZZZ" at either state legislative district level, each standing for the part of a county or state outside every geography at the level rather than for one of them.',
               ),
             scope_rank: z
               .number()
@@ -283,7 +295,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .string()
       .optional()
       .describe(
-        'Guidance when results were truncated or a limit above 500 was served at 500, when the sort column holds no number on any row (so the rows are in the order the Census returned them rather than ranked), when a geographies entry carrying a 6-digit tract was matched by its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way, when geographies entries matched no row, when a bare level code matched more than one geography, or when the dataset declares filter dimensions the comparison left unset — how to narrow scope, raise the limit, correct the FIPS codes, or add the predicates that pin what the ranking covers. Unmatched geographies include applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes. For an unset dimension it also quotes the label of the default the Census API applied, which is what says whether the ranking is on a total or on one category. On dec/ddhca and dec/ddhcb tables that split the population groups between them, it names the sibling tables a geography left out of the ranking may sit in. Also names any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 and ranks as one.',
+        'Guidance when results were truncated or a limit above 500 was served at 500, when the sort column holds no number on any row, saying whether its cells hold text, were withheld, or are empty (so the rows are in the order the Census returned them rather than ranked), when a geographies entry carrying a 6-digit tract was matched by its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way, when geographies entries matched no row, when a bare level code matched more than one geography, when matched geographies are placeholders (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), each the part of a county or state outside every geography at the level, with how many and the last ranks they take, when a requested code in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it, or when the dataset declares filter dimensions the comparison left unset — how to narrow scope, raise the limit, correct the FIPS codes, or add the predicates that pin what the ranking covers. Unmatched geographies include applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes. A geographies entry in a state the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp), at the state level or by its GEOID\'s state, is named with the datasets that publish values for it in place of the GEOID guidance and ACS coverage, which stay when another entry is unmatched. For an unset dimension it also quotes the label of the default the Census API applied, which is what says whether the ranking is on a total or on one category. On dec/ddhca and dec/ddhcb tables that split the population groups between them, it names the sibling tables a geography left out of the ranking may sit in. Also names any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 and ranks as one.',
       ),
   },
   // The notice quotes unmatched geographies entries and the labels of applied defaults.
@@ -696,7 +708,16 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         namesTract: false,
         connecticutCounties: connecticutCountiesNamed(level, parentFips, countyFips, [], vintage),
       });
-      const hint = `${predicateHint ? `${predicateHint} ` : ''}${coverage ? `${coverage} ` : ''}${boundary ? `${boundary.text} ` : ''}Confirm ${level} is supported in ${dataset} (${year}) with census_list_geographies, and check the state and county FIPS codes with census_resolve_geography.`;
+      // A within the vintage publishes no values for is the whole cause of the empty scope. The check
+      // of the predicate values sent still follows it, since a value that exists nowhere is a fault
+      // of its own; setting a dimension or switching tables cannot fill that state, so that advice
+      // is left out.
+      const territory = describeTerritoryGap(vintage, parentFips ? [parentFips] : []);
+      const hint = territory
+        ? [territory.text, describeSentPredicateValues(predicates, dataset, year)]
+            .filter(Boolean)
+            .join(' ')
+        : `${predicateHint ? `${predicateHint} ` : ''}${coverage ? `${coverage} ` : ''}${boundary ? `${boundary.text} ` : ''}Confirm ${level} is supported in ${dataset} (${year}) with census_list_geographies, and check the state and county FIPS codes with census_resolve_geography.`;
       throw ctx.fail(
         'no_data',
         `No geographies returned for ${level} in ${dataset} (${year}).`,
@@ -735,28 +756,32 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       );
     }
 
+    // A placeholder row stands for the part of a parent outside every geography at the level,
+    // not for one of them, so it follows every row that does — withheld and text ones included —
+    // in either direction, in GEOID order.
+    const placeholder = (row: CensusDataRow) => isPlaceholderRow(level, row);
+    const byGeoid = (a: CensusDataRow, b: CensusDataRow) =>
+      a.geographyGeoid < b.geographyGeoid ? -1 : a.geographyGeoid > b.geographyGeoid ? 1 : 0;
     const sortedScope = [...rows].sort((a, b) => {
+      const aHolds = placeholder(a);
+      const bHolds = placeholder(b);
+      if (aHolds || bHolds) return aHolds && bHolds ? byGeoid(a, b) : aHolds ? 1 : -1;
       const aVal = a.variables[sortBy]?.estimate;
       const bVal = b.variables[sortBy]?.estimate;
       if (typeof aVal !== 'number') return typeof bVal === 'number' ? 1 : 0;
       if (typeof bVal !== 'number') return -1;
-      if (aVal === bVal) {
-        return a.geographyGeoid < b.geographyGeoid
-          ? -1
-          : a.geographyGeoid > b.geographyGeoid
-            ? 1
-            : 0;
-      }
+      if (aVal === bVal) return byGeoid(a, b);
       return sortDir === 'desc' ? bVal - aVal : aVal - bVal;
     });
     // Offsets count rows, while equal numeric values share a competition rank. Use the same
     // rule over the fetched scope and the matched subset before slicing either into pages.
+    // Nonnumeric and placeholder rows take sequential ordinals.
     const rankRows = (ordered: CensusDataRow[]) => {
       let rank = 0;
       let previous: number | null | undefined;
       return ordered.map((row, index) => {
         const value = row.variables[sortBy]?.estimate;
-        if (typeof value !== 'number' || value !== previous) rank = index + 1;
+        if (typeof value !== 'number' || value !== previous || placeholder(row)) rank = index + 1;
         previous = value;
         return { row, rank };
       });
@@ -765,6 +790,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     let filteredRows = sortedScope;
     let unmatchedGeographies: string[] = [];
     let unmatchedBoundary: ReturnType<typeof describeBoundaryChange>;
+    let unmatchedTerritory: TerritoryMisses<string> | undefined;
     let ambiguousGeographies: string[] = [];
     let shortened: string | undefined;
     const collectionFilterHint =
@@ -822,6 +848,15 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
           vintage,
         ),
       });
+      // An entry in a state the vintage publishes no values for — the entry itself at the state
+      // level, else its GEOID's state — is explained by the territory table, which leaves a
+      // collection's members alone.
+      unmatchedTerritory =
+        ucgid === undefined
+          ? explainTerritoryMisses(vintage, unmatchedGeographies, (entry) =>
+              level === 'state' ? entry : splitGeoid(level, entry, vintage)?.parents.state,
+            )
+          : undefined;
 
       if (filteredRows.length === 0) {
         const coverage = describeAcsCoverage(dataset);
@@ -835,7 +870,10 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
             ...(ucgid !== undefined && { ucgid }),
             unmatchedGeographies,
             recovery: {
-              hint: `${shortened ? `${shortened} ` : ''}${unmatchedBoundary ? `${unmatchedBoundary.text} ` : ''}${ucgid !== undefined ? collectionFilterHint : 'The geographies filter matches a row\'s full GEOID (level plus parents, e.g. "53033" for a WA county) or its bare level code ("033") when within scopes the comparison to one state. Take a GEOID from the geography_geoid field of a census_query_data row, or build it from census_resolve_geography by concatenating state_fips, then county_fips when present, then fips_summary.'}${coverage ? ` ${coverage}` : ''}${tableSplit ? ` ${tableSplit}` : ''}`,
+              hint:
+                unmatchedTerritory?.unexplained.length === 0
+                  ? unmatchedTerritory.text
+                  : `${unmatchedTerritory ? `${unmatchedTerritory.text} ` : ''}${shortened ? `${shortened} ` : ''}${unmatchedBoundary ? `${unmatchedBoundary.text} ` : ''}${ucgid !== undefined ? collectionFilterHint : 'The geographies filter matches a row\'s full GEOID (level plus parents, e.g. "53033" for a WA county) or its bare level code ("033") when within scopes the comparison to one state. Take a GEOID from the geography_geoid field of a census_query_data row, or build it from census_resolve_geography by concatenating state_fips, then county_fips when present, then fips_summary.'}${coverage ? ` ${coverage}` : ''}${tableSplit ? ` ${tableSplit}` : ''}`,
             },
           },
           unmatchedBoundary && { literals: unmatchedBoundary.literals },
@@ -845,7 +883,8 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
 
     const totalCount = filteredRows.length;
     const offset = input.offset ?? 0;
-    const sliced = rankRows(filteredRows).slice(offset, offset + limit);
+    const rankedRows = rankRows(filteredRows);
+    const sliced = rankedRows.slice(offset, offset + limit);
     const end = offset + sliced.length;
     const truncated = end < totalCount;
     const hasSubset = input.geographies !== undefined && input.geographies.length > 0;
@@ -894,14 +933,33 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     // out of the ranking, or has no row to match a `geographies` entry, with nothing in the rows
     // to say so.
     if (tableSplit) notices.push(tableSplit);
-    // Text, or a column the Census withheld on every row, has no ordering: every row ties and the
-    // ranks are just the order the rows arrived in.
+    // Text, a withheld number, and an empty cell have no ordering: every row ties and the ranks are
+    // just the order the rows arrived in. The notice says which of the three the column holds.
     const ranked = filteredRows.some((row) => typeof row.variables[sortBy]?.estimate === 'number');
     if (!ranked) {
+      const held = new Set(
+        filteredRows.map((row) => {
+          const cell = row.variables[sortBy];
+          if (cell?.value !== undefined) return 'holds text';
+          return cell?.suppressed ? 'was withheld' : 'is empty';
+        }),
+      );
+      const kinds = (['holds text', 'was withheld', 'is empty'] as const).filter((kind) =>
+        held.has(kind),
+      );
       notices.push(
-        `No row carries a number for ${sortBy} — it holds text or was withheld on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it.`,
+        `No row carries a number for ${sortBy} — it ${OR.format(kinds)} on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it.`,
       );
     }
+    // A Puerto Rico–only ACS table reads a bare null outside Puerto Rico, and its national twin
+    // inside it, judged over the matched rows by each row's own state where it carries one.
+    const puertoRico = await variableCacheService.describePuertoRicoCoverage(
+      { dataset, year, level, rows: filteredRows },
+      upstream,
+    );
+    if (puertoRico) notices.push(puertoRico);
+    const placeholders = describePlaceholderRanks(level, filteredRows);
+    if (placeholders) notices.push(placeholders);
     // A scope input narrows only when the level takes that parent and the comparison left it
     // open; without geography metadata nothing is known about the parents, so none is offered.
     const accepted = check.acceptedParents ?? [];
@@ -934,12 +992,12 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         `Rows ${n(offset + 1)}–${n(end)} of ${n(totalCount)}. This is the last page; offset: 0 starts from the first row.`,
       );
     }
-    const crossesTie = (boundary: number) => {
-      const before = filteredRows[boundary - 1]?.variables[sortBy]?.estimate;
-      return (
-        typeof before === 'number' && before === filteredRows[boundary]?.variables[sortBy]?.estimate
-      );
-    };
+    // Only a numeric tie shares a rank, so a boundary crosses one exactly where the rows on either
+    // side of it share their rank — never beside a placeholder or a nonnumeric row.
+    const crossesTie = (boundary: number) =>
+      boundary > 0 &&
+      boundary < rankedRows.length &&
+      rankedRows[boundary - 1]?.rank === rankedRows[boundary]?.rank;
     if (sliced.length > 0 && (crossesTie(offset) || crossesTie(end))) {
       notices.push(
         'A page boundary falls inside a numeric tie group; equal values share a rank, and the remaining tied rows are on the adjacent page.',
@@ -949,10 +1007,12 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     // matched nothing, which reads against it.
     if (shortened) notices.push(shortened);
     if (unmatchedGeographies.length > 0) {
+      // Entries the territory table explains need neither the GEOID guidance nor coverage.
+      const explained = unmatchedTerritory?.unexplained.length === 0;
       notices.push(
-        `No ${level} matched ${unmatchedGeographies.length} of the requested geographies: ${unmatchedGeographies.join(', ')}.${unmatchedBoundary ? ` ${unmatchedBoundary.text}` : ''} ${ucgid !== undefined ? collectionFilterHint : 'Entries must be a full GEOID (level plus parents, e.g. "53033"), or a bare level code when within scopes the comparison to one state.'}`,
+        `No ${level} matched ${unmatchedGeographies.length} of the requested geographies: ${unmatchedGeographies.join(', ')}.${unmatchedTerritory ? ` ${unmatchedTerritory.text}` : ''}${unmatchedBoundary ? ` ${unmatchedBoundary.text}` : ''}${explained ? '' : ` ${ucgid !== undefined ? collectionFilterHint : 'Entries must be a full GEOID (level plus parents, e.g. "53033"), or a bare level code when within scopes the comparison to one state.'}`}`,
       );
-      const coverage = describeAcsCoverage(dataset);
+      const coverage = explained ? undefined : describeAcsCoverage(dataset);
       if (coverage) notices.push(coverage);
     }
     // The matches differ in a parent the comparison left open — a state, a county, or a tract no

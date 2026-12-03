@@ -22,7 +22,9 @@ import {
   type Vintage,
 } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
+import { describePlaceholderRows } from '@/mcp-server/tools/placeholder-geographies.js';
 import { queryPredicateSchema } from '@/mcp-server/tools/query-predicate-schema.js';
+import { explainTerritoryMisses, statesNamedBy } from '@/mcp-server/tools/territory-coverage.js';
 import {
   emptyUcgidHint,
   resolveUcgidLevel,
@@ -56,7 +58,9 @@ import {
   defaultLabelColumnsFor,
   describeEmptyPredicatedResult,
   describeRecordRows,
+  describeSentPredicateValues,
   describeTableSplit,
+  describeUnmatchedPredicateValues,
   describeUnsetPredicates,
   flagColumnsFor,
   getVariableCacheService,
@@ -185,16 +189,28 @@ const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
 /**
  * The GEOID form a level whose GEOID carries its parents also accepts, for the width guidance of a
  * no_data hint, which on its own would read a full GEOID as a code of the wrong width. On a vintage
- * that lists a whole-number tract in 4 digits, the shorter GEOID carrying one is named too.
+ * that lists a whole-number tract in 4 digits, the shorter GEOID carrying one is named too. Its
+ * parents are digits, and so is the level's own code except at the district levels, whose code can
+ * also hold uppercase letters (Alaska's senate "00B") and in a state legislature a hyphen — read off
+ * the layout's own character class, so the GEOID is measured in characters there.
  */
 function describeGeoidForm(level: string, vintage: Vintage): string | undefined {
   const layout = geoidLayout(level);
   if (!layout) return;
+  const extra = [
+    ...(layout.codeCharacters.test('A') ? ['uppercase letters'] : []),
+    ...(layout.codeCharacters.test('-') ? ['hyphens'] : []),
+  ];
+  const unit = extra.length > 0 ? 'characters' : 'digits';
   const short = shortGeoidWidth(level, vintage);
   const widths = short
-    ? `${layout.width} digits, or ${short} with a whole-number tract in the 4 digits ${vintage.dataset} (${vintage.year}) lists it by`
-    : `${layout.width} digits`;
-  return `A full ${level} GEOID (${widths}) is also accepted, read as its ${LIST.format(layout.parents)} ${layout.parents.length === 1 ? 'code' : 'codes'} plus the ${layout.codeWidth}-digit ${level} code; ${LIST.format(layout.parents.map((parent) => SCOPE_INPUTS[parent]))} can then be omitted, and must match the GEOID when given.`;
+    ? `${layout.width} ${unit}, or ${short} with a whole-number tract in the 4 digits ${vintage.dataset} (${vintage.year}) lists it by`
+    : `${layout.width} ${unit}`;
+  const code =
+    extra.length > 0
+      ? `${layout.codeWidth}-character ${level} code, which can hold ${LIST.format(['digits', ...extra])}`
+      : `${layout.codeWidth}-digit ${level} code`;
+  return `A full ${level} GEOID (${widths}) is also accepted, read as its ${LIST.format(layout.parents)} ${layout.parents.length === 1 ? 'code' : 'codes'} plus the ${code}; ${LIST.format(layout.parents.map((parent) => SCOPE_INPUTS[parent]))} can then be omitted, and must match the GEOID when given.`;
 }
 
 /**
@@ -259,25 +275,45 @@ function describeGeoidDisagreements(
  * The example to check against is a code that did match, so its width and case are the queried
  * level's — a block group's 1 digit or a voting district's "001AAA" as much as a county's "033" —
  * along with its GEOID at a level that reads one. `rows` is never empty here: a list no member of
- * which matched is `no_data`. A boundary change `causeOf` the unmatched codes names comes next, as
- * the more specific cause, and the width guidance follows it.
+ * which matched is `no_data`. At the state level, a state the vintage publishes no values for is
+ * named with where its values are, and the width guidance names only the codes the territory table
+ * leaves unexplained — every code when it explains none — and is left out when it explains them
+ * all, which `explained` reports. A boundary change `causeOf` the unmatched codes names comes next,
+ * as the more specific cause, and the width guidance follows it.
  */
 function describeUnmatchedCodes(
   geographyFips: string,
   level: string,
   reading: GeoidReading,
   rows: CensusDataRow[],
+  vintage: Vintage,
   causeOf: (unmatched: readonly string[]) => string | undefined,
-): string | undefined {
+): { text: string; explained: boolean } | undefined {
   if (!geographyFips.includes(',')) return;
   const returned = new Set(rows.map((row) => row.geographyFips));
   const unmatched = reading.members.filter((member) => !returned.has(member.sent));
   if (unmatched.length === 0) return;
   const [example] = rows;
   const conflicts = describeGeoidConflicts(level, unmatched);
+  const territory =
+    level === 'state'
+      ? explainTerritoryMisses(vintage, unmatched, (member) => member.sent)
+      : undefined;
+  const unexplained = territory?.unexplained ?? unmatched;
   const cause = causeOf(unmatched.map((member) => member.sent));
   const geoid = geoidLayout(level) ? ` or its full GEOID "${example?.geographyGeoid}"` : '';
-  return `No row came back for ${unmatched.length} of the ${reading.members.length} geography_fips codes: ${unmatched.map((member) => member.given).join(', ')}.${conflicts ? ` ${conflicts.text}` : ''}${cause ? ` ${cause}` : ''} The Census API matches each code literally, width and case included, and leaves out one it publishes nothing for in this query, so check each against the codes that did come back, such as "${example?.geographyFips}"${geoid}.`;
+  const check =
+    unexplained.length === unmatched.length
+      ? 'each'
+      : LIST.format(unexplained.map((member) => member.given));
+  const width =
+    unexplained.length > 0
+      ? ` The Census API matches each code literally, width and case included, and leaves out one it publishes nothing for in this query, so check ${check} against the codes that did come back, such as "${example?.geographyFips}"${geoid}.`
+      : '';
+  return {
+    text: `No row came back for ${unmatched.length} of the ${reading.members.length} geography_fips codes: ${unmatched.map((member) => member.given).join(', ')}.${conflicts ? ` ${conflicts.text}` : ''}${territory ? ` ${territory.text}` : ''}${cause ? ` ${cause}` : ''}${width}`,
+    explained: unexplained.length === 0,
+  };
 }
 
 export const censusQueryData = tool('census_query_data', {
@@ -309,7 +345,7 @@ export const censusQueryData = tool('census_query_data', {
       .string()
       .optional()
       .describe(
-        `FIPS code for the target geography (e.g., "033" for a county, "*" for every geography at the level within the parent, returned up to limit rows per call and paged with offset). Use census_resolve_geography to obtain this value — it is returned as fips_summary. The Census API matches this literally and its width follows geography_level, so it is passed through unpadded: a county is 3 digits ("051", not "51") and a tract is 6, except that dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on dec/pl 2000 such a 6-digit code is sent in that form and the notice says so. parent_fips and county_fips are zero-padded for you; this one is not. A full numeric GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (${LIST.format(GEOID_LEVELS)}): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53". On dec/pl 2000, legacy GEOIDs carrying a 4-digit tract still work. The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row. Several codes at the same level can be joined with commas — "06,53" for two states, or "033,061" with parent_fips "53" for two counties — each at the level's width, none of them "*", and with the parents a single code needs. Spaces around a code are ignored and a repeated code returns one row. Rows come back in GEOID order, not list order, paged by limit and offset with totalCount, and the notice names each code no row came back for. On dec/ddhca and dec/ddhcb tables that split the population groups between them, a code whose group is published in a sibling table there has no row, and the notice names the tables to look in.`,
+        `FIPS code for the target geography (e.g., "033" for a county, "*" for every geography at the level within the parent, returned up to limit rows per call and paged with offset). Use census_resolve_geography to obtain this value — it is returned as fips_summary. The Census API matches this literally and its width follows geography_level, so it is passed through unpadded: a county is 3 digits ("051", not "51") and a tract is 6, except that dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on dec/pl 2000 such a 6-digit code is sent in that form and the notice says so. parent_fips and county_fips are zero-padded for you; this one is not. A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (${LIST.format(GEOID_LEVELS)}): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen. On dec/pl 2000, legacy GEOIDs carrying a 4-digit tract still work. The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row. Several codes at the same level can be joined with commas — "06,53" for two states, or "033,061" with parent_fips "53" for two counties — each at the level's width, none of them "*", and with the parents a single code needs. Spaces around a code are ignored and a repeated code returns one row. Rows come back in GEOID order, not list order, paged by limit and offset with totalCount, and the notice names each code no row came back for. On dec/ddhca and dec/ddhcb tables that split the population groups between them, a code whose group is published in a sibling table there has no row, and the notice names the tables to look in.`,
       ),
     parent_fips: z
       .union([
@@ -431,7 +467,7 @@ export const censusQueryData = tool('census_query_data', {
               .object({})
               .passthrough()
               .describe(
-                'Map of variable code to value entry. Each key is a variable code from the variables input, or after them a column of the table requested in group, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; the older ACS profile vintages write not-applicable as "(X)" in a column that is a number elsewhere), and neither is a cell with nothing in it. suppression_reason carries the meaning the Census publishes for the sentinel or flag. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0, not a suppression. open_ended true marks an ACS median that falls in the lowest or highest interval of an open-ended distribution, so the estimate is that interval\'s boundary (250001 for "250,000+", 9999 for "10,000-") rather than the median itself — it appears only when the matching M code was requested, since that margin of error is the only signal, and it does not say which end. flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag (D, S, an employment or sales range letter) comes with suppressed true, and so does a noise or data-quality band (G/H/J, 0-9) beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note (r revised, s high relative standard error) keeps the estimate.',
+                'Map of variable code to value entry. Each key is a variable code from the variables input, or after them a column of the table requested in group, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; the older ACS profile vintages write not-applicable as "(X)" in a column that is a number elsewhere), and neither is a cell with nothing in it — how a Puerto Rico–only table reads outside Puerto Rico and its national twin inside it; the notice names the table to use. suppression_reason carries the meaning the Census publishes for the sentinel or flag. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0, not a suppression. open_ended true marks an ACS median that falls in the lowest or highest interval of an open-ended distribution, so the estimate is that interval\'s boundary (250001 for "250,000+", 9999 for "10,000-") rather than the median itself — it appears only when the matching M code was requested, since that margin of error is the only signal, and it does not say which end. flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag (D, S, an employment or sales range letter) comes with suppressed true, and so does a noise or data-quality band (G/H/J, 0-9) beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note (r revised, s high relative standard error) keeps the estimate.',
               ),
             applied_filters: z
               .object({})
@@ -477,7 +513,7 @@ export const censusQueryData = tool('census_query_data', {
       .string()
       .optional()
       .describe(
-        'Warning that the dataset declares filter dimensions the query left unset, naming each one alongside the label of the default the Census API applied to it. That default is an all-categories total on some dimensions and one ordinary category on others, so the label is what says which. Also carries the warning that a geography came back on more than one row, naming the column that separates the records and the values it took; each 6-digit tract code, alone or inside a GEOID, sent as its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way; the codes of a comma-separated geography_fips that no row came back for, quoted as written and, for a GEOID naming a parent other than the one given, with the code and parent to send instead, with applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes; a limit above 500 served at 500, and the range of rows returned when offset or limit left some out, with the offset of the next page; the sibling tables a missing group, geography, or value may sit in, on dec/ddhca and dec/ddhcb tables that split the population groups between them; and any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0.',
+        'Warning that the dataset declares filter dimensions the query left unset, naming each one alongside the label of the default the Census API applied to it. That default is an all-categories total on some dimensions and one ordinary category on others, so the label is what says which. Also carries the warning that a geography came back on more than one row, naming the column that separates the records and the values it took; each 6-digit tract code, alone or inside a GEOID, sent as its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way; the codes of a comma-separated geography_fips that no row came back for, quoted as written and, for a GEOID naming a parent other than the one given, with the code and parent to send instead, with applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes, and, for a list of states, a code the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp) named with the datasets that publish values for it in place of the width and ACS coverage guidance, which stay for any other code; each listed predicate value no row of the whole result came back for, with the NAICS sector range it sits in or a check that the value exists and is published at the level and alongside the other predicates; how many rows are placeholders (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), each the part of a county or state outside every geography at the level; a requested code or table in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, that reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it; a limit above 500 served at 500, and the range of rows returned when offset or limit left some out, with the offset of the next page; the sibling tables a missing group, geography, or value may sit in, on dec/ddhca and dec/ddhcb tables that split the population groups between them; and any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0.',
       ),
   },
   // The notice quotes geography_fips codes and the labels of applied defaults.
@@ -1018,8 +1054,34 @@ export const censusQueryData = tool('census_query_data', {
       // call that reaches it; the width guidance after it also offers the GEOID form.
       const conflicts = describeGeoidConflicts(level, reading.members);
       const geoidForm = describeGeoidForm(level, vintage);
-      const hint = `${predicateHint ? `${predicateHint} ` : ''}${coverage ? `${coverage} ` : ''}${tractNotice ? `${tractNotice} ` : ''}${boundary ? `${boundary.text} ` : ''}${conflicts ? `${conflicts.text} ` : ''}Confirm the FIPS codes exist in ${dataset} (${year}) — census_resolve_geography returns them for a place name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51".${geoidForm ? ` ${geoidForm}` : ''} If the level itself is in doubt, call census_list_geographies.`;
-      const literals = [...(boundary?.literals ?? []), ...(conflicts?.literals ?? [])];
+      // A state the vintage publishes no values for — as the code, the parent, or a GEOID's — is
+      // the whole cause of the empty geography when it is every state the call names, and leads the
+      // guidance otherwise. The predicate guidance follows it: all of it beside a state left
+      // unexplained, and only the check of the values sent when the reason covers every state,
+      // since a value that exists nowhere is a fault of its own while setting a dimension or
+      // switching tables cannot fill a state the vintage does not publish.
+      const territory = explainTerritoryMisses(
+        vintage,
+        statesNamedBy(level, reading),
+        (code) => code,
+      );
+      const explained = territory !== undefined && territory.unexplained.length === 0;
+      const hint = explained
+        ? [
+            territory.text,
+            describeSentPredicateValues(
+              predicates,
+              dataset,
+              year,
+              activeDiscoveryConfig().predicateLists,
+            ),
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : `${territory ? `${territory.text} ` : ''}${predicateHint ? `${predicateHint} ` : ''}${coverage ? `${coverage} ` : ''}${tractNotice ? `${tractNotice} ` : ''}${boundary ? `${boundary.text} ` : ''}${conflicts ? `${conflicts.text} ` : ''}Confirm the FIPS codes exist in ${dataset} (${year}) — census_resolve_geography returns them for a place name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51".${geoidForm ? ` ${geoidForm}` : ''} If the level itself is in doubt, call census_list_geographies.`;
+      const literals = explained
+        ? []
+        : [...(boundary?.literals ?? []), ...(conflicts?.literals ?? [])];
       throw ctx.fail(
         'no_data',
         `No data returned for ${level} in ${dataset} (${year}).`,
@@ -1103,6 +1165,7 @@ export const censusQueryData = tool('census_query_data', {
       level,
       reading,
       rows,
+      vintage,
       (unmatched) =>
         describeBoundaryChange({
           tool: 'census_query_data',
@@ -1115,10 +1178,19 @@ export const censusQueryData = tool('census_query_data', {
         })?.text,
     );
     if (unmatchedCodes) {
-      notices.push(unmatchedCodes);
-      const coverage = describeAcsCoverage(dataset);
+      notices.push(unmatchedCodes.text);
+      // A code the territory table explains is no coverage question.
+      const coverage = unmatchedCodes.explained ? undefined : describeAcsCoverage(dataset);
       if (coverage) notices.push(coverage);
     }
+    // A listed predicate value the Census publishes nothing for is dropped the same way.
+    if (listedPredicates.length > 0) {
+      const observed = observeRecordValues(rows);
+      const unmatchedValues = describeUnmatchedPredicateValues(predicates, observed, dataset, year);
+      if (unmatchedValues) notices.push(unmatchedValues);
+    }
+    const placeholders = describePlaceholderRows(level, rows);
+    if (placeholders) notices.push(placeholders);
     // A table can publish some of the requested geographies or POPGROUP groups and omit the rest.
     // Codes from several tables can also read null, with nothing in the rows to say so.
     const popgroups = predicates.POPGROUP;
@@ -1131,6 +1203,13 @@ export const censusQueryData = tool('census_query_data', {
         (!Array.isArray(popgroups) || new Set(popgroups).size === 1),
     );
     if (tableSplit) notices.push(tableSplit);
+    // A Puerto Rico–only ACS table reads a bare null outside Puerto Rico, and its national twin
+    // inside it, judged over every matched row by the row's own state where it carries one.
+    const puertoRico = await variableCacheService.describePuertoRicoCoverage(
+      { dataset, year, level, rows, ...(group && { group: group.id }) },
+      upstream,
+    );
+    if (puertoRico) notices.push(puertoRico);
     // A clamped limit is disclosed where the paging sentence goes, ahead of it.
     if (clampNotice) notices.push(clampNotice);
     if (page.length < ordered.length) {

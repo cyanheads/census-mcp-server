@@ -6,6 +6,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeDiscoveryConfig } from '@/config/server-config.js';
 import { censusQueryData } from '@/mcp-server/tools/definitions/census-query-data.tool.js';
 import { yearNotAvailable } from '@/services/census-api/errors.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
@@ -57,6 +58,8 @@ const mockGetRecordDimensions = vi.fn();
 const mockValidateYear = vi.fn();
 const mockResolveSpellings = vi.fn();
 const mockResolveGroup = vi.fn();
+// Default: no requested code is a Puerto Rico table code reading a bare null.
+const mockDescribePuertoRicoCoverage = vi.fn(async () => '');
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -80,6 +83,7 @@ beforeEach(async () => {
     validateYear: mockValidateYear,
     resolveSpellings: mockResolveSpellings,
     resolveGroup: mockResolveGroup,
+    describePuertoRicoCoverage: mockDescribePuertoRicoCoverage,
   } as never);
 
   // Default: the dataset spells every code in uppercase, as every non-comparison-profile one does.
@@ -1112,6 +1116,106 @@ describe('censusQueryData', () => {
         recovery: { hint: expect.stringContaining('NAICS2017 value') },
       },
     });
+  });
+
+  /**
+   * #114: pep/charv 2023 answers YEAR=2020&YEAR=2023&YEAR=2019 with MONTH=7 for Washington with the
+   * 2020 and 2023 rows alone, since the vintage has no 2019 estimate. The rows read as complete
+   * unless the notice names the value that matched none of them.
+   */
+  it('names a listed YEAR no row came back for, and stays quiet once every value matched (#114)', async () => {
+    const config = vi.mocked(activeDiscoveryConfig);
+    const standard = config.getMockImplementation();
+    config.mockImplementation(() => ({ ...standard?.(), predicateLists: true }) as never);
+    try {
+      mockCheckPredicates.mockResolvedValue({ filterDimensions: ['YEAR'], unset: [], unknown: [] });
+      mockQueryData.mockResolvedValue(
+        [
+          ['2020', 7724566],
+          ['2023', 7812880],
+        ].map(([year, estimate]) => ({
+          geographyName: 'Washington',
+          geographyFips: '53',
+          geographyGeoid: '53',
+          variables: { POP: { estimate, suppressed: false } },
+          record: { YEAR: { code: year, label: year } },
+        })),
+      );
+      const washington = (years: string[]) =>
+        runToolContract(censusQueryData, {
+          variables: ['POP'],
+          dataset: 'pep/charv',
+          year: 2023,
+          geography_level: 'state',
+          geography_fips: '53',
+          predicates: { YEAR: years, MONTH: '7' },
+        });
+
+      const missing = await washington(['2020', '2023', '2019']);
+      const notice = (missing.structuredContent as { notice: string }).notice;
+      expect(notice).toContain(
+        'No row came back for 1 of the 3 listed predicate values: YEAR "2019".',
+      );
+      expect(notice).toContain('so check YEAR "2019"');
+      expect(readNotice(missing)).toBe(notice);
+
+      const complete = await washington(['2020', '2023']);
+      expect((complete.structuredContent as { notice: string }).notice).not.toContain(
+        'No row came back',
+      );
+    } finally {
+      if (standard) config.mockImplementation(standard);
+    }
+  });
+
+  /**
+   * #119: each Michigan county whose area extends past its subdivisions answers with a row coded
+   * 00000 ("County subdivisions not defined, Alcona County, Michigan"), which is no subdivision.
+   * Rows keep GEOID order; the notice counts them over every matched row, so each page says so.
+   */
+  it('counts county subdivision placeholder rows over the matched set on every page (#119)', async () => {
+    mockQueryData.mockResolvedValue(
+      ['2600100000', '2600112345', '2600300000', '2600354321', '2600367890'].map((geoid) => ({
+        geographyName: `Subdivision ${geoid}`,
+        geographyFips: geoid.slice(-5),
+        geographyGeoid: geoid,
+        variables: { B01003_001E: { estimate: 0, suppressed: false } },
+      })),
+    );
+    const notice =
+      '2 of the 5 rows are placeholders coded geography_fips "00000", standing for the part of a county outside every county subdivision rather than for a county subdivision.';
+    for (const offset of [0, 2, 4, 6]) {
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        geography_level: 'county subdivision',
+        geography_fips: '*',
+        parent_fips: '26',
+        county_fips: '*',
+        limit: 2,
+        offset,
+      });
+      const data = result.structuredContent as { notice: string; totalCount: number };
+      expect(data.totalCount).toBe(5);
+      expect(data.notice).toContain(notice);
+      expect(readNotice(result)).toBe(data.notice);
+    }
+    mockQueryData.mockResolvedValue([
+      {
+        geographyName: 'County 033',
+        geographyFips: '033',
+        geographyGeoid: '53033',
+        variables: { B01003_001E: { estimate: 0, suppressed: false } },
+      },
+    ]);
+    const counties = await runToolContract(censusQueryData, {
+      variables: ['B01003_001E'],
+      geography_level: 'county',
+      geography_fips: '033',
+      parent_fips: '53',
+    });
+    expect((counties.structuredContent as { notice?: string }).notice ?? '').not.toContain(
+      'placeholder',
+    );
   });
 
   /**

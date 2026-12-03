@@ -45,6 +45,18 @@ describe('query predicate schema', () => {
     expect(schema.parse({ predicates })).toEqual({ predicates });
   });
 
+  it('tells a list caller the notice names each listed code no row came back for (#114)', () => {
+    expect(z.toJSONSchema(schema)).toMatchObject({
+      properties: {
+        predicates: {
+          description: expect.stringContaining(
+            'the notice names each listed code no row came back for',
+          ),
+        },
+      },
+    });
+  });
+
   it.each([
     ['empty', []],
     ['blank element', [' ']],

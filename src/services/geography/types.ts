@@ -44,8 +44,50 @@ export type NamesakeCheck =
   | { kind: 'found'; subdivisions: NamesakeSubdivision[] }
   | { kind: 'unavailable' };
 
+/**
+ * The codes of the areas a street address sits in beside its core geographies (state, county,
+ * county subdivision, tract, block group, place): its districts, ZIP Code Tabulation Area, and metro
+ * area, with the congress and plan year that qualify the districts, in the order the tool returns
+ * them. District and ZCTA lines are drawn from blocks, not block groups, so two addresses in one
+ * block group can sit in different ones.
+ */
+export const ADDRESS_AREA_FIELDS = [
+  'congressionalDistrictFips',
+  'congress',
+  'stateLegislativeDistrictUpperFips',
+  'stateLegislativeDistrictLowerFips',
+  'legislativeDistrictYear',
+  'schoolDistrictUnifiedFips',
+  'schoolDistrictElementaryFips',
+  'schoolDistrictSecondaryFips',
+  'zctaFips',
+  'cbsaFips',
+] as const satisfies readonly (keyof ResolvedGeography)[];
+
+/** One of a street address's area codes — see {@link ADDRESS_AREA_FIELDS}. */
+export type AddressAreaField = (typeof ADDRESS_AREA_FIELDS)[number];
+
+/**
+ * The area codes several geocoder matches of one street address disagree on, when the matches share
+ * every core code: the fields left out of the answer, and each match's own value of them.
+ */
+export interface AddressMatchSplit {
+  /** Each match in the geocoder's order: its address and its value of every omitted field it has. */
+  matches: Array<{
+    matchedAddress: string;
+    values: Partial<Record<AddressAreaField, string | number>>;
+  }>;
+  /** The fields left out because the matches disagree on them, in {@link ADDRESS_AREA_FIELDS} order. */
+  omitted: AddressAreaField[];
+}
+
 /** Resolved geography with FIPS identifiers. */
 export interface ResolvedGeography {
+  /**
+   * For a street address the geocoder matched several times in the same core geographies, the area
+   * codes those matches disagree on, which the result leaves out. Absent otherwise.
+   */
+  addressMatches?: AddressMatchSplit;
   /** 1-digit block group within the tract — from a street address only. */
   blockGroupFips?: string;
   /**
@@ -54,11 +96,17 @@ export interface ResolvedGeography {
    * was already the county's own ("Queens", "Bronx").
    */
   borough?: string;
+  /** 5-digit metropolitan or micropolitan statistical area a street address sits in. */
+  cbsaFips?: string;
   /**
    * The place is a census-designated place — an unincorporated community the Census delineates
    * for statistics — rather than an incorporated one. Absent for every other geography.
    */
   censusDesignatedPlace?: true;
+  /** The Congress whose districts `congressionalDistrictFips` comes from — `119` for the 119th. */
+  congress?: number;
+  /** Congressional district a street address sits in, within its state — `00` for an at-large seat. */
+  congressionalDistrictFips?: string;
   /** 3-digit county FIPS code (when applicable). */
   countyFips?: string;
   /**
@@ -70,11 +118,17 @@ export interface ResolvedGeography {
   fipsSummary: string;
   /** Geography level the name resolved to. */
   geographyType: GeographyType;
+  /** Latitude of a street address's matched point, in decimal degrees as the geocoder returns it. */
+  latitude?: number;
   /**
    * The county is one of Connecticut's eight counties before 2022 (001–015), answered from a fixed
    * table — current TIGERweb holds only the planning regions that replaced them.
    */
   legacyCounty?: true;
+  /** Year of the state legislative district plan the chamber codes of a street address come from. */
+  legislativeDistrictYear?: number;
+  /** Longitude of a street address's matched point, in decimal degrees as the geocoder returns it. */
+  longitude?: number;
   /** Canonical name of the resolved geography. */
   name: string;
   /**
@@ -88,14 +142,26 @@ export interface ResolvedGeography {
    * incorporated place it sits in.
    */
   placeFips?: string;
+  /** 5-digit elementary school district a street address sits in, within its state. */
+  schoolDistrictElementaryFips?: string;
+  /** 5-digit secondary school district a street address sits in, within its state. */
+  schoolDistrictSecondaryFips?: string;
+  /** 5-digit unified school district a street address sits in, within its state. */
+  schoolDistrictUnifiedFips?: string;
   /**
    * 2-digit state FIPS code. Absent for levels that sit outside the state hierarchy —
    * a metropolitan or combined statistical area can span several states, and the ZCTA layer
    * carries no state at all.
    */
   stateFips?: string;
+  /** Lower-chamber state legislative district a street address sits in — letters in some states. */
+  stateLegislativeDistrictLowerFips?: string;
+  /** Upper-chamber state legislative district a street address sits in — letters in some states. */
+  stateLegislativeDistrictUpperFips?: string;
   /** 6-digit tract FIPS code (when applicable). */
   tractFips?: string;
+  /** 5-digit ZIP Code Tabulation Area a street address sits in, which can differ from its ZIP. */
+  zctaFips?: string;
 }
 
 /** TIGERweb MapServer query response shape. */
@@ -138,26 +204,18 @@ export interface GeocoderResult {
   };
 }
 
+/** One geocoder layer row — the attributes of a geography the matched point sits in. */
+export type GeocoderRow = Record<string, string | number | undefined>;
+
 export interface GeocoderMatch {
-  geographies?: {
-    /** Present when benchmark includes the State layer. */
-    States?: Array<{ STATE: string }>;
-    /** Present when benchmark includes the County layer. */
-    Counties?: Array<{ STATE: string; COUNTY: string }>;
-    /** Census tracts include STATE, COUNTY, and TRACT. */
-    'Census Tracts'?: Array<{ STATE: string; COUNTY: string; TRACT: string }>;
-    /** Block-level geography — carries STATE, COUNTY, TRACT, and the 1-digit block group. */
-    '2020 Census Blocks'?: Array<{
-      STATE: string;
-      COUNTY: string;
-      TRACT: string;
-      BLKGRP?: string;
-      BLOCK?: string;
-    }>;
-    /** Incorporated places carry STATE and PLACE (no COUNTY or TRACT). */
-    'Incorporated Places'?: Array<{ STATE: string; PLACE: string; NAME?: string }>;
-    /** Layer 22 — the county subdivision (town, township, or CCD) the address sits in. */
-    'County Subdivisions'?: Array<{ STATE: string; COUNTY: string; COUSUB: string; NAME?: string }>;
-  };
+  /** The matched point: `x` is its longitude and `y` its latitude, in decimal degrees. */
+  coordinates?: { x: number; y: number };
+  /**
+   * Every layer of the requested vintage that contains the point, keyed by layer name ("Census
+   * Tracts", "119th Congressional Districts"); a layer with nothing at the point is absent. Layer
+   * names carry the vintage's congress and plan year, and some code fields change with it (`CD119`,
+   * `CD120`), so rows are read by layer name and their `GEOID`.
+   */
+  geographies?: Record<string, GeocoderRow[]>;
   matchedAddress: string;
 }

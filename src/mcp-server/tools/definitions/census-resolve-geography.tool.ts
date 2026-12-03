@@ -7,12 +7,64 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { CONNECTICUT } from '@/mcp-server/tools/boundary-vintage.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
+import { describeIslandArea } from '@/mcp-server/tools/territory-coverage.js';
 import { getGeographyService } from '@/services/geography/geography-service.js';
 import {
+  type AddressAreaField,
+  type AddressMatchSplit,
   GEOGRAPHY_TYPES,
   type NamesakeCheck,
   type ResolvedGeography,
 } from '@/services/geography/types.js';
+import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
+
+/** The acs/acs5 vintage whose boundaries and districts a street address resolves on. */
+const ADDRESS_VINTAGE = latestYearOf('acs/acs5');
+
+const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
+
+/** The output field each area code of a street address is returned as. */
+const AREA_OUTPUT_FIELDS: Record<AddressAreaField, string> = {
+  congressionalDistrictFips: 'congressional_district_fips',
+  congress: 'congress',
+  stateLegislativeDistrictUpperFips: 'state_legislative_district_upper_fips',
+  stateLegislativeDistrictLowerFips: 'state_legislative_district_lower_fips',
+  legislativeDistrictYear: 'legislative_district_year',
+  schoolDistrictUnifiedFips: 'school_district_unified_fips',
+  schoolDistrictElementaryFips: 'school_district_elementary_fips',
+  schoolDistrictSecondaryFips: 'school_district_secondary_fips',
+  zctaFips: 'zcta_fips',
+  cbsaFips: 'cbsa_fips',
+};
+
+/**
+ * The matched addresses of a street address whose matches share every core code, each with its own
+ * value of the area codes they disagree on, which the result leaves out. Re-calling with one of them
+ * resolves it alone, unless two carry the same address.
+ */
+function addressSplitNotice({ omitted, matches }: AddressMatchSplit): string {
+  const fields = omitted.map((field) => AREA_OUTPUT_FIELDS[field]);
+  const listed = matches.map(({ matchedAddress, values }) => {
+    const own = omitted.map((field, at) => {
+      const value = values[field];
+      return value === undefined ? `no ${fields[at]}` : `${fields[at]} ${value}`;
+    });
+    return `"${matchedAddress}" (${own.join(', ')})`;
+  });
+  const addresses = matches.map((m) => m.matchedAddress);
+  const recall =
+    new Set(addresses).size === addresses.length
+      ? '; re-call census_resolve_geography with one of these addresses to resolve it alone'
+      : '';
+  return `The Census Geocoder matched ${matches.length} addresses that share every code this result reports but differ in ${LIST.format(fields)}, which ${fields.length === 1 ? 'is' : 'are'} left out: ${LIST.format(listed)}. The name and coordinates are the first's${recall}.`;
+}
+
+/** A Congress by its ordinal — "119th", "121st", "122nd", "123rd", "111th". */
+function congressOrdinal(congress: number): string {
+  const teens = congress % 100 >= 11 && congress % 100 <= 13;
+  const suffix = teens ? 'th' : (['th', 'st', 'nd', 'rd'][congress % 10] ?? 'th');
+  return `${congress}${suffix}`;
+}
 
 /** The governing county subdivisions that share the input's name, or that the check did not run. */
 function namesakeNotice(check: NamesakeCheck): string {
@@ -43,12 +95,15 @@ function tractNotice({ tractFips, stateFips, countyFips }: ResolvedGeography): s
 }
 
 /**
- * Every note a resolved geography carries beyond its fields, in the order they read: a borough
- * mapped to its county, the same-named subdivision check, a Connecticut county from before 2022,
- * the vintages a tract is published in.
+ * Every note a resolved geography carries beyond its fields, in the order they read: the codes a
+ * street address's matches disagree on, a borough mapped to its county, the same-named subdivision
+ * check, a Connecticut county from before 2022, then the datasets that publish it — an Island Area's
+ * few, or else the vintages a tract is published in, whose ACS and 2020 Census claims do not hold in
+ * an Island Area.
  */
 function noticesFor(resolved: ResolvedGeography): string[] {
   const notices: string[] = [];
+  if (resolved.addressMatches) notices.push(addressSplitNotice(resolved.addressMatches));
   if (resolved.borough) {
     notices.push(
       `"${resolved.borough}" is the New York City borough coextensive with ${resolved.name}.`,
@@ -60,20 +115,21 @@ function noticesFor(resolved: ResolvedGeography): string[] {
       `${resolved.name} (county ${resolved.countyFips}) is one of Connecticut's eight counties before 2022: every dataset vintage through 2021, the 2020 Census included, publishes it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place.`,
     );
   }
-  if (resolved.tractFips) notices.push(tractNotice(resolved));
+  const islandArea = describeIslandArea(resolved.stateFips);
+  if (islandArea) notices.push(islandArea);
+  else if (resolved.tractFips) notices.push(tractNotice(resolved));
   return notices;
 }
 
 export const censusResolveGeography = tool('census_resolve_geography', {
   title: 'Resolve Census Geography',
-  description:
-    'Resolve a place name, ZIP code, or street address to Census FIPS identifiers. Converts names like "King County, WA", "Seattle, WA", or "Seattle-Tacoma-Bellevue, WA", and ZIPs like "98109", to the codes required by census_query_data and census_compare_geographies. Use before querying when you have a place name rather than raw FIPS codes — state_fips maps to parent_fips and fips_summary maps to geography_fips in downstream tools, and geography_type is itself the geography_level to query at.',
+  description: `Resolve a place name, ZIP code, or street address to Census FIPS identifiers. Converts names like "King County, WA", "Seattle, WA", or "Seattle-Tacoma-Bellevue, WA", and ZIPs like "98109", to the codes required by census_query_data and census_compare_geographies. Use before querying when you have a place name rather than raw FIPS codes — state_fips maps to parent_fips and fips_summary maps to geography_fips in downstream tools, and geography_type is itself the geography_level to query at. A street address resolves to its census tract, and also returns the block group, county subdivision, incorporated place, congressional district, state legislative districts, school districts, ZIP Code Tabulation Area, and metropolitan or micropolitan area it sits in, with its coordinates — all on the boundaries acs/acs5 ${ADDRESS_VINTAGE} tabulates, so each code is queryable at its own level there.`,
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     name: z
       .string()
       .describe(
-        'Place name (e.g., "King County, WA", "Seattle, WA", "California"), 5-digit ZIP code (e.g., "98109", resolved to its ZIP Code Tabulation Area), or street address of at most 100 characters (e.g., "1600 Pennsylvania Ave NW, Washington, DC 20500"). Include the state after a comma — its abbreviation or full name, as in "Chatham County, Georgia" — to disambiguate places with common names. It narrows a statistical area as well, matching any state the area spans, so "Kansas City, MO" and "Kansas City, KS" both reach the MO-KS metro area. Matching ignores case, reads "Saint" and "St." as the same word, and accepts unaccented spellings ("Dona Ana County, NM"). For a statistical area a leading city is enough ("Denver, CO" for the Denver-Aurora-Centennial metro area), and an older full name resolves through its leading city ("Denver-Aurora-Lakewood, CO"). A New York City borough with a New York suffix resolves to the county it is coextensive with when geography_type is "county" or omitted — "Brooklyn, NY" is Kings County, "Manhattan, NY" New York County, "Staten Island, NY" Richmond County. At county subdivision it is the borough\'s own subdivision; at any other level it is no_match, and at place, economic place, state, tract, or consolidated city the hint names the county. In the twelve states whose towns and townships govern like incorporated places, a town or township resolves to its county subdivision ("Cherry Hill, NJ", "Greenwich, CT"), and a trailing "Township" also reaches a Michigan charter township ("Clinton Township, MI"). "Fairfield County, CT" — or "Fairfield, CT" at geography_type "county" — resolves to Connecticut\'s county 001 from before 2022, which every vintage through 2021 publishes; the other seven of those eight counties resolve the same way.',
+        'Place name (e.g., "King County, WA", "Seattle, WA", "California"), 5-digit ZIP code (e.g., "98109", resolved to its ZIP Code Tabulation Area), or street address of at most 100 characters (e.g., "1600 Pennsylvania Ave NW, Washington, DC 20500"). A street address the Census Geocoder matches at several addresses in different states, counties, county subdivisions, tracts, block groups, or places — "1 Main St, Springfield, MA" sits in three tracts — is ambiguous_name, listing each matched address with the codes that tell them apart; re-call with the one you mean. Matches that share all of those resolve with the codes they agree on: a district, ZCTA, or metro area code they disagree on is left out, and the notice names each matched address with its own value ("100 State St, Chicago, IL" straddles two ZCTAs). Include the state after a comma — its abbreviation or full name, as in "Chatham County, Georgia" — to disambiguate places with common names. It narrows a statistical area as well, matching any state the area spans, so "Kansas City, MO" and "Kansas City, KS" both reach the MO-KS metro area. Matching ignores case, reads "Saint" and "St." as the same word, and accepts unaccented spellings ("Dona Ana County, NM"). For a statistical area a leading city is enough ("Denver, CO" for the Denver-Aurora-Centennial metro area), and an older full name resolves through its leading city ("Denver-Aurora-Lakewood, CO"). A New York City borough with a New York suffix resolves to the county it is coextensive with when geography_type is "county" or omitted — "Brooklyn, NY" is Kings County, "Manhattan, NY" New York County, "Staten Island, NY" Richmond County. At county subdivision it is the borough\'s own subdivision; at any other level it is no_match, and at place, economic place, state, tract, or consolidated city the hint names the county. In the twelve states whose towns and townships govern like incorporated places, a town or township resolves to its county subdivision ("Cherry Hill, NJ", "Greenwich, CT"), and a trailing "Township" also reaches a Michigan charter township ("Clinton Township, MI"). "Fairfield County, CT" — or "Fairfield, CT" at geography_type "county" — resolves to Connecticut\'s county 001 from before 2022, which every vintage through 2021 publishes; the other seven of those eight counties resolve the same way.',
       ),
     geography_type: z
       .enum(GEOGRAPHY_TYPES)
@@ -145,6 +201,78 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       .describe(
         "Present (true) when the resolved place or economic place is a census-designated place (CDP): an unincorporated community the Census delineates for statistics, with no municipal government. Its code is queried like an incorporated place's. Absent for an incorporated place and every other level.",
       ),
+    congressional_district_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the congressional district it sits in, within state_fips — "00" for a state with a single at-large seat. Query it at geography_level "congressional district" with this as geography_fips and state_fips as parent_fips. Absent for every other input.',
+      ),
+    congress: z
+      .number()
+      .optional()
+      .describe(
+        `The Congress whose districts congressional_district_fips is drawn from (119 for the 119th): the one acs/acs5 ${ADDRESS_VINTAGE} tabulates, which can trail the districts in force today where a state has redrawn them.`,
+      ),
+    state_legislative_district_upper_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the state legislative district of the upper chamber (state senate) it sits in, within state_fips — three characters, letters in some states ("D03" in Massachusetts). Query it at geography_level "state legislative district (upper chamber)" with this as geography_fips and state_fips as parent_fips.',
+      ),
+    state_legislative_district_lower_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the state legislative district of the lower chamber (state house) it sits in, within state_fips — three characters, letters in some states ("Y-3" in Vermont). Query it at geography_level "state legislative district (lower chamber)" with this as geography_fips and state_fips as parent_fips. Absent in Nebraska, whose legislature has one chamber.',
+      ),
+    legislative_district_year: z
+      .number()
+      .optional()
+      .describe(
+        `The year of the state legislative district plan both chamber codes come from: the one acs/acs5 ${ADDRESS_VINTAGE} tabulates.`,
+      ),
+    school_district_unified_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the 5-digit unified (K-12) school district it sits in, within state_fips. Query it at geography_level "school district (unified)" with this as geography_fips and state_fips as parent_fips. Absent where separate elementary and secondary districts serve the address instead.',
+      ),
+    school_district_elementary_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the 5-digit elementary school district it sits in, within state_fips, where elementary and secondary districts are separate. Query it at geography_level "school district (elementary)" with this as geography_fips and state_fips as parent_fips.',
+      ),
+    school_district_secondary_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the 5-digit secondary school district it sits in, within state_fips, where elementary and secondary districts are separate. Query it at geography_level "school district (secondary)" with this as geography_fips and state_fips as parent_fips.',
+      ),
+    zcta_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the 5-digit ZIP Code Tabulation Area its point sits in, which can differ from the ZIP code in its address. Query it at geography_level "zip code tabulation area" with this as geography_fips, with no parent_fips on acs/acs5 from 2020.',
+      ),
+    cbsa_fips: z
+      .string()
+      .optional()
+      .describe(
+        'For a street address, the 5-digit metropolitan or micropolitan statistical area it sits in; absent outside every one. Query it at geography_level "metropolitan statistical area/micropolitan statistical area" with this as geography_fips and no parent_fips.',
+      ),
+    latitude: z
+      .number()
+      .optional()
+      .describe(
+        'For a street address, the latitude of its matched point in decimal degrees, as the Census Geocoder returns it.',
+      ),
+    longitude: z
+      .number()
+      .optional()
+      .describe(
+        'For a street address, the longitude of its matched point in decimal degrees, as the Census Geocoder returns it.',
+      ),
     fips_summary: z
       .string()
       .describe(
@@ -157,7 +285,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       .string()
       .optional()
       .describe(
-        'Present when the result needs context its fields cannot carry: a New York City borough ("Brooklyn", "The Bronx", "Queens borough") resolved to the county it is coextensive with; a county subdivision with its own government named exactly the input — beside a county auto-detected in one of the twelve town-and-township states, or a census-designated place resolved at geography_type "place" there — named with its county and code, or a statement that the check could not run; a Connecticut county from before 2022, which vintages through 2021 publish in place of the planning regions; or a census tract, which is a 2020 tract that earlier vintages, drawn on earlier tracts, can lack — and in Connecticut sits under its planning region, where vintages through 2021 publish the same code under an earlier county.',
+        'Present when the result needs context its fields cannot carry: the matched addresses of a street address the Census Geocoder matched several times in the same state, county, county subdivision, tract, block group, and place, each with its own value of the district, ZCTA, or metro area codes they disagree on, which the result leaves out; a New York City borough ("Brooklyn", "The Bronx", "Queens borough") resolved to the county it is coextensive with; a county subdivision with its own government named exactly the input — beside a county auto-detected in one of the twelve town-and-township states, or a census-designated place resolved at geography_type "place" there — named with its county and code, or a statement that the check could not run; a Connecticut county from before 2022, which vintages through 2021 publish in place of the planning regions; a geography in an Island Area (state 60, 66, 69, or 78), naming the few datasets that publish values for it, with no tract note there; or a census tract, which is a 2020 tract that earlier vintages, drawn on earlier tracts, can lack — and in Connecticut sits under its planning region, where vintages through 2021 publish the same code under an earlier county.',
       ),
   },
   // The notice quotes place names and the "*" a tract listing takes.
@@ -182,10 +310,10 @@ export const censusResolveGeography = tool('census_resolve_geography', {
     {
       reason: 'ambiguous_name',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Name matched more than one geography.',
+      when: 'Name matched more than one geography, or the Census Geocoder matched a street address at several addresses that differ in state, county, county subdivision, tract, block group, or place.',
       thrownBy: 'service',
       recovery:
-        'Take fips_summary from the candidate you want in the error, or re-call with the candidate name — tract and county subdivision candidates need county_fips instead, since they can share a name.',
+        "Take fips_summary from the candidate you want in the error, or re-call with the candidate name — tract and county subdivision candidates need county_fips instead, since they can share a name. For a street address, re-call with the matched address of the candidate you want, or add the ZIP code to the address when the candidates' ZIP codes differ.",
     },
     {
       reason: 'county_scope_unsupported',
@@ -251,6 +379,32 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       ...(resolved.blockGroupFips && { block_group_fips: resolved.blockGroupFips }),
       ...(resolved.placeFips && { place_fips: resolved.placeFips }),
       ...(resolved.censusDesignatedPlace && { census_designated_place: true as const }),
+      ...(resolved.congressionalDistrictFips && {
+        congressional_district_fips: resolved.congressionalDistrictFips,
+      }),
+      ...(resolved.congress !== undefined && { congress: resolved.congress }),
+      ...(resolved.stateLegislativeDistrictUpperFips && {
+        state_legislative_district_upper_fips: resolved.stateLegislativeDistrictUpperFips,
+      }),
+      ...(resolved.stateLegislativeDistrictLowerFips && {
+        state_legislative_district_lower_fips: resolved.stateLegislativeDistrictLowerFips,
+      }),
+      ...(resolved.legislativeDistrictYear !== undefined && {
+        legislative_district_year: resolved.legislativeDistrictYear,
+      }),
+      ...(resolved.schoolDistrictUnifiedFips && {
+        school_district_unified_fips: resolved.schoolDistrictUnifiedFips,
+      }),
+      ...(resolved.schoolDistrictElementaryFips && {
+        school_district_elementary_fips: resolved.schoolDistrictElementaryFips,
+      }),
+      ...(resolved.schoolDistrictSecondaryFips && {
+        school_district_secondary_fips: resolved.schoolDistrictSecondaryFips,
+      }),
+      ...(resolved.zctaFips && { zcta_fips: resolved.zctaFips }),
+      ...(resolved.cbsaFips && { cbsa_fips: resolved.cbsaFips }),
+      ...(resolved.latitude !== undefined && { latitude: resolved.latitude }),
+      ...(resolved.longitude !== undefined && { longitude: resolved.longitude }),
       fips_summary: resolved.fipsSummary,
     };
   },
@@ -317,6 +471,57 @@ export const censusResolveGeography = tool('census_resolve_geography', {
         "**Place kind:** census-designated place (CDP) — an unincorporated community delineated for statistics, with no municipal government; its code is queried like an incorporated place's",
       );
     }
+
+    // The other geographies a street address sits in, each queried at its own level.
+    const queryAt = (level: string, parent: string) =>
+      ` — use as \`geography_fips\` at \`geography_level\` "${level}"${parent}`;
+    const inState = ' with `state_fips` as `parent_fips`';
+    if (result.congressional_district_fips) {
+      const congress =
+        result.congress === undefined ? '' : ` (${congressOrdinal(result.congress)} Congress)`;
+      lines.push(
+        `**Congressional district FIPS:** \`${result.congressional_district_fips}\`${congress}${queryAt('congressional district', inState)}`,
+      );
+    }
+    for (const [chamber, code] of [
+      ['upper', result.state_legislative_district_upper_fips],
+      ['lower', result.state_legislative_district_lower_fips],
+    ] as const) {
+      if (!code) continue;
+      lines.push(
+        `**State legislative district (${chamber} chamber) FIPS:** \`${code}\`${queryAt(`state legislative district (${chamber} chamber)`, inState)}`,
+      );
+    }
+    if (result.legislative_district_year !== undefined) {
+      lines.push(
+        `**Legislative district year:** \`${result.legislative_district_year}\` — the state legislative district plan both chamber codes come from`,
+      );
+    }
+    for (const [kind, code] of [
+      ['unified', result.school_district_unified_fips],
+      ['elementary', result.school_district_elementary_fips],
+      ['secondary', result.school_district_secondary_fips],
+    ] as const) {
+      if (!code) continue;
+      lines.push(
+        `**School district (${kind}) FIPS:** \`${code}\`${queryAt(`school district (${kind})`, inState)}`,
+      );
+    }
+    if (result.zcta_fips) {
+      lines.push(
+        `**ZCTA FIPS:** \`${result.zcta_fips}\`${queryAt('zip code tabulation area', ', with no `parent_fips` on acs/acs5 from 2020')}`,
+      );
+    }
+    if (result.cbsa_fips) {
+      lines.push(
+        `**Metro/micro area FIPS:** \`${result.cbsa_fips}\`${queryAt('metropolitan statistical area/micropolitan statistical area', ', with no `parent_fips`')}`,
+      );
+    }
+    const point = [
+      result.latitude !== undefined && `latitude \`${result.latitude}\``,
+      result.longitude !== undefined && `longitude \`${result.longitude}\``,
+    ].filter(Boolean);
+    if (point.length > 0) lines.push(`**Coordinates:** ${point.join(', ')}`);
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

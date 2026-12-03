@@ -20,7 +20,7 @@ import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { initCensusApiService } from '@/services/census-api/census-api-service.js';
 import { initGeographyService } from '@/services/geography/geography-service.js';
 import { initVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
-import { readNotice, readParagraphs } from '../helpers/markdown-readback.js';
+import { readBlockquotes, readNotice, readParagraphs } from '../helpers/markdown-readback.js';
 import { readVariableLabels } from '../helpers/variable-labels-readback.js';
 
 vi.mock('@/config/server-config.js', () => ({
@@ -495,6 +495,473 @@ describe('ACS missing-geography coverage on both client surfaces', () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------------
+// #118 — a state the vintage publishes no values for
+// ---------------------------------------------------------------------------------------------
+
+describe('a territory the vintage does not publish, on both client surfaces (#118)', () => {
+  const ISLAND_AREA_WHERE =
+    'of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.';
+  const PUERTO_RICO_WHERE =
+    'every dataset here but acs/acs1/spp, ecnbasic, and nonemp publishes values for it.';
+  const guamGap = (dataset: string, year: number) =>
+    `${dataset} (${year}) publishes no values for Guam (state 66): ${ISLAND_AREA_WHERE}`;
+  const WIDTH = 'The Census API matches each code literally';
+  const measure = { label: 'Estimate!!Total', predicateType: 'int' };
+  /** ecnbasic 2022's industry dimension; "00" is no code it lists. */
+  const ECNBASIC_NAICS = {
+    label: '2022 NAICS code',
+    required: 'default displayed',
+    predicateType: 'string',
+    attributes: 'NAICS2022_LABEL',
+  };
+  const ECNBASIC_PUERTO_RICO = `ecnbasic (2022) publishes no values for Puerto Rico (state 72): ${PUERTO_RICO_WHERE}`;
+  const NAICS_VALUE_CHECK =
+    'A predicate value that does not exist in ecnbasic (2022) also returns nothing rather than an error, so check the NAICS2022 value this query sent — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.';
+
+  /**
+   * Answer a request with the rows of `published` it names — every one for "*" — at the state
+   * level, or with the counties of `counties` under the state it is scoped by; 204 when none.
+   */
+  const answer =
+    (
+      published: Record<string, [name: string, value: string | null]>,
+      counties: Record<string, [name: string, value: string]> = {},
+    ) =>
+    (url: URL) => {
+      const [level, asked = ''] = (url.searchParams.get('for') ?? '').split(':');
+      const get = getList(url);
+      if (level === 'county') {
+        const state = url.searchParams.get('in')?.replace('state:', '');
+        const geoids = Object.keys(counties).filter(
+          (geoid) =>
+            (state === undefined || geoid.startsWith(state)) &&
+            (asked === '*' || asked.split(',').includes(geoid.slice(2))),
+        );
+        if (geoids.length === 0) return new Response(null, { status: 204 });
+        return [
+          [...get, 'state', 'county'],
+          ...geoids.map((geoid) => {
+            const [name, value] = counties[geoid] as [string, string];
+            return [
+              ...get.map((col) => (col === 'NAME' ? name : value)),
+              geoid.slice(0, 2),
+              geoid.slice(2),
+            ];
+          }),
+        ];
+      }
+      const codes = Object.keys(published).filter(
+        (code) => asked === '*' || asked.split(',').includes(code),
+      );
+      if (codes.length === 0) return new Response(null, { status: 204 });
+      return [
+        [...get, 'state'],
+        ...codes.map((code) => {
+          const [name, value] = published[code] as [string, string | null];
+          return [...get.map((col) => (col === 'NAME' ? name : value)), code];
+        }),
+      ];
+    };
+
+  const STATES: Record<string, [string, string]> = {
+    '53': ['Washington', '7958180'],
+    '72': ['Puerto Rico', '3203295'],
+  };
+
+  type Result = Awaited<ReturnType<typeof runToolContract>>;
+
+  const expectNoData = (result: Result, hint: string) => {
+    expect(result.isError).toBe(true);
+    const error = errorOf(result);
+    expect(error.data.reason).toBe('no_data');
+    expect((error.data.recovery as { hint: string }).hint).toBe(hint);
+    expect(readParagraphs(textOf(result))).toContain(`Recovery: ${hint}`);
+  };
+
+  const noticeOf = (result: Result) => {
+    expect(result.isError).not.toBe(true);
+    const notice = structured(result).notice ?? '';
+    expect(readNotice(result)).toBe(notice);
+    return notice;
+  };
+
+  describe('census_query_data', () => {
+    it.each([
+      ['acs/acs5', 2024],
+      ['acs/acs1', 2025],
+    ])('fails no_data on %s %i at state 66 with the reason alone', async (dataset, year) => {
+      serveMetadata(dataset, year, { B01003_001E: measure });
+      serveData(dataset, year, answer(STATES));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        dataset,
+        year,
+        geography_level: 'state',
+        geography_fips: '66',
+      });
+
+      expectNoData(result, guamGap(dataset, year));
+      expect(textOf(result)).not.toContain('short code');
+      expect(textOf(result)).not.toContain('65,000');
+    });
+
+    it.each([
+      ['county 010 under parent_fips 66', { geography_fips: '010', parent_fips: '66' }],
+      ['the GEOID "66010" with no parent_fips', { geography_fips: '66010' }],
+    ])('fails no_data for %s with the reason alone', async (_kind, scope) => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        ...scope,
+      });
+
+      expectNoData(result, guamGap('acs/acs5', 2024));
+      expect(textOf(result)).not.toContain('GEOID');
+      expect(dataCalls('acs/acs5', 2024)[0]?.searchParams.get('in')).toBe('state:66');
+    });
+
+    it.each([
+      ['ecnbasic', 2022, 'ESTAB'],
+      ['nonemp', 2024, 'NESTAB'],
+    ])('fails no_data on %s %i at state 72 naming Puerto Rico', async (dataset, year, code) => {
+      serveMetadata(dataset, year, { [code]: measure });
+      serveData(dataset, year, answer({ '53': ['Washington', '210000'] }));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: [code],
+        dataset,
+        year,
+        geography_level: 'state',
+        geography_fips: '72',
+      });
+
+      expectNoData(
+        result,
+        `${dataset} (${year}) publishes no values for Puerto Rico (state 72): ${PUERTO_RICO_WHERE}`,
+      );
+    });
+
+    it('keeps the predicate value check after the reason when a predicate was sent', async () => {
+      serveMetadata('ecnbasic', 2022, { ESTAB: measure, NAICS2022: ECNBASIC_NAICS });
+      serveData('ecnbasic', 2022, answer({ '53': ['Washington', '210000'] }));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['ESTAB'],
+        dataset: 'ecnbasic',
+        year: 2022,
+        geography_level: 'state',
+        geography_fips: '72',
+        predicates: { NAICS2022: '00' },
+      });
+
+      expectNoData(result, `${ECNBASIC_PUERTO_RICO} ${NAICS_VALUE_CHECK}`);
+      expect(textOf(result)).not.toContain('short code');
+    });
+
+    it('drops the unset-dimension advice when the reason explains every state named', async () => {
+      serveMetadata('ecnbasic', 2022, { ESTAB: measure, NAICS2022: ECNBASIC_NAICS });
+      serveData('ecnbasic', 2022, answer({ '53': ['Washington', '210000'] }));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['ESTAB'],
+        dataset: 'ecnbasic',
+        year: 2022,
+        geography_level: 'state',
+        geography_fips: '72',
+      });
+
+      expectNoData(result, ECNBASIC_PUERTO_RICO);
+      expect(textOf(result)).not.toContain('add predicates');
+    });
+
+    it('keeps the unset-dimension advice beside the reason when another state is unexplained', async () => {
+      serveMetadata('ecnbasic', 2022, { ESTAB: measure, NAICS2022: ECNBASIC_NAICS });
+      serveData('ecnbasic', 2022, answer({ '53': ['Washington', '210000'] }));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['ESTAB'],
+        dataset: 'ecnbasic',
+        year: 2022,
+        geography_level: 'state',
+        geography_fips: '72,99',
+      });
+
+      const hint = (errorOf(result).data.recovery as { hint: string }).hint;
+      expect(hint).toContain(
+        `${ECNBASIC_PUERTO_RICO} ecnbasic (2022) may publish nothing at this level until NAICS2022 is set — add predicates, e.g. {"NAICS2022": "<code>"}. Confirm the FIPS codes exist in ecnbasic (2022)`,
+      );
+    });
+
+    it.each([
+      ['acs/acs5', 2024],
+      ['acs/acs1', 2025],
+    ])(
+      'names 66 in the %s %i list notice, with no width or threshold guidance',
+      async (dataset, year) => {
+        serveMetadata(dataset, year, { B01003_001E: measure });
+        serveData(dataset, year, answer(STATES));
+
+        const result = await runToolContract(censusQueryData, {
+          variables: ['B01003_001E'],
+          dataset,
+          year,
+          geography_level: 'state',
+          geography_fips: '53,66,72',
+        });
+
+        expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['53', '72']);
+        const notice = noticeOf(result);
+        expect(notice).toContain(
+          `No row came back for 1 of the 3 geography_fips codes: 66. ${guamGap(dataset, year)}`,
+        );
+        expect(notice).not.toContain(WIDTH);
+        expect(notice).not.toContain('65,000');
+      },
+    );
+
+    it('keeps the width sentence, and the threshold, for the code the table does not explain', async () => {
+      serveMetadata('acs/acs1', 2025, { B01003_001E: measure });
+      serveData('acs/acs1', 2025, answer(STATES));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        dataset: 'acs/acs1',
+        year: 2025,
+        geography_level: 'state',
+        geography_fips: '66,99,53',
+      });
+
+      const notice = noticeOf(result);
+      expect(notice).toContain(
+        `No row came back for 2 of the 3 geography_fips codes: 66, 99. ${guamGap('acs/acs1', 2025)} ${WIDTH}, width and case included, and leaves out one it publishes nothing for in this query, so check 99 against the codes that did come back, such as "53".`,
+      );
+      expect(notice).toContain('65,000');
+    });
+
+    it("keeps today's wording, word for word, for misses the table does not explain", async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES));
+      const query = (geography_fips: string) =>
+        runToolContract(censusQueryData, {
+          variables: ['B01003_001E'],
+          geography_level: 'state',
+          geography_fips,
+        });
+
+      expect(noticeOf(await query('99,53'))).toContain(
+        `No row came back for 1 of the 2 geography_fips codes: 99. ${WIDTH}, width and case included, and leaves out one it publishes nothing for in this query, so check each against the codes that did come back, such as "53".`,
+      );
+      expectNoData(
+        await query('99'),
+        'Confirm the FIPS codes exist in acs/acs5 (2024) — census_resolve_geography returns them for a place name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51". If the level itself is in doubt, call census_list_geographies.',
+      );
+    });
+
+    it("puts the reason ahead of today's guidance when a miss mixes explained and unexplained codes", async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES));
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        geography_level: 'state',
+        geography_fips: '66,99',
+      });
+
+      expectNoData(
+        result,
+        `${guamGap('acs/acs5', 2024)} Confirm the FIPS codes exist in acs/acs5 (2024) — census_resolve_geography returns them for a place name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51". If the level itself is in doubt, call census_list_geographies.`,
+      );
+    });
+
+    it.each([
+      ['cbp', 2023, 'ESTAB', '60,66,69,72,78', 5],
+      ['geoinfo', 2022, 'AREALAND_SQMI', '66', 1],
+      ['acs/acs5/subject', 2011, 'S0101_C01_001E', '66', 1],
+    ])(
+      'adds no coverage text where %s %i lists the code',
+      async (dataset, year, code, fips, count) => {
+        serveMetadata(dataset, year, { [code]: measure });
+        const value = dataset === 'acs/acs5/subject' ? null : '1000';
+        serveData(
+          dataset,
+          year,
+          answer({
+            '60': ['American Samoa', value],
+            '66': ['Guam', value],
+            '69': ['Commonwealth of the Northern Mariana Islands', value],
+            '72': ['Puerto Rico', value],
+            '78': ['United States Virgin Islands', value],
+          }),
+        );
+
+        const result = await runToolContract(censusQueryData, {
+          variables: [code],
+          dataset,
+          year,
+          geography_level: 'state',
+          geography_fips: fips,
+        });
+
+        expect(result.isError).not.toBe(true);
+        expect(structured(result).rows).toHaveLength(count);
+        expect(textOf(result)).not.toContain('publishes no values');
+      },
+    );
+  });
+
+  describe('census_compare_geographies', () => {
+    it('fails no_data for counties within 66 with the reason alone', async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES, { '53033': ['King County', '2287171'] }));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        within: '66',
+      });
+
+      expectNoData(result, guamGap('acs/acs5', 2024));
+      expect(textOf(result)).not.toContain('check the state and county FIPS');
+    });
+
+    it('keeps the predicate value check after the reason for counties within 72', async () => {
+      serveMetadata('ecnbasic', 2022, { ESTAB: measure, NAICS2022: ECNBASIC_NAICS });
+      serveData('ecnbasic', 2022, answer(STATES, { '53033': ['King County', '2287171'] }));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['ESTAB'],
+        dataset: 'ecnbasic',
+        year: 2022,
+        geography_level: 'county',
+        within: '72',
+        predicates: { NAICS2022: '00' },
+      });
+
+      expectNoData(result, `${ECNBASIC_PUERTO_RICO} ${NAICS_VALUE_CHECK}`);
+      expect(textOf(result)).not.toContain('check the state and county FIPS');
+    });
+
+    it('drops the unset-dimension advice for counties within 72', async () => {
+      serveMetadata('ecnbasic', 2022, { ESTAB: measure, NAICS2022: ECNBASIC_NAICS });
+      serveData('ecnbasic', 2022, answer(STATES, { '53033': ['King County', '2287171'] }));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['ESTAB'],
+        dataset: 'ecnbasic',
+        year: 2022,
+        geography_level: 'county',
+        within: '72',
+      });
+
+      expectNoData(result, ECNBASIC_PUERTO_RICO);
+      expect(textOf(result)).not.toContain('add predicates');
+    });
+
+    it('names 66 in the geographies notice, in place of the GEOID guidance', async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'state',
+        geographies: ['53', '66'],
+      });
+
+      expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['53']);
+      const notice = noticeOf(result);
+      expect(notice).toContain(
+        `No state matched 1 of the requested geographies: 66. ${guamGap('acs/acs5', 2024)}`,
+      );
+      expect(notice).not.toContain('Entries must be');
+    });
+
+    it('reads the state of a GEOID entry, and drops the threshold once every entry is explained', async () => {
+      serveMetadata('acs/acs1', 2025, { B01003_001E: measure });
+      serveData(
+        'acs/acs1',
+        2025,
+        answer(STATES, {
+          '53033': ['King County', '2287171'],
+          '53053': ['Pierce County', '927380'],
+        }),
+      );
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        dataset: 'acs/acs1',
+        year: 2025,
+        geography_level: 'county',
+        geographies: ['53033', '66010'],
+      });
+
+      const notice = noticeOf(result);
+      expect(notice).toContain(
+        `No county matched 1 of the requested geographies: 66010. ${guamGap('acs/acs1', 2025)}`,
+      );
+      expect(notice).not.toContain('Entries must be');
+      expect(notice).not.toContain('65,000');
+    });
+
+    it('fails no_data for geographies ["66"] alone with the reason alone', async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'state',
+        geographies: ['66'],
+      });
+
+      expectNoData(result, guamGap('acs/acs5', 2024));
+      expect(errorOf(result).message).toBe(
+        'None of the 1 requested geographies matched a state in acs/acs5 (2024): 66.',
+      );
+    });
+
+    it('keeps the GEOID guidance and the threshold after the reason when an entry is unexplained', async () => {
+      serveMetadata('acs/acs1', 2025, { B01003_001E: measure });
+      serveData('acs/acs1', 2025, answer(STATES));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        dataset: 'acs/acs1',
+        year: 2025,
+        geography_level: 'state',
+        geographies: ['66', '99'],
+      });
+
+      const hint = (errorOf(result).data.recovery as { hint: string }).hint;
+      expect(
+        hint.startsWith(
+          `${guamGap('acs/acs1', 2025)} The geographies filter matches a row's full GEOID`,
+        ),
+      ).toBe(true);
+      expect(hint).toContain('65,000');
+      expect(readParagraphs(textOf(result))).toContain(`Recovery: ${hint}`);
+    });
+
+    it("keeps today's wording for an entry the table does not explain", async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES));
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'state',
+        geographies: ['53', '99'],
+      });
+
+      expect(noticeOf(result)).toContain(
+        'No state matched 1 of the requested geographies: 99. Entries must be a full GEOID (level plus parents, e.g. "53033"), or a bare level code when within scopes the comparison to one state.',
+      );
+    });
+  });
+});
+
 const acsVariables = {
   B01003_001E: { label: 'Estimate!!Total', concept: 'Total Population', predicateType: 'int' },
   B19013_001E: {
@@ -659,6 +1126,464 @@ describe('ACS sentinel values reach both surfaces with the Census meaning', () =
       expect(text).toMatch(/250,001 \(open-ended/);
     },
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// #120 — Puerto Rico–only ACS tables and their national twins
+// ---------------------------------------------------------------------------------------------
+
+describe('a Puerto Rico–only ACS table, or its national twin in Puerto Rico, is named where it reads null (#120)', () => {
+  const ZCTA = 'zip code tabulation area';
+  const CBSA = 'metropolitan statistical area/micropolitan statistical area';
+  const BG = 'block group';
+
+  /** Three lines of acs/acs5 2024 B05012PR and its national twin B05012, which share labels. */
+  const LINES = [
+    ['001', 'Estimate!!Total:'],
+    ['002', 'Estimate!!Total:!!Native'],
+    ['003', 'Estimate!!Total:!!Foreign-born'],
+  ] as const;
+  const TABLES = { B05012PR: 'Nativity in Puerto Rico', B05012: 'Nativity in the United States' };
+  const twinVariables = {
+    ucgid: { label: 'Census Geographies' },
+    B19013_001E: acsVariables.B19013_001E,
+    ...Object.fromEntries(
+      Object.entries(TABLES).flatMap(([table, concept]) =>
+        LINES.map(([line, label]) => [
+          `${table}_${line}E`,
+          {
+            label,
+            concept,
+            predicateType: 'int',
+            group: table,
+            attributes: `${table}_${line}EA,${table}_${line}M,${table}_${line}MA`,
+          },
+        ]),
+      ),
+    ),
+  };
+  /** A table's columns as `group(<ID>)` lays them out: each estimate, then its attributes. */
+  const tableColumns = (table: string) =>
+    LINES.flatMap(([line]) => ['E', 'EA', 'M', 'MA'].map((suffix) => `${table}_${line}${suffix}`));
+
+  interface Place {
+    /**
+     * Codes that read a bare null here for a reason of their own — a table unpublished at the
+     * row's level, or filtered out of it — whichever side of Puerto Rico the row is on.
+     */
+    blank?: readonly string[];
+    /** The geography columns the Census appends to the row, in order. */
+    codes: Record<string, string>;
+    name: string;
+    /** What every numeric cell of the row reads, except where the Census sends a bare null. */
+    value: number;
+  }
+  const PLACES: readonly Place[] = [
+    { codes: { us: '1' }, name: 'United States', value: 49_000_000 },
+    { codes: { state: '06' }, name: 'California', value: 10_500_000 },
+    { codes: { state: '53' }, name: 'Washington', value: 1_206_843 },
+    { codes: { state: '72' }, name: 'Puerto Rico', value: 87_466 },
+    { codes: { state: '53', county: '033' }, name: 'King County, Washington', value: 589_378 },
+    {
+      codes: { state: '53', county: '053' },
+      name: 'Pierce County, Washington',
+      value: 110_000,
+      blank: ['B19013_001E'],
+    },
+    { codes: { state: '53', county: '061' }, name: 'Snohomish County, Washington', value: 150_000 },
+    // A county a table is filtered out of, the way acs/acs1 drops B05006 in most WA counties.
+    {
+      codes: { state: '53', county: '077' },
+      name: 'Yakima County, Washington',
+      value: 80_000,
+      blank: tableColumns('B05012'),
+    },
+    // Neither table is published at block group, on either side of Puerto Rico.
+    ...['1', '2'].map((blockGroup) => ({
+      codes: { state: '53', county: '033', tract: '007101', [BG]: blockGroup },
+      name: `Block Group ${blockGroup}; Census Tract 71.01; King County; Washington`,
+      value: 1_200,
+      blank: tableColumns('B05012'),
+    })),
+    {
+      codes: { state: '72', county: '127', tract: '000100', [BG]: '1' },
+      name: 'Block Group 1; Census Tract 1; San Juan Municipio; Puerto Rico',
+      value: 900,
+      blank: tableColumns('B05012PR'),
+    },
+    { codes: { [ZCTA]: '98101' }, name: 'ZCTA5 98101', value: 3_500 },
+    { codes: { [CBSA]: '42660' }, name: 'Seattle-Tacoma-Bellevue, WA Metro Area', value: 900_000 },
+  ];
+
+  /**
+   * The Census answer: a B05012PR column is a bare null outside Puerto Rico, a B05012 column a bare
+   * null inside it, and an annotation column null everywhere.
+   */
+  const cell = (column: string, place: Place) => {
+    if (column === 'NAME') return place.name;
+    const table = column.split('_')[0];
+    const inPuertoRico = place.codes.state === '72';
+    const bare =
+      /\d(E|M)A$/.test(column) ||
+      (table === 'B05012PR' && !inPuertoRico) ||
+      (table === 'B05012' && inPuertoRico) ||
+      place.blank?.includes(column);
+    return bare ? null : String(place.value);
+  };
+
+  const serveTwins = () => {
+    routes.push(
+      {
+        match: (u) => u.pathname === `${at('acs/acs5', 2024)}/variables.json`,
+        respond: () => ({ variables: twinVariables }),
+      },
+      {
+        match: (u) => u.pathname === `${at('acs/acs5', 2024)}/geography.json`,
+        respond: () => ({
+          fips: [
+            { name: 'us', geoLevelDisplay: '010' },
+            { name: 'state', geoLevelDisplay: '040' },
+            {
+              name: 'county',
+              geoLevelDisplay: '050',
+              requires: ['state'],
+              wildcard: ['state'],
+              optionalWithWCFor: 'state',
+            },
+            {
+              name: 'tract',
+              geoLevelDisplay: '140',
+              requires: ['state', 'county'],
+              wildcard: ['county'],
+              optionalWithWCFor: 'county',
+            },
+            {
+              name: BG,
+              geoLevelDisplay: '150',
+              requires: ['state', 'county', 'tract'],
+              wildcard: ['county', 'tract'],
+              optionalWithWCFor: 'tract',
+            },
+            { name: CBSA, geoLevelDisplay: '310' },
+            { name: ZCTA, geoLevelDisplay: '860' },
+          ],
+        }),
+      },
+    );
+    serveData('acs/acs5', 2024, (url) => {
+      const columns = getList(url).flatMap((item) => {
+        const table = /^group\((\w+)\)$/.exec(item)?.[1];
+        return table ? tableColumns(table) : [item];
+      });
+      const ucgid = url.searchParams.get('ucgid');
+      const [level = '', target = ''] = (url.searchParams.get('for') ?? '').split(':');
+      const scope = (url.searchParams.get('in') ?? '')
+        .split(' ')
+        .filter(Boolean)
+        .map((part) => part.split(':'));
+      // The collection is the Seattle metro's counties, each keyed by its GEO_ID.
+      const places = PLACES.filter(({ codes }) =>
+        ucgid
+          ? codes.state === '53' &&
+            Object.keys(codes).at(-1) === 'county' &&
+            ['033', '053', '061'].includes(codes.county ?? '')
+          : Object.keys(codes).at(-1) === level &&
+            (target === '*' || target.split(',').includes(codes[level] ?? '')) &&
+            scope.every(([column = '', code]) => code === '*' || codes[column] === code),
+      );
+      if (places.length === 0) return new Response(null, { status: 204 });
+      const geography = ucgid ? ['ucgid'] : Object.keys(places[0]?.codes ?? {});
+      return [
+        [...columns, ...geography],
+        ...places.map((place) => [
+          ...columns.map((column) => cell(column, place)),
+          ...(ucgid
+            ? [`0500000US${place.codes.state}${place.codes.county}`]
+            : geography.map((column) => place.codes[column])),
+        ]),
+      ];
+    });
+  };
+
+  const PUERTO_RICO_ONLY =
+    'B05012PR is a Puerto Rico–only table, so B05012PR_003E is null outside Puerto Rico. For the 50 states and DC, use its national twin B05012 — B05012_003E in place of B05012PR_003E.';
+  const NATIONAL =
+    'B05012 covers the 50 states and DC, with a U.S. total that excludes Puerto Rico, so B05012_003E is null in Puerto Rico. For Puerto Rico, use its Puerto Rico twin B05012PR — B05012PR_003E in place of B05012_003E.';
+
+  type DataTool = (typeof allToolDefinitions)[number];
+  /** Run a tool and return its notice, asserting content[] reads back the same text. */
+  const noticeOf = async (definition: DataTool, input: Record<string, unknown>) => {
+    const result = await runToolContract<DataTool>(definition, input);
+    expect(result.isError).toBeFalsy();
+    const { notice } = structured(result);
+    if (notice === undefined) expect(readBlockquotes(textOf(result))).toEqual([]);
+    else expect(readNotice(result)).toBe(notice);
+    return { notice, rows: structured(result).rows };
+  };
+  const query = (input: Record<string, unknown>) => noticeOf(censusQueryData, input);
+  const compare = (input: Record<string, unknown>) => noticeOf(censusCompareGeographies, input);
+
+  it('census_query_data names B05012PR as Puerto Rico–only and B05012_003E as its twin (step 1)', async () => {
+    serveTwins();
+    const { notice, rows } = await query({
+      variables: ['B05012PR_003E', 'B05012_003E'],
+      geography_level: 'county',
+      geography_fips: '033',
+      parent_fips: '53',
+    });
+
+    expect(rows[0]?.variables).toEqual({
+      B05012PR_003E: { estimate: null, suppressed: false },
+      B05012_003E: { estimate: 589_378, suppressed: false },
+    });
+    expect(notice).toBe(PUERTO_RICO_ONLY);
+  });
+
+  it('census_query_data names B05012PR_003E for the national code in Puerto Rico', async () => {
+    serveTwins();
+    const { notice } = await query({
+      variables: ['B05012_003E'],
+      geography_level: 'state',
+      geography_fips: '72',
+    });
+
+    expect(notice).toBe(NATIONAL);
+  });
+
+  it.each([
+    ['us', { geography_level: 'us', geography_fips: '1' }],
+    ['ZCTA 98101', { geography_level: ZCTA, geography_fips: '98101' }],
+    ['CBSA 42660', { geography_level: CBSA, geography_fips: '42660' }],
+    ['a ucgid collection', { ucgid: 'pseudo(310M700US42660$0500000)' }],
+  ])('census_query_data reads the table, not a state, at %s', async (_where, scope) => {
+    serveTwins();
+    const { notice, rows } = await query({ variables: ['B05012PR_003E'], ...scope });
+
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row) => row.variables.B05012PR_003E?.estimate === null)).toBe(true);
+    expect(notice).toContain(PUERTO_RICO_ONLY);
+    expect(notice?.split('Puerto Rico–only table')).toHaveLength(2);
+  });
+
+  it('census_query_data gives a table requested whole one sentence, naming no column (step 4)', async () => {
+    serveTwins();
+    const { notice, rows } = await query({
+      group: 'B05012PR',
+      geography_level: 'state',
+      geography_fips: '53',
+    });
+
+    expect(Object.values(rows[0]?.variables ?? {})).toHaveLength(6);
+    expect(Object.values(rows[0]?.variables ?? {}).every((v) => v.estimate === null)).toBe(true);
+    expect(notice).toBe(
+      'B05012PR is a Puerto Rico–only table, so its columns are null outside Puerto Rico. For the 50 states and DC, use its national twin B05012.',
+    );
+  });
+
+  it.each([
+    ['B05012PR_003E in Puerto Rico alone', ['B05012PR_003E'], { geography_fips: '72' }],
+    ['a bare null outside the twin tables', ['B19013_001E'], { geography_fips: '053' }],
+  ])('census_query_data adds no notice for %s', async (_case, variables, target) => {
+    serveTwins();
+    const { notice } = await query({
+      variables,
+      geography_level: target.geography_fips === '72' ? 'state' : 'county',
+      ...(target.geography_fips === '053' && { parent_fips: '53' }),
+      ...target,
+    });
+
+    expect(notice).toBeUndefined();
+  });
+
+  it('census_compare_geographies says the column is empty and names its table across WA counties (step 3)', async () => {
+    serveTwins();
+    const { notice } = await compare({
+      variables: ['B05012PR_003E'],
+      geography_level: 'county',
+      within: '53',
+    });
+
+    expect(notice).toBe(
+      `No row carries a number for B05012PR_003E — it is empty on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it. ${PUERTO_RICO_ONLY}`,
+    );
+  });
+
+  it('census_compare_geographies ranks Puerto Rico first among the states and names the table', async () => {
+    serveTwins();
+    const { notice, rows } = await compare({
+      variables: ['B05012PR_003E'],
+      geography_level: 'state',
+    });
+
+    expect(rows.map((row) => [row.geography_geoid, row.rank])).toEqual([
+      ['72', 1],
+      ['06', 2],
+      ['53', 3],
+    ]);
+    expect(rows[0]?.variables.B05012PR_003E?.estimate).toBe(87_466);
+    expect(notice).toBe(PUERTO_RICO_ONLY);
+  });
+
+  it('census_compare_geographies judges the matched rows: Puerto Rico alone gets no notice', async () => {
+    serveTwins();
+    const { notice, rows } = await compare({
+      variables: ['B05012PR_003E'],
+      geography_level: 'state',
+      geographies: ['72'],
+    });
+
+    expect(rows.map((row) => row.geography_geoid)).toEqual(['72']);
+    expect(notice).toBeUndefined();
+  });
+
+  /** The block groups of one tract: Census Tract 71.01 in King County, or Tract 1 in San Juan. */
+  const SEATTLE_BLOCK_GROUPS = {
+    geography_level: BG,
+    geography_fips: '*',
+    parent_fips: '53',
+    county_fips: '033',
+    tract_fips: '007101',
+  };
+  const SAN_JUAN_BLOCK_GROUPS = {
+    geography_level: BG,
+    geography_fips: '*',
+    parent_fips: '72',
+    county_fips: '127',
+    tract_fips: '000100',
+  };
+  const unranked = (code: string) =>
+    `No row carries a number for ${code} — it is empty on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it.`;
+
+  it.each([
+    ['B05012PR_003E in Seattle', ['B05012PR_003E'], SEATTLE_BLOCK_GROUPS, PUERTO_RICO_ONLY],
+    ['B05012_003E in San Juan', ['B05012_003E'], SAN_JUAN_BLOCK_GROUPS, NATIONAL],
+  ])(
+    'census_query_data names the table at block group for %s, the side it does not cover',
+    async (_case, variables, scope, text) => {
+      serveTwins();
+      const { notice, rows } = await query({ variables, ...scope });
+
+      expect(rows.length).toBeGreaterThan(0);
+      expect(notice).toBe(text);
+    },
+  );
+
+  it('census_compare_geographies names the table at block group in Seattle for B05012PR_003E', async () => {
+    serveTwins();
+    const { notice } = await compare({
+      variables: ['B05012PR_003E'],
+      geography_level: BG,
+      within: '53',
+      within_county: '033',
+    });
+
+    expect(notice).toBe(`${unranked('B05012PR_003E')} ${PUERTO_RICO_ONLY}`);
+  });
+
+  /**
+   * A null on the side a table covers has a cause of its own: B05012 and B05012PR are unpublished
+   * at block group, and acs/acs1 filters a table out of most Washington counties. Naming the twin
+   * there would send the caller to a table that reads null too.
+   */
+  it.each([
+    ['B05012_003E at block group in Seattle', ['B05012_003E'], SEATTLE_BLOCK_GROUPS],
+    ['B05012PR_003E at block group in San Juan', ['B05012PR_003E'], SAN_JUAN_BLOCK_GROUPS],
+    [
+      'B05012_003E in a WA county the table is filtered out of',
+      ['B05012_003E'],
+      { geography_level: 'county', geography_fips: '077', parent_fips: '53' },
+    ],
+  ])('census_query_data adds no Puerto Rico notice for %s', async (_case, variables, scope) => {
+    serveTwins();
+    const { notice, rows } = await query({ variables, ...scope });
+
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row) => row.variables[variables[0] ?? '']?.estimate === null)).toBe(true);
+    expect(notice).toBeUndefined();
+  });
+
+  it('census_query_data adds no notice for a table requested whole across WA counties, one filtered', async () => {
+    serveTwins();
+    const { notice, rows } = await query({
+      group: 'B05012',
+      geography_level: 'county',
+      geography_fips: '*',
+      parent_fips: '53',
+    });
+
+    expect(rows.map((row) => row.geography_geoid)).toEqual(['53033', '53053', '53061', '53077']);
+    expect(rows[3]?.variables.B05012_003E?.estimate).toBeNull();
+    expect(notice).toBeUndefined();
+  });
+
+  it.each([
+    ['B05012_003E at block group in Seattle', 'B05012_003E', '53', '033'],
+    ['B05012PR_003E at block group in San Juan', 'B05012PR_003E', '72', '127'],
+  ])(
+    'census_compare_geographies says the column is empty, naming no twin, for %s',
+    async (_case, code, within, within_county) => {
+      serveTwins();
+      const { notice } = await compare({
+        variables: [code],
+        geography_level: BG,
+        within,
+        within_county,
+      });
+
+      expect(notice).toBe(unranked(code));
+    },
+  );
+
+  it('census_compare_geographies ranks WA counties with no notice when one has the table filtered out', async () => {
+    serveTwins();
+    const { notice, rows } = await compare({
+      variables: ['B05012_003E'],
+      geography_level: 'county',
+      within: '53',
+    });
+
+    expect(rows.map((row) => [row.geography_geoid, row.rank])).toEqual([
+      ['53033', 1],
+      ['53061', 2],
+      ['53053', 3],
+      ['53077', 4],
+    ]);
+    expect(notice).toBeUndefined();
+  });
+
+  it('reads the variable metadata the call already loaded, sending no request of its own', async () => {
+    const sentBy = async (definition: DataTool, input: Record<string, unknown>) => {
+      initCensusApiService();
+      initVariableCacheService();
+      calls = [];
+      const { notice } = await noticeOf(definition, input);
+      expect(notice).toContain('Puerto Rico–only table');
+      return calls.map((u) => u.pathname);
+    };
+    serveTwins();
+    const metadataAndData = [
+      `${at('acs/acs5', 2024)}/variables.json`,
+      `${at('acs/acs5', 2024)}/geography.json`,
+      at('acs/acs5', 2024),
+    ];
+
+    const atKing = { geography_level: 'county', geography_fips: '033', parent_fips: '53' };
+    expect(
+      (await sentBy(censusQueryData, { ...atKing, variables: ['B05012PR_003E'] })).sort(),
+    ).toEqual(metadataAndData.sort());
+    expect((await sentBy(censusQueryData, { ...atKing, group: 'B05012PR' })).sort()).toEqual(
+      metadataAndData.sort(),
+    );
+    expect(
+      (
+        await sentBy(censusCompareGeographies, {
+          variables: ['B05012PR_003E'],
+          geography_level: 'county',
+          within: '53',
+        })
+      ).sort(),
+    ).toEqual(metadataAndData.sort());
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -2174,6 +3099,14 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     expect(paged(past)).toMatchObject({ totalCount: 2, rows: [], truncated: false });
     expect(paged(past).notice).toContain('offset 2 is past');
     expect(textOf(past)).toContain('offset 2 is past');
+    // 999999 matched no row of the whole result, so every page names it, the one past the end too.
+    for (const result of [first, second, past]) {
+      expect(paged(result).notice).toContain(
+        'No row came back for 1 of the 3 listed predicate values: NAICS2017 "999999".',
+      );
+      expect(paged(result).notice).toContain('so check NAICS2017 "999999"');
+      expect(readNotice(result)).toBe(paged(result).notice);
+    }
     for (const [result, code, label, estimate] of [
       [first, '5112', 'Software publishers', 577],
       [second, '518210', 'Data processing, hosting, and related services', 277],
@@ -2211,6 +3144,124 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     });
     expect(errorOf(unknown).data.reason).toBe('predicate_not_supported');
     expect(dataCalls('cbp', 2023)).toHaveLength(5);
+  });
+
+  /**
+   * King County in cbp 2023 as the Census API answers predicate lists: one row per published
+   * combination of the values sent, each predicate echoed as sent, and 204 when none is published.
+   * Live, `NAICS2017=5112&NAICS2017=48` with `EMPSZES=001` and `LFO=001` returns 5112 alone: 48 is
+   * published only inside 48-49.
+   */
+  const serveCbpCombinations = () => {
+    serveMetadata('cbp', 2023, {
+      ...cbpVariables,
+      LFO: {
+        label: 'Legal form of organization code',
+        required: 'default displayed',
+        predicateType: 'string',
+        attributes: 'LFO_LABEL',
+      },
+      EMPSZES: {
+        label: 'Employment size of establishments code',
+        required: 'default displayed',
+        predicateType: 'string',
+        attributes: 'EMPSZES_LABEL',
+      },
+    });
+    const published = [
+      { NAICS2017: '5112', EMPSZES: '001', LFO: '001', ESTAB: '577' },
+      { NAICS2017: '518210', EMPSZES: '001', LFO: '001', ESTAB: '277' },
+      { NAICS2017: '5112', EMPSZES: '001', LFO: '002', ESTAB: '41' },
+    ];
+    serveData('cbp', 2023, (url) => {
+      const dimensions = ['NAICS2017', 'EMPSZES', 'LFO'].filter((d) => url.searchParams.has(d));
+      const rows = published.filter((combo) =>
+        dimensions.every((d) =>
+          url.searchParams.getAll(d).some((v) => v === '*' || v === combo[d as keyof typeof combo]),
+        ),
+      );
+      if (rows.length === 0) return new Response(null, { status: 204 });
+      const header = getList(url);
+      return [
+        [...header, ...dimensions, 'state', 'county'],
+        ...rows.map((combo) => [
+          ...header.map((h) =>
+            h === 'NAME' ? 'King County, Washington' : h === 'ESTAB' ? combo.ESTAB : null,
+          ),
+          ...dimensions.map((d) => combo[d as keyof typeof combo]),
+          '53',
+          '033',
+        ]),
+      ];
+    });
+  };
+  const kingCbp = (predicates: Record<string, string | string[]>) => ({
+    variables: ['ESTAB'],
+    geography_level: 'county',
+    geography_fips: '033',
+    parent_fips: '53',
+    dataset: 'cbp',
+    year: 2023,
+    predicates,
+  });
+
+  it('adds no unmatched-value sentence when every listed value matched, or for scalar and "*" predicates (characterization, #114)', async () => {
+    serveCbpCombinations();
+    const listed = await runToolContract(
+      censusQueryData,
+      kingCbp({ NAICS2017: ['5112', '518210'], EMPSZES: '001', LFO: '001' }),
+    );
+    expect(paged(listed).rows.map((row) => row.record?.NAICS2017?.code)).toEqual([
+      '5112',
+      '518210',
+    ]);
+    expect(paged(listed).notice).toBe(
+      'The query returns the published combinations for the listed predicates. The record field names the codes returned for NAICS2017: "5112" (5112) and "518210" (518210).',
+    );
+    expect(readNotice(listed)).toBe(paged(listed).notice);
+    for (const predicates of [
+      { NAICS2017: '5112', EMPSZES: '001', LFO: '001' },
+      { NAICS2017: '*', EMPSZES: '001', LFO: '001' },
+    ]) {
+      const result = await runToolContract(censusQueryData, kingCbp(predicates));
+      expect(result.isError).not.toBe(true);
+      expect(paged(result).notice ?? '').not.toContain('No row came back');
+      expect(paged(result).notice ?? '').not.toContain('does not exist in cbp');
+    }
+  });
+
+  it('names a listed NAICS value no row came back for, with its sector range, on both surfaces (#114)', async () => {
+    serveCbpCombinations();
+    const result = await runToolContract(
+      censusQueryData,
+      kingCbp({ NAICS2017: ['5112', '48'], EMPSZES: '001', LFO: '001' }),
+    );
+    expect(paged(result)).toMatchObject({ totalCount: 1, truncated: false });
+    expect(paged(result).rows[0]?.record?.NAICS2017?.code).toBe('5112');
+    expect(paged(result).notice).toBe(
+      'No row came back for 1 of the 2 listed predicate values: NAICS2017 "48". cbp (2023) publishes sector 48-49 only as the range "48-49", never as "48" alone, so NAICS2017 "48" returns no row — send "48-49" for the whole sector, or a longer code starting with 48 for part of it.',
+    );
+    expect(readNotice(result)).toBe(paged(result).notice);
+  });
+
+  it('judges each listed dimension on its own, naming 48 under NAICS2017 and 999 under LFO (#114)', async () => {
+    serveCbpCombinations();
+    const result = await runToolContract(
+      censusQueryData,
+      kingCbp({ NAICS2017: ['5112', '48'], EMPSZES: '001', LFO: ['001', '999'] }),
+    );
+    expect(paged(result).rows.map((row) => row.record?.LFO?.code)).toEqual(['001']);
+    const notice = paged(result).notice ?? '';
+    expect(notice).toContain(
+      'No row came back for 2 of the 4 listed predicate values: NAICS2017 "48" and LFO "999".',
+    );
+    expect(notice).toContain('send "48-49" for the whole sector');
+    expect(notice).toContain(
+      'A predicate value that does not exist in cbp (2023) also returns nothing rather than an error, so check LFO "999" — census_list_predicate_values enumerates the codes each dimension accepts.',
+    );
+    expect(notice).toContain('or in combination with the other predicates this query sent');
+    expect(notice).not.toContain('NAICS2017 "5112"');
+    expect(readNotice(result)).toBe(notice);
   });
 
   it('rejects invalid list elements and keeps rankings scalar-only', async () => {
@@ -7050,7 +8101,6 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
   it.each([
     ['county', '51', { parent_fips: '53' }, 'state:53'],
     ['zip code tabulation area', '5398109', {}, null],
-    ['state legislative district (upper chamber)', '0200A', { parent_fips: '02' }, 'state:02'],
   ])(
     'sends %s %j as written and finds no row (characterization)',
     async (level, fips, extra, scope) => {
@@ -7072,6 +8122,9 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     ['53001', {}, '001', '53', '53001'],
     ['53001', { parent_fips: '53' }, '001', '53', '53001'],
     ['00A', { parent_fips: '02' }, '00A', '02', '0200A'],
+    // A district code with letters reads as a GEOID too, alone or under its own state.
+    ['0200A', {}, '00A', '02', '0200A'],
+    ['0200A', { parent_fips: '02' }, '00A', '02', '0200A'],
   ] as const)(
     'matches upper legislative district input %j under %j',
     async (input, extra, code, state, geoid) => {
@@ -7297,7 +8350,7 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     const description = censusQueryData.input.shape.geography_fips.description;
 
     expect(description).toContain(
-      'A full numeric GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53".',
+      'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen.',
     );
     expect(description).toContain(
       'The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row.',
@@ -7325,6 +8378,12 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
       '999999',
       { parent_fips: '53', county_fips: '033' },
       'a county is "051", not "51". A full tract GEOID (11 digits) is also accepted, read as its state and county codes plus the 6-digit tract code; parent_fips and county_fips can then be omitted, and must match the GEOID when given. If the level itself is in doubt',
+    ],
+    [
+      'state legislative district (upper chamber)',
+      '00Z',
+      { parent_fips: '02' },
+      'a county is "051", not "51". A full state legislative district (upper chamber) GEOID (5 characters) is also accepted, read as its state code plus the 3-character state legislative district (upper chamber) code, which can hold digits, uppercase letters, and hyphens; parent_fips can then be omitted, and must match the GEOID when given. If the level itself is in doubt',
     ],
   ])(
     'adds the %s GEOID form to the width guidance of a no_data hint',

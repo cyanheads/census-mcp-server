@@ -22,6 +22,7 @@ import {
   describeNaicsSectorRange,
   describeRecordRows,
   describeTableSplit,
+  describeUnmatchedPredicateValues,
   describeUnsetPredicates,
   getVariableCacheService,
   initVariableCacheService,
@@ -1180,6 +1181,29 @@ describe('describeEmptyPredicatedResult', () => {
     expect(text).not.toContain('and LFO and');
   });
 
+  /**
+   * #114: a valid code can be published at the level and still have no row beside the other
+   * predicates' values — cbp withholds a size class of an industry in a small county — so with more
+   * than one predicate the value check names that cause too. One predicate has nothing beside it.
+   */
+  it('names a combination with the other predicates as a cause only when several were sent', () => {
+    const combined = describeEmptyPredicatedResult(
+      [],
+      { EMPSZES: '212', NAICS2017: '5112' },
+      'cbp',
+      2023,
+      ['ESTAB'],
+    );
+    expect(combined).toBe(
+      'A predicate value that does not exist in cbp (2023) also returns nothing rather than an error, so check the EMPSZES and NAICS2017 values this query sent — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level or in combination with the other predicates this query sent; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.',
+    );
+    for (const predicates of [{ NAICS2017: '5112' }, { NAICS2017: ['5112', '48-49'] }]) {
+      expect(
+        describeEmptyPredicatedResult([], predicates, 'cbp', 2023, ['ESTAB'], true),
+      ).not.toContain('in combination');
+    }
+  });
+
   it('returns nothing when the dataset has no predicates in play', () => {
     expect(describeEmptyPredicatedResult([], {}, 'acs/acs5', 2024, ['B19013_001E'])).toBe('');
   });
@@ -1310,6 +1334,120 @@ describe('describeEmptyPredicatedResult', () => {
   });
 });
 
+/**
+ * #114: the Census API answers a predicate list with the published combinations of its values and
+ * drops a value it publishes nothing for. Each listed value is judged against the codes the whole
+ * result's records carry for its dimension, literally — `MONTH=07` and `EMPSZES=1` return no row
+ * where `7` and `001` do, and a matched value is echoed as sent.
+ */
+describe('describeUnmatchedPredicateValues (#114)', () => {
+  const codes = (...values: string[]) => values.map((code) => ({ code, label: code }));
+
+  it('names a pep/charv YEAR no row came back for, with the value check', () => {
+    expect(
+      describeUnmatchedPredicateValues(
+        { YEAR: ['2020', '2023', '2019'], MONTH: '7' },
+        { YEAR: codes('2020', '2023'), MONTH: codes('7') },
+        'pep/charv',
+        2023,
+      ),
+    ).toBe(
+      'No row came back for 1 of the 3 listed predicate values: YEAR "2019". A predicate value that does not exist in pep/charv (2023) also returns nothing rather than an error, so check YEAR "2019" — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level or in combination with the other predicates this query sent; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.',
+    );
+  });
+
+  it('says nothing when every listed value matched, and judges no scalar or "*" predicate', () => {
+    for (const predicates of [
+      { NAICS2017: ['5112', '518210'], LFO: '999' },
+      { NAICS2017: '48', LFO: '*' },
+      {},
+    ]) {
+      expect(
+        describeUnmatchedPredicateValues(
+          predicates,
+          { NAICS2017: codes('5112', '518210'), LFO: codes('001') },
+          'cbp',
+          2023,
+        ),
+      ).toBeUndefined();
+    }
+  });
+
+  it('compares literally, so "07" is unmatched beside a returned "7"', () => {
+    const text = describeUnmatchedPredicateValues(
+      { MONTH: ['07', '7'] },
+      { MONTH: codes('7') },
+      'pep/charv',
+      2023,
+    );
+    expect(text).toContain('No row came back for 1 of the 2 listed predicate values: MONTH "07".');
+    expect(text).toContain('so check MONTH "07"');
+  });
+
+  it('counts a repeated value once', () => {
+    expect(
+      describeUnmatchedPredicateValues(
+        { NAICS2017: ['5112', '5112', '999999'] },
+        { NAICS2017: codes('5112') },
+        'cbp',
+        2023,
+      ),
+    ).toContain('1 of the 2 listed predicate values: NAICS2017 "999999".');
+  });
+
+  it('gives a range value its range alone, and the value check only to the rest', () => {
+    const rangeOnly = describeUnmatchedPredicateValues(
+      { NAICS2017: ['5112', '48', '31'] },
+      { NAICS2017: codes('5112') },
+      'cbp',
+      2023,
+    );
+    expect(rangeOnly).toBe(
+      'No row came back for 2 of the 3 listed predicate values: NAICS2017 "48" and NAICS2017 "31". cbp (2023) publishes sector 48-49 only as the range "48-49", never as "48" alone, so NAICS2017 "48" returns no row — send "48-49" for the whole sector, or a longer code starting with 48 for part of it. cbp (2023) publishes sector 31-33 only as the range "31-33", never as "31" alone, so NAICS2017 "31" returns no row — send "31-33" for the whole sector, or a longer code starting with 31 for part of it.',
+    );
+    const mixed = describeUnmatchedPredicateValues(
+      { NAICS2017: ['5112', '48', '999999'], LFO: ['001', '48'] },
+      { NAICS2017: codes('5112'), LFO: codes('001') },
+      'cbp',
+      2023,
+    );
+    expect(mixed).toContain('send "48-49" for the whole sector');
+    expect(mixed).toContain('so check NAICS2017 "999999" and LFO "48" —');
+    // 48 is a NAICS range code, not an LFO one.
+    expect(mixed?.match(/publishes sector/g)).toHaveLength(1);
+  });
+
+  /**
+   * cbp lists "51" (Information) alone in every NAICS dictionary it declares, beside "48-49" and
+   * never "48", so 51 is a two-digit sector it publishes, and a miss on it is a value to check.
+   */
+  it('names no range for a two-digit sector a business dataset publishes alone', () => {
+    const text = describeUnmatchedPredicateValues(
+      { NAICS2017: ['51', '5112'] },
+      { NAICS2017: codes('5112') },
+      'cbp',
+      2023,
+    );
+    expect(text).toContain(
+      'No row came back for 1 of the 2 listed predicate values: NAICS2017 "51".',
+    );
+    expect(text).not.toContain('publishes sector');
+    expect(text).toContain('so check NAICS2017 "51"');
+    expect(text).not.toContain('in combination');
+  });
+
+  it('judges no dimension the records do not carry', () => {
+    expect(
+      describeUnmatchedPredicateValues(
+        { GEO_ID: ['0500000US53033', '0500000US53999'] },
+        {},
+        'acs/acs5',
+        2024,
+      ),
+    ).toBeUndefined();
+  });
+});
+
 describe('knownAppliedFilterDefaults', () => {
   it('reports YEAR only for the 2023 vintage while neither selected nor filtered', () => {
     expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP'], { MONTH: '7' })).toEqual({
@@ -1417,6 +1555,344 @@ describe('describeTableSplit (#54, #68)', () => {
     ['dec/dhc', ['T03001_001N']],
   ])('says nothing on %s %j, which no family splits', (dataset, codes) => {
     expect(describeTableSplit(codes, dataset, false)).toBe('');
+  });
+});
+
+describe('VariableCacheService.describePuertoRicoCoverage (#120)', () => {
+  /**
+   * A slice of acs/acs5 2024: Puerto Rico–only tables beside their national twins, with the
+   * published labels. B05012's lines match its twin's; B05001 and B05006 number the same lines
+   * differently (B05006PR_004E is Western Europe, B05006_004E Denmark); B07201 has no line 022.
+   */
+  const acsTwinVariables = {
+    variables: Object.fromEntries(
+      (
+        [
+          ['B05012PR_002E', 'Estimate!!Total:!!Native'],
+          ['B05012PR_003E', 'Estimate!!Total:!!Foreign-born'],
+          ['B05012_002E', 'Estimate!!Total:!!Native'],
+          ['B05012_003E', 'Estimate!!Total:!!Foreign-born'],
+          ['B05001PR_002E', 'Estimate!!Total:!!U.S. citizen, born in Puerto Rico'],
+          ['B05001_002E', 'Estimate!!Total:!!U.S. citizen, born in the United States'],
+          ['B05006PR_004E', 'Estimate!!Total:!!Europe:!!Western Europe'],
+          ['B05006_004E', 'Estimate!!Total:!!Europe:!!Northern Europe:!!Denmark'],
+          ['B07201PR_022E', 'Estimate!!Total:!!Abroad 1 year ago'],
+          ['B07201_001E', 'Estimate!!Total:'],
+          ['B19013_001E', 'Estimate!!Median household income in the past 12 months'],
+        ] as const
+      ).map(([code, label]) => [
+        code,
+        { label, concept: `Concept of ${code}`, predicateType: 'int', group: code.split('_')[0] },
+      ]),
+    ),
+  };
+
+  /** One row of a geography; a null in `values` is a bare null, the way the Census API sends it. */
+  const row = (geoid: string, values: Record<string, number | null>) => ({
+    geographyName: geoid,
+    geographyFips: geoid,
+    geographyGeoid: geoid,
+    variables: Object.fromEntries(
+      Object.entries(values).map(([code, estimate]) => [code, { estimate, suppressed: false }]),
+    ),
+  });
+
+  const coverage = (
+    rows: ReturnType<typeof row>[],
+    {
+      dataset = 'acs/acs5',
+      year = 2024,
+      level = 'state',
+      group,
+    }: { dataset?: string; year?: number; level?: string; group?: string } = {},
+  ) =>
+    service.describePuertoRicoCoverage(
+      { dataset, year, level, rows, ...(group && { group }) },
+      createMockContext(),
+    );
+
+  beforeEach(() => serve({ '/data/2024/acs/acs5/variables.json': acsTwinVariables }));
+
+  it('names a Puerto Rico–only table outside Puerto Rico, with the twin code whose label matches', async () => {
+    expect(
+      await coverage([row('53033', { B05012PR_003E: null, B05012_003E: 589378 })], {
+        level: 'county',
+      }),
+    ).toBe(
+      'B05012PR is a Puerto Rico–only table, so B05012PR_003E is null outside Puerto Rico. For the 50 states and DC, use its national twin B05012 — B05012_003E in place of B05012PR_003E.',
+    );
+  });
+
+  it('names the national table inside Puerto Rico, with its Puerto Rico twin code', async () => {
+    expect(await coverage([row('72', { B05012_003E: null })])).toBe(
+      'B05012 covers the 50 states and DC, with a U.S. total that excludes Puerto Rico, so B05012_003E is null in Puerto Rico. For Puerto Rico, use its Puerto Rico twin B05012PR — B05012PR_003E in place of B05012_003E.',
+    );
+  });
+
+  /** acs/acs5 2024 state:53,72 answers each code where the other one is null. */
+  it('describes each table of a swapped pair once, in request order', async () => {
+    const text = await coverage([
+      row('53', { B05012PR_003E: null, B05012_003E: 1206843 }),
+      row('72', { B05012PR_003E: 87466, B05012_003E: null }),
+    ]);
+
+    expect(text.indexOf('B05012PR is a Puerto Rico–only table')).toBe(0);
+    expect(text).toContain('so B05012_003E is null in Puerto Rico');
+    expect(text.split('Puerto Rico–only table')).toHaveLength(2);
+  });
+
+  it('reads every row, not only the first', async () => {
+    const text = await coverage([
+      row('72', { B05012PR_003E: 87466 }),
+      row('53', { B05012PR_003E: 1 }),
+      row('06', { B05012PR_003E: null }),
+    ]);
+
+    expect(text).toContain('B05012PR_003E is null outside Puerto Rico');
+  });
+
+  const PUERTO_RICO_ONLY =
+    'B05012PR is a Puerto Rico–only table, so B05012PR_003E is null outside Puerto Rico. For the 50 states and DC, use its national twin B05012 — B05012_003E in place of B05012PR_003E.';
+  const NATIONAL =
+    'B05012 covers the 50 states and DC, with a U.S. total that excludes Puerto Rico, so B05012_003E is null in Puerto Rico. For Puerto Rico, use its Puerto Rico twin B05012PR — B05012PR_003E in place of B05012_003E.';
+
+  /** A row of a level with no state in its GEOID (us, ZCTA, CBSA) is judged by the table alone. */
+  it.each([
+    ['us', '1', 'B05012PR_003E', PUERTO_RICO_ONLY],
+    ['zip code tabulation area', '98101', 'B05012PR_003E', PUERTO_RICO_ONLY],
+    ['zip code tabulation area', '00601', 'B05012_003E', NATIONAL],
+    [
+      'metropolitan statistical area/micropolitan statistical area',
+      '42660',
+      'B05012PR_003E',
+      PUERTO_RICO_ONLY,
+    ],
+  ])('reads the table at %s %s, whose row carries no state', async (level, geoid, code, text) => {
+    expect(await coverage([row(geoid, { [code]: null })], { level })).toBe(text);
+  });
+
+  /** Below the state level, the state is the first 2 digits of the row's GEOID, at any depth. */
+  it.each([
+    ['county', '53033', 'B05012PR_003E', PUERTO_RICO_ONLY],
+    ['tract', '53033007101', 'B05012PR_003E', PUERTO_RICO_ONLY],
+    ['block group', '530330071011', 'B05012PR_003E', PUERTO_RICO_ONLY],
+    ['congressional district', '7298', 'B05012_003E', NATIONAL],
+    ['county subdivision', '7212779693', 'B05012_003E', NATIONAL],
+    ['block group', '721270001001', 'B05012_003E', NATIONAL],
+    ['public use microdata area', '7200100', 'B05012_003E', NATIONAL],
+  ])(
+    'names the table at %s %s, where the row is on its own side',
+    async (level, geoid, code, text) => {
+      expect(await coverage([row(geoid, { [code]: null })], { level })).toBe(text);
+    },
+  );
+
+  /**
+   * A null on the side a table covers has another cause — B05012 is unpublished at block group,
+   * and acs/acs1 filters B05006 out of most Washington counties — so the twin is no answer there.
+   */
+  it.each([
+    ['state', '53', 'B05012_003E'],
+    ['state', '72', 'B05012PR_003E'],
+    ['county', '53033', 'B05012_003E'],
+    ['congressional district', '5309', 'B05012_003E'],
+    ['block group', '530330071011', 'B05012_003E'],
+    ['block group', '721270001001', 'B05012PR_003E'],
+    // A public use microdata area sits under a state alone, and its GEOID opens with the state:
+    // acs/acs1 2024 filters B05006 out of every Washington PUMA.
+    ['public use microdata area', '5320501', 'B05006_004E'],
+  ])(
+    'says nothing for a null at %s %s in %s, which covers that row',
+    async (level, geoid, code) => {
+      expect(await coverage([row(geoid, { [code]: null })], { level })).toBe('');
+    },
+  );
+
+  /**
+   * An "(or part)" level nests under a state in some hierarchies and under an urban or tribal area
+   * in others, so its row's state can't be read, and a null there has no known side to judge.
+   */
+  it.each([
+    ['county (or part)', '5306320000', 'B05012_003E'],
+    ['county (or part)', '7203280000', 'B05012PR_003E'],
+    ['place (or part)', '53063000033', 'B05012_003E'],
+  ])(
+    'says nothing for a null at %s %s in %s, whose state cannot be read',
+    async (level, geoid, code) => {
+      expect(await coverage([row(geoid, { [code]: null })], { level })).toBe('');
+    },
+  );
+
+  it('counts only the rows on the uncovered side of a mixed result', async () => {
+    const washington = row('53', { B05012_003E: null, B05012PR_003E: null });
+    const puertoRico = row('72', { B05012_003E: null, B05012PR_003E: null });
+
+    // Each table is named once, in request order, for the row on its uncovered side.
+    expect(await coverage([washington, puertoRico])).toBe(`${NATIONAL} ${PUERTO_RICO_ONLY}`);
+    expect(
+      await coverage([row('53', { B05012_003E: null }), row('06', { B05012_003E: null })]),
+    ).toBe('');
+  });
+
+  it.each([
+    ['B05001PR_002E', '53', 'national twin', 'B05001', 'B05001_002E'],
+    ['B05006PR_004E', '53', 'national twin', 'B05006', 'B05006_004E'],
+    ['B05006_004E', '72', 'Puerto Rico twin', 'B05006PR', 'B05006PR_004E'],
+  ])(
+    'names the twin table of %s, null at state %s, but no code when the line labels differ',
+    async (code, state, kind, twin, twinCode) => {
+      const text = await coverage([row(state, { [code]: null })]);
+
+      expect(text).toContain(`use its ${kind} ${twin}. `);
+      expect(text).not.toContain(twinCode);
+      // Each twin table in this slice is one line and the margin of error inferred for it.
+      expect(text).toContain(
+        `${code} has no line of the same number and label in ${twin}: find its counterpart with census_search_variables, query "${twin}", dataset "acs/acs5", year 2024, limit 2.`,
+      );
+    },
+  );
+
+  it('names the twin table but no code when the twin table has no line of that number', async () => {
+    const text = await coverage([row('53', { B07201PR_022E: null })]);
+
+    expect(text).toContain('use its national twin B07201. ');
+    expect(text).not.toContain('B07201_022E');
+    expect(text).toContain(
+      'B07201PR_022E has no line of the same number and label in B07201: find its counterpart with census_search_variables, query "B07201", dataset "acs/acs5", year 2024, limit 2.',
+    );
+  });
+
+  /**
+   * acs/acs1 2024: B07201PR_022E ("Abroad 1 year ago") has no line 022 in B07201, whose 14 lines
+   * and their margins of error are 28 variables, so its counterpart B07201_014E sits past the
+   * search's default page of 20 — and a search with no dataset reads acs/acs5.
+   */
+  it("gives a recipe that lands the counterpart in one search of the call's own vintage", async () => {
+    const abroad = 'Estimate!!Total:!!Abroad 1 year ago';
+    const lines = Array.from({ length: 14 }, (_, i) => `B07201_${String(i + 1).padStart(3, '0')}E`);
+    serve({
+      '/data/2024/acs/acs1/variables.json': {
+        variables: Object.fromEntries([
+          [
+            'B07201PR_022E',
+            {
+              label: abroad,
+              concept: 'Mobility in Puerto Rico',
+              predicateType: 'int',
+              group: 'B07201PR',
+            },
+          ],
+          ...lines.map((code, i) => [
+            code,
+            {
+              label: i === 13 ? abroad : `Estimate!!Total:!!Line ${i + 1}`,
+              concept: 'Mobility in the United States',
+              predicateType: 'int',
+              group: 'B07201',
+            },
+          ]),
+        ]),
+      },
+    });
+
+    const text = await coverage([row('53', { B07201PR_022E: null })], { dataset: 'acs/acs1' });
+
+    expect(text).toContain(
+      'B07201PR_022E has no line of the same number and label in B07201: find its counterpart with census_search_variables, query "B07201", dataset "acs/acs1", year 2024, limit 28.',
+    );
+    const [, query = '', dataset = '', year, limit] =
+      /query "([^"]+)", dataset "([^"]+)", year (\d+), limit (\d+)\./.exec(text) ?? [];
+    const search = (pageSize: number) =>
+      service.searchVariables(
+        { query, dataset, year: Number(year), limit: pageSize },
+        createMockContext(),
+      );
+
+    const found = await search(Number(limit));
+    expect(found.variables.map((variable) => variable.code)).toContain('B07201_014E');
+    expect(found.totalMatches).toBeLessThanOrEqual(Number(limit));
+    expect((await search(20)).variables.map((variable) => variable.code)).not.toContain(
+      'B07201_014E',
+    );
+  });
+
+  it('pairs each code with its twin, or names the ones that have none', async () => {
+    const text = await coverage([
+      row('06', { B05012PR_002E: null, B05012PR_003E: null, B05001PR_002E: null }),
+    ]);
+
+    expect(text).toContain(
+      'so B05012PR_002E and B05012PR_003E are null outside Puerto Rico. For the 50 states and DC, use its national twin B05012 — B05012_002E in place of B05012PR_002E and B05012_003E in place of B05012PR_003E.',
+    );
+    expect(text).toContain('B05001PR is a Puerto Rico–only table, so B05001PR_002E is null');
+  });
+
+  it('gives a twinless Puerto Rico–only table the coverage sentence alone', async () => {
+    serve({
+      '/data/2024/acs/acs1/variables.json': {
+        variables: {
+          C06010PR_001E: {
+            label: 'Estimate!!Total:',
+            concept:
+              'Place of Birth by Individual Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars) in Puerto Rico',
+            predicateType: 'int',
+            group: 'C06010PR',
+          },
+        },
+      },
+    });
+
+    expect(await coverage([row('53', { C06010PR_001E: null })], { dataset: 'acs/acs1' })).toBe(
+      'C06010PR is a Puerto Rico–only table, so C06010PR_001E is null outside Puerto Rico.',
+    );
+  });
+
+  it('gives a table requested whole one sentence, naming no column', async () => {
+    const columns = { B05012PR_002E: null, B05012PR_002M: null, B05012PR_003E: null };
+
+    expect(await coverage([row('53', columns)], { group: 'B05012PR' })).toBe(
+      'B05012PR is a Puerto Rico–only table, so its columns are null outside Puerto Rico. For the 50 states and DC, use its national twin B05012.',
+    );
+  });
+
+  it('pairs a margin of error with its twin margin', async () => {
+    expect(await coverage([row('53', { B05012PR_003E: null, B05012PR_003M: null })])).toContain(
+      'B05012_003E in place of B05012PR_003E and B05012_003M in place of B05012PR_003M',
+    );
+  });
+
+  it.each([
+    ['a number on every row', { B05012PR_003E: 87466 }],
+    ['a code outside these tables', { B19013_001E: null }],
+  ])('says nothing for %s', async (_case, values) => {
+    expect(await coverage([row('72', values)])).toBe('');
+  });
+
+  it('reads only a bare null: a withheld value or a text cell is not one', async () => {
+    const rows = [
+      {
+        ...row('53', {}),
+        variables: {
+          B05012PR_002E: { estimate: null, suppressed: true, suppressionReason: 'withheld' },
+          B05012PR_003E: { estimate: null, suppressed: false, value: '(X)' },
+        },
+      },
+    ];
+
+    expect(await coverage(rows)).toBe('');
+  });
+
+  it('reads the cached table index without a request, and no metadata off ACS', async () => {
+    await service.resolveSpellings(['B05012PR_003E'], 'acs/acs5', 2024, createMockContext());
+    const before = requestedUrls.length;
+
+    expect(await coverage([row('53', { B05012PR_003E: null })])).not.toBe('');
+    expect(requestedUrls).toHaveLength(before);
+
+    expect(await coverage([row('53', { P1_001N: null })], { dataset: 'dec/pl', year: 2020 })).toBe(
+      '',
+    );
+    expect(requestedUrls).toHaveLength(before);
   });
 });
 
@@ -2592,6 +3068,167 @@ describe('VariableCacheService.searchVariables — table totals and exact rows (
     );
 
     expect(variables.map((v) => v.code)).toEqual(['P2_002N', 'P2_003N', 'P2_001N']);
+  });
+});
+
+/**
+ * A slice of acs/acs5 2024 with Puerto Rico–only tables (`B05012PR`, `B06001PR`, `B07001PR`) beside
+ * their national twins, and the `B99` allocation tables that count imputed answers. Labels and
+ * concepts are the published ones. Every tie-break the ranking had before favours the Puerto Rico
+ * and allocation rows — a shorter concept, and `B05012P…` sorting before `B05012_…` — and they are
+ * listed first, so only a key that reads the table ID puts the national table ahead.
+ */
+const acsPuertoRicoVariablesJson = {
+  variables: Object.fromEntries(
+    (
+      [
+        ['B05012PR_001E', 'Estimate!!Total:', 'Nativity in Puerto Rico'],
+        ['B05012PR_002E', 'Estimate!!Total:!!Native', 'Nativity in Puerto Rico'],
+        ['B05012PR_003E', 'Estimate!!Total:!!Foreign-born', 'Nativity in Puerto Rico'],
+        ['B99061_001E', 'Estimate!!Total:', 'Allocation of Place of Birth'],
+        ['B99061_002E', 'Estimate!!Total:!!Allocated', 'Allocation of Place of Birth'],
+        ['B99051_001E', 'Estimate!!Total:', 'Allocation of Citizenship Status'],
+        ['B06001PR_001E', 'Estimate!!Total:', 'Place of Birth by Age in Puerto Rico'],
+        [
+          'B07001PR_001E',
+          'Estimate!!Total:',
+          'Geographical Mobility in the Past Year by Age for Current Residence in Puerto Rico',
+        ],
+        ['B05012_001E', 'Estimate!!Total:', 'Nativity in the United States'],
+        ['B05012_002E', 'Estimate!!Total:!!Native', 'Nativity in the United States'],
+        ['B05012_003E', 'Estimate!!Total:!!Foreign-born', 'Nativity in the United States'],
+        ['B06001_001E', 'Estimate!!Total:', 'Place of Birth by Age in the United States'],
+        ['B05003_001E', 'Estimate!!Total:', 'Sex by Age by Nativity and Citizenship Status'],
+        [
+          'B07001_001E',
+          'Estimate!!Total:',
+          'Geographical Mobility in the Past Year by Age for Current Residence in the United States',
+        ],
+      ] as const
+    ).map(([code, label, concept]) => [
+      code,
+      { label, concept, predicateType: 'int', group: code.split('_')[0] },
+    ]),
+  ),
+};
+
+describe('VariableCacheService.searchVariables — Puerto Rico–only and allocation tables (#117)', () => {
+  beforeEach(() => serve({ '/data/2024/acs/acs5/variables.json': acsPuertoRicoVariablesJson }));
+
+  it('still ranks a table first when the query names it (characterization)', async () => {
+    expect((await codesFor('nativity in puerto rico')).slice(0, 2)).toEqual([
+      'B05012PR_001E',
+      'B05012PR_001M',
+    ]);
+    expect((await codesFor('allocation of place of birth')).slice(0, 2)).toEqual([
+      'B99061_001E',
+      'B99061_001M',
+    ]);
+
+    const byCode = await acs('B05012PR');
+    expect(byCode.codeMatches).toBe(6);
+    expect(byCode.variables.slice(0, 2).map((v) => v.code)).toEqual([
+      'B05012PR_001E',
+      'B05012PR_001M',
+    ]);
+  });
+
+  it('ranks the national table ahead of its Puerto Rico twin, after label depth', async () => {
+    expect(await codesFor('nativity')).toEqual([
+      // Depth 2: the national tables, shorter concept first, then the Puerto Rico table.
+      'B05012_001E',
+      'B05012_001M',
+      'B05003_001E',
+      'B05003_001M',
+      'B05012PR_001E',
+      'B05012PR_001M',
+      // Depth 3 follows depth 2 whatever the table: the key sits after label depth.
+      'B05012_002E',
+      'B05012_002M',
+      'B05012_003E',
+      'B05012_003M',
+      'B05012PR_002E',
+      'B05012PR_002M',
+      'B05012PR_003E',
+      'B05012PR_003M',
+    ]);
+  });
+
+  it.each([
+    ['place of birth', ['B06001_001E', 'B06001_001M', 'B99061_001E', 'B99061_001M']],
+    ['citizenship status', ['B05003_001E', 'B05003_001M', 'B99051_001E', 'B99051_001M']],
+    ['geographical mobility', ['B07001_001E', 'B07001_001M', 'B07001PR_001E', 'B07001PR_001M']],
+  ])('ranks the national table first for "%s"', async (query, top) => {
+    expect((await codesFor(query)).slice(0, 4)).toEqual(top);
+  });
+
+  it('orders the Puerto Rico and allocation tables among themselves by concept length', async () => {
+    expect(await codesFor('place of birth')).toEqual([
+      'B06001_001E',
+      'B06001_001M',
+      'B99061_001E',
+      'B99061_001M',
+      'B06001PR_001E',
+      'B06001PR_001M',
+      'B99061_002E',
+      'B99061_002M',
+    ]);
+  });
+
+  it('reads the table ID on every ACS dataset, not just acs/acs5', async () => {
+    const subjectRow = (group: string, label: string, concept: string) => ({
+      label,
+      concept,
+      predicateType: 'int',
+      group,
+    });
+    serve({
+      '/data/2024/acs/acs5/subject/variables.json': {
+        variables: {
+          // S2602PR and S2602 publish the same concept; only the table ID tells them apart.
+          S2602PR_C01_001E: subjectRow(
+            'S2602PR',
+            'Estimate!!Total population!!Total population',
+            'Characteristics of the Group Quarters Population by Group Quarters Type (3 Types)',
+          ),
+          S0701PR_C01_001E: subjectRow(
+            'S0701PR',
+            'Estimate!!Total!!Population 1 year and over',
+            'Geographic Mobility by Selected Characteristics in Puerto Rico',
+          ),
+          S0701_C01_001E: subjectRow(
+            'S0701',
+            'Estimate!!Total!!Population 1 year and over',
+            'Geographic Mobility by Selected Characteristics in the United States',
+          ),
+          S2602_C01_001E: subjectRow(
+            'S2602',
+            'Estimate!!Total population!!Total population',
+            'Characteristics of the Group Quarters Population by Group Quarters Type (3 Types)',
+          ),
+        },
+      },
+    });
+    const subject = async (query: string) =>
+      (
+        await service.searchVariables(
+          { query, dataset: 'acs/acs5/subject', year: 2024, limit: 4 },
+          createMockContext(),
+        )
+      ).variables.map((v) => v.code);
+
+    expect(await subject('geographic mobility')).toEqual([
+      'S0701_C01_001E',
+      'S0701_C01_001M',
+      'S0701PR_C01_001E',
+      'S0701PR_C01_001M',
+    ]);
+    expect(await subject('group quarters population')).toEqual([
+      'S2602_C01_001E',
+      'S2602_C01_001M',
+      'S2602PR_C01_001E',
+      'S2602PR_C01_001M',
+    ]);
   });
 });
 

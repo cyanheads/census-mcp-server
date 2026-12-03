@@ -40,6 +40,17 @@ export function tableOf(variable: CensusVariable): string | undefined {
 }
 
 /**
+ * True for an ACS table published for Puerto Rico alone, whose ID ends in `PR` (`B05012PR`,
+ * `S0701PR`, `DP02PR`, `CP02PR`, `K200501PR`). The concept does not always say so — `S2602PR`'s
+ * never mentions Puerto Rico — so the ID is what is read. Most such tables have a national twin
+ * without the suffix that covers the 50 states and DC. No other dataset family's table IDs end in
+ * `PR`.
+ */
+export function isPuertoRicoTable(table: string): boolean {
+  return table.endsWith('PR');
+}
+
+/**
  * The query when it is a single token — the only form a code can take — else undefined. Quotes,
  * backticks, and other punctuation around it are dropped (`"B19013",` reads as `B19013`); no code
  * starts or ends with one.
@@ -94,6 +105,8 @@ const Placement = {
 interface Candidate {
   conceptLength: number;
   depth: number;
+  /** In a Puerto Rico–only table or a `B99` allocation table (see `rankVariables`). */
+  narrowTable: boolean;
   placement: (typeof Placement)[keyof typeof Placement];
   variable: CensusVariable;
 }
@@ -122,9 +135,14 @@ interface Candidate {
  * A result contains every distinct term; when no variable does, the result is the variables that
  * contain the most terms, and `matchedTermCount` says how many that was.
  *
- * Results sort on four keys in order: where the query phrase appears (see `Placement`), then
- * fewer `!!` segments in the label, then a shorter concept, then the code. The last key puts an
- * estimate ahead of its tied margin of error, since `…E` sorts before `…M`.
+ * Results sort on five keys in order: where the query phrase appears (see `Placement`), then
+ * fewer `!!` segments in the label, then a table other than a Puerto Rico–only one
+ * (`isPuertoRicoTable`) or a `B99` allocation table, then a shorter concept, then the code. Those
+ * two kinds of ACS table cover Puerto Rico alone or count imputed answers, and their concepts run
+ * shorter than the national table's ("Nativity in Puerto Rico" beside "Nativity in the United
+ * States"), so without the third key they lead common queries; placement still puts one first when
+ * the query names it ("nativity in puerto rico"). The last key puts an estimate ahead of its tied
+ * margin of error, since `…E` sorts before `…M`.
  */
 export function rankVariables(
   variables: ReadonlyMap<string, CensusVariable>,
@@ -187,10 +205,12 @@ export function rankVariables(
               ? Placement.Concept
               : Placement.TermsOnly;
 
+    const table = tableOf(variable);
     tier.push({
       variable,
       placement,
       depth: segments.length,
+      narrowTable: table !== undefined && (isPuertoRicoTable(table) || table.startsWith('B99')),
       conceptLength: variable.concept?.length ?? 0,
     });
   }
@@ -199,6 +219,7 @@ export function rankVariables(
     (a, b) =>
       a.placement - b.placement ||
       a.depth - b.depth ||
+      Number(a.narrowTable) - Number(b.narrowTable) ||
       a.conceptLength - b.conceptLength ||
       byCode(a.variable, b.variable),
   );

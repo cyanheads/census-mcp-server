@@ -40,16 +40,37 @@ function tractAsListed(code: string, vintage: Vintage): string {
 
 /** A level's GEOID: the codes of its parents, outermost first, then the level's own code. */
 export interface GeoidLayout {
-  /** Digits in the level's own code, the last part of the GEOID. */
+  /** Matches the level's own code whole: the characters the Census serves in it. */
+  readonly codeCharacters: RegExp;
+  /** Characters in the level's own code, the last part of the GEOID. */
   readonly codeWidth: number;
   /** The parents whose codes the GEOID opens with, outermost first. */
   readonly parents: readonly SuppliedParent[];
-  /** Digits in the whole GEOID. */
+  /** Characters in the whole GEOID. */
   readonly width: number;
 }
 
-const layoutOf = (parents: SuppliedParent[], codeWidth: number): GeoidLayout => ({
+/** Every parent code, and the own code of most levels, is digits only. */
+const DIGITS = /^\d+$/;
+
+/** A congressional district: digits, or "ZZ" for the part of a state no district covers. */
+const CONGRESSIONAL_DISTRICT = /^[\dA-Z]+$/;
+
+/**
+ * A state legislative district: digits and uppercase letters (Alaska's senate "00B", Massachusetts'
+ * "D18", "ZZZ" for the part of a state no district covers), and the hyphen of Vermont's house
+ * districts ("A-1"). The Census matches the code literally, case included, so a lowercase letter
+ * names no district.
+ */
+const LEGISLATIVE_DISTRICT = /^[\dA-Z-]+$/;
+
+const layoutOf = (
+  parents: SuppliedParent[],
+  codeWidth: number,
+  codeCharacters = DIGITS,
+): GeoidLayout => ({
   parents,
+  codeCharacters,
   codeWidth,
   width: parents.reduce((sum, parent) => sum + PARENT_WIDTHS[parent], codeWidth),
 });
@@ -68,10 +89,10 @@ const LAYOUTS: ReadonlyMap<string, GeoidLayout> = new Map([
   ['school district (elementary)', layoutOf(['state'], 5)],
   ['school district (secondary)', layoutOf(['state'], 5)],
   ['school district (unified)', layoutOf(['state'], 5)],
-  ['state legislative district (upper chamber)', layoutOf(['state'], 3)],
-  ['state legislative district (lower chamber)', layoutOf(['state'], 3)],
+  ['state legislative district (upper chamber)', layoutOf(['state'], 3, LEGISLATIVE_DISTRICT)],
+  ['state legislative district (lower chamber)', layoutOf(['state'], 3, LEGISLATIVE_DISTRICT)],
   ['economic place', layoutOf(['state'], 8)],
-  ['congressional district', layoutOf(['state'], 2)],
+  ['congressional district', layoutOf(['state'], 2, CONGRESSIONAL_DISTRICT)],
   ['county subdivision', layoutOf(['state', 'county'], 5)],
   ['tract', TRACT],
   ['block group', layoutOf(['state', 'county', 'tract'], 1)],
@@ -111,11 +132,13 @@ export interface GeoidParts {
 }
 
 /**
- * Read a trimmed `member` as a GEOID of `level`: all digits, exactly the level's GEOID width — or,
- * on a vintage that lists a whole-number tract in 4 digits, 2 digits shorter at a level whose GEOID
- * carries a tract, read as carrying that 4-digit tract. The tract comes back in 6 digits either
- * way, so GEOIDs and the scope compare as one code. A bare level code, `*`, or a code at an
- * unsupported level passes through.
+ * Read a trimmed `member` as a GEOID of `level`: exactly the level's GEOID width, its parents all
+ * digits and its own code the characters the Census serves at that level — digits, or at a district
+ * level the letters (and in a state legislative district the hyphen) it also uses. On a vintage that
+ * lists a whole-number tract in 4 digits, a GEOID 2 digits shorter at a level whose GEOID carries a
+ * tract is read as carrying that 4-digit tract. The tract comes back in 6 digits either way, so
+ * GEOIDs and the scope compare as one code. A bare level code, `*`, or a code at an unsupported
+ * level passes through.
  */
 export function splitGeoid(
   level: string,
@@ -126,7 +149,7 @@ export function splitGeoid(
   if (!layout) return;
   const tract = tractPartOf(layout);
   const short = member.length === shortGeoidWidth(level, vintage);
-  if ((member.length !== layout.width && !short) || !/^\d+$/.test(member)) return;
+  if (member.length !== layout.width && !short) return;
   // A whole-number tract's 4 digits are its 6-digit code without the trailing 00.
   const widened = (code: string) => (short ? `${code}00` : code);
   const parents: Partial<Record<SuppliedParent, string>> = {};
@@ -138,6 +161,7 @@ export function splitGeoid(
     at = end;
   }
   const code = member.slice(at);
+  if (!DIGITS.test(member.slice(0, at)) || !layout.codeCharacters.test(code)) return;
   return { parents, code: tract === 'code' ? widened(code) : code };
 }
 

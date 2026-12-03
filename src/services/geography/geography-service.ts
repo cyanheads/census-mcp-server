@@ -17,15 +17,19 @@ import {
   type CensusRequestContext as Context,
   censusCallContext,
 } from '@/services/census-api/census-request.js';
+import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
 import type {
+  AddressAreaField,
+  GeocoderMatch,
   GeocoderResult,
+  GeocoderRow,
   GeographyType,
   NamesakeCheck,
   ResolvedGeography,
   TigerwebFeature,
   TigerwebResponse,
 } from './types.js';
-import { GEOGRAPHY_TYPES } from './types.js';
+import { ADDRESS_AREA_FIELDS, GEOGRAPHY_TYPES } from './types.js';
 
 /** Root of the TIGERweb ArcGIS services — the `TIGERweb` folder and the `Econ` folder beside it. */
 const TIGERWEB_SERVICES = 'https://tigerweb.geo.census.gov/arcgis/rest/services';
@@ -157,9 +161,19 @@ function budgetLeftMs(ctx: Context, upstream: GeographyUpstream): number {
 }
 
 /**
+ * The whole statement the Census Geocoder answers with when it refuses a request parameter this
+ * server sets — "Invalid vintage in request", "Invalid benchmark in request". Matched whole, since a
+ * statement about the address can quote words of it ("1 Vintage Ave").
+ */
+const SERVER_SET_PARAMETER = /^Invalid (?:vintage|benchmark) in request$/i;
+
+/**
  * A request the Census Geocoder rejected (HTTP 400) is about the address — it states why, as it
  * does for one past its 100-character limit — so it is a validation error carrying that statement,
- * not an unavailable upstream. Anything else goes to {@link upstreamFailure}.
+ * not an unavailable upstream. The exception is a rejected vintage or benchmark, which the server
+ * sets: the vintage follows acs/acs5's latest year, which the geocoder can stop serving, and no
+ * change to the address gets past that, so it is `resolution_unavailable` and not retryable.
+ * Anything else goes to {@link upstreamFailure}.
  */
 function geocoderFailure(error: unknown, ctx: Context): unknown {
   if (
@@ -170,12 +184,28 @@ function geocoderFailure(error: unknown, ctx: Context): unknown {
   ) {
     return upstreamFailure(error, 'the Census Geocoder', ctx);
   }
-  let stated: string | undefined;
+  let statements: string[] = [];
   try {
     const parsed = GeocoderRejectionSchema.safeParse(JSON.parse(String(error.data.body)));
-    if (parsed.success) stated = parsed.data.errors.join('; ');
+    if (parsed.success) statements = parsed.data.errors;
   } catch {
     // An unparseable body states nothing; the rejection itself is still the answer.
+  }
+  const stated = statements.length > 0 ? statements.join('; ') : undefined;
+  if (statements.some((statement) => SERVER_SET_PARAMETER.test(statement.trim()))) {
+    return serviceUnavailable(
+      `The Census Geocoder refused the request this server sent: ${stated}.`,
+      {
+        reason: 'resolution_unavailable',
+        status: 400,
+        retryable: false,
+        upstreamMessage: stated,
+        recovery: {
+          hint: 'Every street address fails this way until the server asks for a vintage and benchmark the geocoder serves; resolve the city or county by name instead (e.g., "Seattle, WA"), or pass FIPS codes already in hand straight to the data tools.',
+        },
+      },
+      { cause: error },
+    );
   }
   return validationError(
     `The Census Geocoder rejected the address${stated ? `: ${stated}` : ''}.`,
@@ -239,7 +269,7 @@ const TRAILING_TOWNSHIP = / TOWNSHIP$/;
 const CHARTER_TOWNSHIP = / charter township$/;
 
 /** TIGERweb's "County subdivisions not defined" placeholder rows, one per county they fill. */
-const UNDEFINED_SUBDIVISION = '00000';
+export const UNDEFINED_SUBDIVISION = '00000';
 
 /** Joins the levels a lookup tried — "place or county", "place, county, or county subdivision". */
 const LEVEL_LIST = new Intl.ListFormat('en', { type: 'disjunction' });
@@ -533,6 +563,14 @@ const STATE_NAME_TO_ABBR = new Map<string, string>([
   ...Object.entries(STATE_NAME_ALIASES),
 ]);
 
+/**
+ * The postal code a whole name reads as a state by — an uppercase two-letter code as given, or a
+ * legal name or territory alias in any case — which auto-detects the state level and which the
+ * state layer is then searched by.
+ */
+const statePostalCode = (trimmed: string): string | undefined =>
+  /^[A-Z]{2}$/.test(trimmed) ? trimmed : STATE_NAME_TO_ABBR.get(trimmed.toLowerCase());
+
 /** Candidates listed in an `ambiguous_name` error. */
 const MAX_CANDIDATES = 10;
 
@@ -560,6 +598,9 @@ const ZCTA = 'zip code tabulation area' satisfies GeographyType;
 
 /** A 5-digit ZIP, or a ZIP+4 whose first five digits name the ZCTA. */
 const ZIP_CODE = /^(\d{5})(?:-\d{4})?$/;
+
+/** An address already ending in a ZIP or ZIP+4, which a hint asking for one would send back unchanged. */
+const TRAILING_ZIP = /\b\d{5}(?:-\d{4})?\s*$/;
 
 /**
  * Base letters of every accented character in the TIGERweb county, place, CBSA, and CSA names
@@ -618,6 +659,24 @@ interface NameLookup {
   singleAttempt?: true;
   split: SplitName;
 }
+
+/** Every code a street address resolves to: its geography without the matched address or point. */
+type AddressCodes = Omit<ResolvedGeography, 'name' | 'latitude' | 'longitude' | 'addressMatches'>;
+
+/** A geocoder match with the codes it resolves to. */
+interface LocatedMatch {
+  codes: AddressCodes;
+  match: GeocoderMatch;
+}
+
+/** The geocoder matches that sit in the same core geographies, in the geocoder's order. */
+type CoreGroup = [LocatedMatch, ...LocatedMatch[]];
+
+const AREA_FIELDS: ReadonlySet<string> = new Set(ADDRESS_AREA_FIELDS);
+
+/** The core codes a match resolves to — every code but its area codes — as one comparable key. */
+const coreKey = (codes: AddressCodes) =>
+  JSON.stringify(Object.entries(codes).filter(([field]) => !AREA_FIELDS.has(field)));
 
 /** The state list a CBSA or CSA `BASENAME` ends in — ", OR" off "Bend, OR". */
 const BASENAME_STATE_LIST = /,\s*[A-Z]{2}(?:-[A-Z]{2})*$/;
@@ -932,14 +991,17 @@ export class GeographyService {
       });
     }
 
-    // The state layer's NAME is the full state name, so a bare abbreviation has to
-    // match on STUSAB — 'WA' is not a substring of 'Washington'.
-    if (geographyType === 'state' && /^[A-Z]{2}$/.test(trimmed)) {
+    // The state layer's NAME is the full legal name, so a bare abbreviation has to match on
+    // STUSAB — 'WA' is not a substring of 'Washington' — and so does a territory alias, which is no
+    // substring of its legal name either ("U.S. Virgin Islands" of "United States Virgin Islands").
+    // A name outside the state-name table keeps the NAME search.
+    const postalCode = geographyType === 'state' ? statePostalCode(trimmed) : undefined;
+    if (postalCode) {
       return this.findMatches({
         ...lookup,
         geographyType,
-        term: { pattern: trimmed, exactTerm: trimmed },
-        whereClause: `STUSAB='${trimmed}'`,
+        term: { pattern: postalCode, exactTerm: postalCode },
+        whereClause: `STUSAB='${postalCode}'`,
       });
     }
 
@@ -1038,8 +1100,8 @@ export class GeographyService {
       whereClause += ` AND COUNTY='${lookup.countyFips}'`;
     }
 
-    // A county with no subdivisions holds one placeholder row, "County subdivisions not defined",
-    // which is no geography a name means.
+    // A county's placeholder row, "County subdivisions not defined", is the part of the county
+    // outside every subdivision, which is no geography a name means.
     if (geographyType === COUNTY_SUBDIVISION) {
       whereClause += ` AND COUSUB<>'${UNDEFINED_SUBDIVISION}'`;
     }
@@ -1361,13 +1423,13 @@ export class GeographyService {
   }
 
   /**
-   * Read one code off a TIGERweb row, zero-padded to its documented width.
+   * Read one code off a TIGERweb or geocoder row, zero-padded to its documented width.
    *
    * TIGERweb drops leading zeros on some numeric fields — an unpadded `5` for Arkansas would
    * miss every FIPS lookup keyed on `05`.
    */
   private levelCode(
-    attrs: TigerwebFeature['attributes'],
+    attrs: TigerwebFeature['attributes'] | GeocoderRow,
     field: string,
     length: number,
   ): string | undefined {
@@ -1611,6 +1673,23 @@ export class GeographyService {
       };
     }
 
+    // A name searched at the state level is itself the state, so a state suffix would only scope
+    // the same search to a state again. A name that reads as a postal code was searched by that
+    // code, so the miss is TIGERweb's, and the code's FIPS reaches the data tools without a row.
+    if (!where && types.every((type) => type === 'state')) {
+      const postalCode = statePostalCode(name.trim());
+      const fips = postalCode && STATE_ABBR_TO_FIPS[postalCode];
+      return fips
+        ? {
+            message: `No state matched "${name}": TIGERweb returned no row for postal code ${postalCode}.`,
+            hint: `${postalCode} is state FIPS "${fips}", which census_query_data and census_compare_geographies take with no resolution — as geography_fips at geography_level "state", or as parent_fips or within — or retry the resolution later.`,
+          }
+        : {
+            message: `No state matched "${name}".`,
+            hint: `Check the spelling, or pass the full state name or its two-letter postal abbreviation (e.g., "Washington" or "WA"), set geography_type to search a different level (${otherLevels}), or pass a full street address.`,
+          };
+    }
+
     const dropScope = countyFips ? ' drop county_fips,' : '';
     return where
       ? {
@@ -1658,81 +1737,266 @@ export class GeographyService {
     };
   }
 
+  /**
+   * Resolve a street address through the Census Geocoder, to the tract it sits in and every other
+   * geography the tool reports for it.
+   *
+   * The request names the ACS vintage of acs/acs5's latest year (`ACS2024_Current` while that is
+   * 2024), so the congressional and state legislative districts it answers are the ones that
+   * dataset tabulates rather than the newer ones the geocoder's current vintage can hold. Layer
+   * numbers and some code fields differ per vintage, so the request asks for every layer and
+   * {@link GeographyService.addressCodes} reads each by name.
+   */
   private async resolveAddress(address: string, ctx: Context): Promise<ResolvedGeography> {
-    // Layers 8 (tracts), 12 (blocks), 22 (county subdivisions), and 28 (incorporated places).
-    const url = `${GEOCODER_BASE}?address=${encodeURIComponent(address)}&benchmark=4&vintage=4&layers=8,12,22,28&format=json`;
+    const vintage = `ACS${latestYearOf('acs/acs5')}_Current`;
+    const url = `${GEOCODER_BASE}?address=${encodeURIComponent(address)}&benchmark=4&vintage=${vintage}&layers=all&format=json`;
 
-    ctx.log.debug('Census Geocoder query', { address });
+    ctx.log.debug('Census Geocoder query', { address, vintage });
 
     const data = await this.requestJson<GeocoderResult>('the Census Geocoder', url, ctx);
 
     const matches = data.result?.addressMatches ?? [];
 
     if (matches.length === 0) {
-      // Asking for a ZIP the address already ends in sends the caller back with the same input.
-      const hasZip = /\b\d{5}(?:-\d{4})?\s*$/.test(address);
       throw notFound(`Address "${address}" could not be geocoded.`, {
         reason: 'no_match',
         address,
         recovery: {
-          hint: hasZip
+          hint: TRAILING_ZIP.test(address)
             ? 'Check the house number and street name, or resolve the city or county by name instead (e.g., "Seattle, WA").'
             : 'Add the ZIP code (e.g., "1600 Pennsylvania Ave NW, Washington, DC 20500"), or resolve the city or county by name instead.',
         },
       });
     }
 
-    // biome-ignore lint/style/noNonNullAssertion: guarded by matches.length === 0 check above
-    const match = matches[0]!;
-    const geos = match.geographies ?? {};
+    /**
+     * Several matches are one answer when they share every core code — state, county, county
+     * subdivision, tract, block group, and place. The geocoder lists them in state-name order and
+     * scores none, so the first is no likelier than the rest to be the address meant: matches that
+     * differ in a core code are each a distinct geography, kept under the first address that reached
+     * it. Matches in the same core geographies can still fall on either side of a district or ZCTA
+     * line; {@link GeographyService.agreedAddress} answers those with the codes they agree on.
+     */
+    const located = new Map<string, CoreGroup>();
+    for (const match of matches) {
+      const codes = this.addressCodes(match);
+      if (!codes) continue;
+      const key = coreKey(codes);
+      const group = located.get(key);
+      if (group) group.push({ match, codes });
+      else located.set(key, [{ match, codes }]);
+    }
+    const groups = [...located.values()];
+    const [only, ...others] = groups;
 
-    // The geocoder returns STATE/COUNTY/TRACT as fields inside whichever layer has them.
-    // Priority: Census Tracts > 2020 Census Blocks > Incorporated Places > States.
-    // Each layer that has a STATE field also has COUNTY and TRACT when applicable.
-    const blockGeo = (geos['2020 Census Blocks'] ?? [])[0];
-    const tractGeo = (geos['Census Tracts'] ?? [])[0] ?? blockGeo;
-    const placeGeo = (geos['Incorporated Places'] ?? [])[0];
-    const subdivisionGeo = (geos['County Subdivisions'] ?? [])[0];
-    const stateGeo = (geos.States ?? [])[0];
-
-    // STATE field is available in Census Tracts, Blocks, and Incorporated Places.
-    const rawState = tractGeo?.STATE ?? placeGeo?.STATE ?? stateGeo?.STATE;
-    const stateFips = rawState ? String(rawState).padStart(2, '0') : '';
-    const countyFips = tractGeo?.COUNTY ? String(tractGeo.COUNTY).padStart(3, '0') : undefined;
-    const tractFips = tractGeo?.TRACT ? String(tractGeo.TRACT) : undefined;
-    // Only the block layer names the block group, and only the incorporated-places layer names
-    // a place — an address outside every incorporated place has no place to report.
-    const blockGroupFips = blockGeo?.BLKGRP ? String(blockGeo.BLKGRP) : undefined;
-    const placeFips = placeGeo?.PLACE ? String(placeGeo.PLACE).padStart(5, '0') : undefined;
-    const countySubdivisionFips = subdivisionGeo?.COUSUB
-      ? String(subdivisionGeo.COUSUB).padStart(5, '0')
-      : undefined;
-
-    if (!stateFips) {
+    if (!only) {
       throw notFound('Geocoder matched address but returned no geographic identifiers.', {
         reason: 'no_match',
         address,
         recovery: { hint: 'Verify the address is in a valid US location.' },
       });
     }
+    if (others.length > 0) {
+      throw this.ambiguousAddress(
+        address,
+        groups.map(([first]) => first),
+      );
+    }
+    return this.agreedAddress(only);
+  }
 
-    const geographyType = tractFips ? 'tract' : countyFips ? 'county' : 'state';
-    const fipsSummary = tractFips ?? countyFips ?? stateFips;
+  /**
+   * One street address from the matches of one core geography: every code they agree on, under the
+   * first match's address and point. An area code the matches disagree on is left out rather than
+   * taken from the first, with each match's value of it in `addressMatches`; a congress or plan year
+   * goes with it once the code it qualifies is gone.
+   */
+  private agreedAddress(group: CoreGroup): ResolvedGeography {
+    const [{ match, codes }] = group;
+    const omitted = ADDRESS_AREA_FIELDS.filter(
+      (field) => new Set(group.map((located) => located.codes[field])).size > 1,
+    );
+    const { congress, legislativeDistrictYear, ...agreed } = Object.fromEntries(
+      Object.entries(codes).filter(([field]) => !omitted.includes(field as AddressAreaField)),
+    ) as AddressCodes;
+    const chamber =
+      agreed.stateLegislativeDistrictUpperFips ?? agreed.stateLegislativeDistrictLowerFips;
+    const { x, y } = match.coordinates ?? {};
 
-    const result: ResolvedGeography = {
+    return {
       name: match.matchedAddress,
-      geographyType,
-      stateFips,
-      fipsSummary,
+      ...agreed,
+      ...(agreed.congressionalDistrictFips !== undefined && congress !== undefined && { congress }),
+      ...(chamber !== undefined &&
+        legislativeDistrictYear !== undefined && { legislativeDistrictYear }),
+      ...(typeof y === 'number' && { latitude: y }),
+      ...(typeof x === 'number' && { longitude: x }),
+      ...(omitted.length > 0 && {
+        addressMatches: {
+          omitted,
+          matches: group.map((located) => ({
+            matchedAddress: located.match.matchedAddress,
+            values: Object.fromEntries(
+              omitted.flatMap((field) => {
+                const value = located.codes[field];
+                return value === undefined ? [] : [[field, value]];
+              }),
+            ),
+          })),
+        },
+      }),
+    };
+  }
+
+  /**
+   * The codes one geocoder match resolves to — every code the tool reports, without the matched
+   * address or its point. Undefined when the match names no state.
+   *
+   * State, county, and tract come from the tract layer, or the block group's, which carries the
+   * same fields; the state falls back to an incorporated place, then the state layer. Most layers
+   * are read by their whole name, which keeps a neighbor out: "Tribal Census Tracts" is no tract,
+   * "Census Designated Places" no incorporated place, "Metropolitan Divisions" no metro area. The
+   * district and ZCTA layers name the vintage's congress or year ("119th Congressional Districts",
+   * "2024 State Legislative Districts - Upper", "2020 Census ZIP Code Tabulation Areas"), so they
+   * are read by the rest of the name. A district code is its `GEOID` after the 2-digit state, since
+   * the field holding it alone changes name with the congress (`CD119`, `CD120`). A layer the
+   * geocoder does not answer leaves its field absent.
+   */
+  private addressCodes(match: GeocoderMatch): AddressCodes | undefined {
+    const layers = match.geographies ?? {};
+    const layer = (name: string) => layers[name]?.[0];
+    const layerEndingIn = (suffix: string) =>
+      Object.entries(layers).find(([name]) => name.endsWith(suffix))?.[1][0];
+    const code = (row: GeocoderRow | undefined, field: string, width = 0) =>
+      row && this.levelCode(row, field, width);
+    const withinState = (row: GeocoderRow | undefined) => code(row, 'GEOID')?.slice(2) || undefined;
+    const whole = (row: GeocoderRow | undefined, field: string) => {
+      const value = code(row, field);
+      return value && /^\d+$/.test(value) ? Number(value) : undefined;
     };
 
-    if (countyFips) result.countyFips = countyFips;
-    if (countySubdivisionFips) result.countySubdivisionFips = countySubdivisionFips;
-    if (tractFips) result.tractFips = tractFips;
-    if (blockGroupFips) result.blockGroupFips = blockGroupFips;
-    if (placeFips) result.placeFips = placeFips;
+    const tract = layer('Census Tracts') ?? layer('Census Block Groups');
+    const stateFips =
+      code(tract, 'STATE', 2) ??
+      code(layer('Incorporated Places'), 'STATE', 2) ??
+      code(layer('States'), 'STATE', 2);
+    if (!stateFips) return;
 
-    return result;
+    const countyFips = code(tract, 'COUNTY', 3);
+    const tractFips = code(tract, 'TRACT', 6);
+    const countySubdivisionFips = code(layer('County Subdivisions'), 'COUSUB', 5);
+    const blockGroupFips = code(layer('Census Block Groups'), 'BLKGRP', 1);
+    const placeFips = code(layer('Incorporated Places'), 'PLACE', 5);
+    const district = layerEndingIn(' Congressional Districts');
+    const congressionalDistrictFips = withinState(district);
+    const congress = congressionalDistrictFips && whole(district, 'CDSESSN');
+    const upper = layerEndingIn(' State Legislative Districts - Upper');
+    const lower = layerEndingIn(' State Legislative Districts - Lower');
+    const upperFips = withinState(upper);
+    const lowerFips = withinState(lower);
+    const planYear = (upperFips || lowerFips) && (whole(upper, 'LSY') ?? whole(lower, 'LSY'));
+    const unifiedFips = withinState(layer('Unified School Districts'));
+    const elementaryFips = withinState(layer('Elementary School Districts'));
+    const secondaryFips = withinState(layer('Secondary School Districts'));
+    const zctaFips = code(layerEndingIn(' ZIP Code Tabulation Areas'), 'GEOID', 5);
+    const cbsaFips = code(
+      layer('Metropolitan Statistical Areas') ?? layer('Micropolitan Statistical Areas'),
+      'GEOID',
+      5,
+    );
+
+    return {
+      geographyType: tractFips ? 'tract' : countyFips ? 'county' : 'state',
+      fipsSummary: tractFips ?? countyFips ?? stateFips,
+      stateFips,
+      ...(countyFips && { countyFips }),
+      ...(countySubdivisionFips && { countySubdivisionFips }),
+      ...(tractFips && { tractFips }),
+      ...(blockGroupFips && { blockGroupFips }),
+      ...(placeFips && { placeFips }),
+      ...(congressionalDistrictFips && { congressionalDistrictFips }),
+      ...(typeof congress === 'number' && { congress }),
+      ...(upperFips && { stateLegislativeDistrictUpperFips: upperFips }),
+      ...(lowerFips && { stateLegislativeDistrictLowerFips: lowerFips }),
+      ...(typeof planYear === 'number' && { legislativeDistrictYear: planYear }),
+      ...(unifiedFips && { schoolDistrictUnifiedFips: unifiedFips }),
+      ...(elementaryFips && { schoolDistrictElementaryFips: elementaryFips }),
+      ...(secondaryFips && { schoolDistrictSecondaryFips: secondaryFips }),
+      ...(zctaFips && { zctaFips }),
+      ...(cbsaFips && { cbsaFips }),
+    };
+  }
+
+  /**
+   * Build the `ambiguous_name` error for a street address the geocoder matched in several core
+   * geographies. Each candidate is named by its matched address beside every core code it resolves
+   * to, so the caller can re-call with it or take its codes straight to census_query_data. The hint
+   * lists each candidate's county and tract, plus every other core code the candidates differ in —
+   * the state, county subdivision, block group, or incorporated place — so no two read alike. An
+   * address takes no county scope, so the hint never points at county_fips, and it asks for a ZIP
+   * only when the address has none and the matched addresses' ZIPs tell them apart.
+   */
+  private ambiguousAddress(address: string, located: LocatedMatch[]) {
+    const candidates = located.slice(0, MAX_CANDIDATES).map(({ match, codes }) => ({
+      name: match.matchedAddress,
+      geographyType: codes.geographyType,
+      fipsSummary: codes.fipsSummary,
+      ...(codes.stateFips && {
+        stateFips: codes.stateFips,
+        stateAbbr: STATE_FIPS_TO_ABBR[codes.stateFips] ?? '',
+      }),
+      ...(codes.countyFips && { countyFips: codes.countyFips }),
+      ...(codes.countySubdivisionFips && { countySubdivisionFips: codes.countySubdivisionFips }),
+      ...(codes.tractFips && { tractFips: codes.tractFips }),
+      ...(codes.blockGroupFips && { blockGroupFips: codes.blockGroupFips }),
+      ...(codes.placeFips && { placeFips: codes.placeFips }),
+    }));
+
+    const differs = (
+      field: 'stateFips' | 'countySubdivisionFips' | 'blockGroupFips' | 'placeFips',
+    ) => new Set(located.map(({ codes }) => codes[field])).size > 1;
+    const separating = {
+      state: differs('stateFips'),
+      subdivision: differs('countySubdivisionFips'),
+      blockGroup: differs('blockGroupFips'),
+      place: differs('placeFips'),
+    };
+    const listed = candidates
+      .map((c) => {
+        const within = [
+          separating.state && `state ${c.stateFips}`,
+          c.countyFips && `county ${c.countyFips}`,
+          separating.subdivision &&
+            (c.countySubdivisionFips
+              ? `county subdivision ${c.countySubdivisionFips}`
+              : 'no county subdivision'),
+          c.tractFips && `tract ${c.tractFips}`,
+          separating.blockGroup &&
+            (c.blockGroupFips ? `block group ${c.blockGroupFips}` : 'no block group'),
+          separating.place && (c.placeFips ? `place ${c.placeFips}` : 'no incorporated place'),
+        ]
+          .filter(Boolean)
+          .join(', ');
+        return `"${c.name}"${within && ` (${within})`}`;
+      })
+      .join(', ');
+    const remaining = located.length - candidates.length;
+    const more = remaining > 0 ? `, and ${remaining} more` : '';
+    const zips = located.map(({ match }) => TRAILING_ZIP.exec(match.matchedAddress)?.[0].trim());
+    const sharedZip = zips[0] !== undefined && zips.every((zip) => zip === zips[0]);
+    const zip =
+      TRAILING_ZIP.test(address) || sharedZip ? '' : ' — or add the ZIP code to the address';
+
+    return validationError(
+      `"${address}" matched ${located.length} addresses in different geographies.`,
+      {
+        reason: 'ambiguous_name',
+        candidates,
+        recovery: {
+          hint: `Re-call census_resolve_geography with the matched address you mean — ${listed}${more}${zip}.`,
+        },
+      },
+    );
   }
 
   /**
@@ -1762,8 +2026,7 @@ export class GeographyService {
     const lower = trimmed.toLowerCase();
 
     if (ZIP_CODE.test(trimmed)) return [ZCTA];
-    if (/^[A-Z]{2}$/.test(trimmed)) return ['state'];
-    if (STATE_NAME_TO_ABBR.has(lower)) return ['state'];
+    if (statePostalCode(trimmed)) return ['state'];
     if (/\b(?:county|parish)\b/.test(lower)) return ['county'];
     if (/\bborough\b/.test(lower)) return ['county', 'place'];
     if (/\btract\b/.test(lower)) return ['tract'];

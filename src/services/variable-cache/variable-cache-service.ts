@@ -9,6 +9,7 @@
 import { McpError, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import { getDiscoveryConfig } from '@/config/server-config.js';
+import { geoidLayout } from '@/mcp-server/tools/geoid-layout.js';
 import type { WildcardColumn } from '@/services/census-api/census-api-service.js';
 import {
   type CensusRequestContext as Context,
@@ -18,6 +19,7 @@ import {
   withCensusRetry,
 } from '@/services/census-api/census-request.js';
 import { censusHttpError, yearNotAvailable } from '@/services/census-api/errors.js';
+import type { CensusDataRow } from '@/services/census-api/types.js';
 import type {
   CensusGroup,
   CensusVariable,
@@ -30,6 +32,7 @@ import type {
 } from './types.js';
 import {
   codeToken,
+  isPuertoRicoTable,
   isSharedAcrossTables,
   looksLikeCode,
   rankVariables,
@@ -281,6 +284,104 @@ export function describeTableSplit(
     );
   }
   return parts.join(' ');
+}
+
+/**
+ * Word what each ACS Puerto Rico table pair covers, for the codes in `empty` — each a bare null on
+ * some row, in request order. A Puerto Rico–only table (`isPuertoRicoTable`) reads null everywhere
+ * else, the `us` row included, and its national twin — the same ID without `PR` — covers the 50
+ * states and DC and reads null in Puerto Rico, at every level. Both nulls come back bare, and the
+ * twins share a concept and often a label, so the wrong table reads as missing data. A code in
+ * neither kind of table is left out, as is a national table with no Puerto Rico twin.
+ *
+ * Each table gets one coverage sentence, then the twin to use where it reads null. A code's twin is
+ * the same-numbered code of the twin table, named only when the two labels are identical: the line
+ * numbers do not always line up (`B05006PR_004E` is Western Europe, `B05006_004E` Denmark). A code
+ * without one gets the census_search_variables call that lists the twin table in one page: the
+ * call's own dataset and year, which a search otherwise defaults away from, and a limit of the
+ * twin's own columns, which is what a search for a table ID returns (`rankVariables`) — B07201's 14
+ * lines and their margins run past the default page of 20. A table requested whole (`group`) is
+ * named without its columns.
+ */
+function describePuertoRicoTables(
+  empty: readonly string[],
+  {
+    tables,
+    variables,
+    dataset,
+    year,
+    group,
+  }: {
+    tables: ReadonlyMap<string, TableMembers>;
+    variables: ReadonlyMap<string, CensusVariable>;
+    dataset: string;
+    year: number;
+    group: string | undefined;
+  },
+): string {
+  const byTable = Map.groupBy(
+    empty.flatMap((code) => {
+      const variable = variables.get(code);
+      const table = variable && tableOf(variable);
+      return table ? [{ code, table, label: variable.label }] : [];
+    }),
+    ({ table }) => table,
+  );
+  return [...byTable]
+    .flatMap(([table, entries]) => {
+      const puertoRico = isPuertoRicoTable(table);
+      const twin = tables.get((puertoRico ? table.slice(0, -2) : `${table}PR`).toUpperCase());
+      if (!puertoRico && !twin) return [];
+      const codes = entries.map(({ code }) => code);
+      const subject =
+        table === group
+          ? 'its columns are'
+          : `${listCodes(codes)} ${codes.length === 1 ? 'is' : 'are'}`;
+      const coverage = puertoRico
+        ? `${table} is a Puerto Rico–only table, so ${subject} null outside Puerto Rico.`
+        : `${table} covers the 50 states and DC, with a U.S. total that excludes Puerto Rico, so ${subject} null in Puerto Rico.`;
+      if (!twin) return [coverage];
+      const use = puertoRico
+        ? `For the 50 states and DC, use its national twin ${twin.id}`
+        : `For Puerto Rico, use its Puerto Rico twin ${twin.id}`;
+      if (table === group) return [`${coverage} ${use}.`];
+
+      const pairs: string[] = [];
+      const unpaired: string[] = [];
+      for (const { code, label } of entries) {
+        const twinCode = `${twin.id}${code.slice(table.length)}`;
+        if (variables.get(twinCode)?.label === label) pairs.push(`${twinCode} in place of ${code}`);
+        else unpaired.push(code);
+      }
+      const mapping = pairs.length > 0 ? ` — ${listCodes(pairs)}` : '';
+      const one = unpaired.length === 1;
+      const twinColumns = twin.members.filter((code) => {
+        const variable = variables.get(code);
+        return variable !== undefined && tableOf(variable) === twin.id;
+      }).length;
+      const lookup =
+        unpaired.length > 0
+          ? ` ${listCodes(unpaired)} ${one ? 'has' : 'have'} no line of the same number and label in ${twin.id}: find ${one ? 'its' : 'their'} counterpart with census_search_variables, query "${twin.id}", dataset "${dataset}", year ${year}, limit ${twinColumns}.`
+          : '';
+      return [`${coverage} ${use}${mapping}.${lookup}`];
+    })
+    .join(' ');
+}
+
+/**
+ * A row's state code where its level carries one: the code itself at the state level, else the
+ * first 2 digits of a GEOID that opens with the state — a level whose layout `geoidLayout` reads,
+ * or a public use microdata area, which every ACS vintage listing it nests under a state alone, so
+ * its GEOID is the state code then the area's (`5320501`). Undefined at `us`, ZCTA, CBSA, and any
+ * other level: a row keeps no record of which part of its GEOID came from which geography column,
+ * and an "(or part)" level such as `county (or part)` sits under a state in some hierarchies and
+ * under an urban area or a tribal area in others.
+ */
+function stateOfRow(level: string, row: CensusDataRow): string | undefined {
+  if (level === 'state') return row.geographyFips;
+  const opensWithState =
+    level === 'public use microdata area' || geoidLayout(level)?.parents[0] === 'state';
+  return opensWithState ? row.geographyGeoid.slice(0, 2) : undefined;
 }
 
 /**
@@ -670,7 +771,8 @@ const EMPTYING_DEFAULTS: ReadonlyMap<string, RegExp> = new Map([
  * and state levels and often with nothing below them, `dec/ddhca` and `dec/ddhcb` an unset
  * `POPGROUP` with one group — see `EMPTYING_DEFAULTS`); a two-digit NAICS code inside a sector the
  * business datasets publish only as a range (`48` for `48-49`); and a supplied value that does not
- * exist (an unknown `NAICS2017` value is a `204`, not a `400`). `predicates` is the normalized map
+ * exist (an unknown `NAICS2017` value is a `204`, not a `400`) or is unpublished at the level or
+ * beside the other predicates' values. `predicates` is the normalized map
  * the query sent, read for its values as well as its keys. The sibling tables lead, since the
  * value is usually valid there. Returns `''` when none applies, so the caller falls back to its
  * own dataset-aware hint.
@@ -683,8 +785,7 @@ export function describeEmptyPredicatedResult(
   variables: readonly string[],
   predicateLists = false,
 ): string {
-  const split = describeTableSplit(variables, dataset, false);
-  const parts: string[] = split ? [split] : [];
+  const parts = [describeTableSplit(variables, dataset, false)];
 
   const emptying = EMPTYING_DEFAULTS.get(dataset);
   const codes = emptying ? unset.map((p) => p.code).filter((code) => emptying.test(code)) : [];
@@ -694,12 +795,28 @@ export function describeEmptyPredicatedResult(
     );
   }
 
+  parts.push(describeSentPredicateValues(predicates, dataset, year, predicateLists));
+  return parts.filter(Boolean).join(' ');
+}
+
+/**
+ * The part of `describeEmptyPredicatedResult` about the values the query sent: a NAICS code inside
+ * a published sector range, a comma read as part of one code, and the check that each value exists
+ * and is published at the level. It is what still applies when the geography itself is the cause —
+ * a state the vintage publishes no values for — where advice to set an unset dimension or try a
+ * sibling table could not fill the result. `''` when the query sent no predicate.
+ */
+export function describeSentPredicateValues(
+  predicates: Readonly<Record<string, string | readonly string[]>>,
+  dataset: string,
+  year: number,
+  predicateLists = false,
+): string {
+  const parts: string[] = [];
   for (const [code, value] of Object.entries(predicates)) {
-    if (NAICS_DIMENSION.test(code)) {
-      for (const codeValue of typeof value === 'string' ? [value] : new Set(value)) {
-        const range = describeNaicsSectorRange(dataset, year, code, codeValue);
-        if (range) parts.push(range);
-      }
+    for (const codeValue of typeof value === 'string' ? [value] : new Set(value)) {
+      const range = describePredicateRange(dataset, year, code, codeValue);
+      if (range) parts.push(range);
     }
     if (predicateLists && typeof value === 'string' && value.includes(',')) {
       const values = value.split(',').map((part) => part.trim());
@@ -715,11 +832,94 @@ export function describeEmptyPredicatedResult(
   if (supplied.length > 0) {
     const single = supplied.length === 1 && typeof predicates[supplied[0] ?? ''] === 'string';
     parts.push(
-      `A predicate value that does not exist in ${dataset} (${year}) also returns nothing rather than an error, so check the ${listCodes(supplied)} ${single ? 'value' : 'values'} this query sent — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.`,
+      describePredicateValueCheck(
+        dataset,
+        year,
+        `the ${listCodes(supplied)} ${single ? 'value' : 'values'} this query sent`,
+        supplied.length > 1,
+      ),
     );
   }
 
   return parts.join(' ');
+}
+
+/** The sector-range guidance for a value of a NAICS dimension, or `''` for any other dimension. */
+function describePredicateRange(
+  dataset: string,
+  year: number,
+  dimension: string,
+  value: string,
+): string {
+  return NAICS_DIMENSION.test(dimension)
+    ? describeNaicsSectorRange(dataset, year, dimension, value)
+    : '';
+}
+
+/**
+ * Word the check for predicate values that came back with no row. The Census API answers a value
+ * it publishes nothing for with no row rather than an error, whether the value is unknown,
+ * unpublished at the queried level, or unpublished beside the other predicates' values (`cbp`
+ * withholds a size class of an industry in a small county). `values` names what to check;
+ * `combined` says other predicates were sent beside it.
+ */
+function describePredicateValueCheck(
+  dataset: string,
+  year: number,
+  values: string,
+  combined: boolean,
+): string {
+  return `A predicate value that does not exist in ${dataset} (${year}) also returns nothing rather than an error, so check ${values} — census_list_predicate_values enumerates the codes each dimension accepts. A valid code can also be unpublished at the queried geography level${combined ? ' or in combination with the other predicates this query sent' : ''}; pass the same geography_level to a live enumeration, while dictionary lists do not validate publication at that level.`;
+}
+
+/**
+ * Word the listed predicate values no row came back for, for the notice of a result that has rows.
+ * The Census API answers a list with the published combinations of its values and drops a value
+ * it publishes nothing for without an error, so the result reads as complete without it.
+ *
+ * A value is unmatched when no record of the whole result — every page, not only the returned one
+ * — carries it for its dimension. `observed` is `observeRecordValues` over that result. Values are
+ * compared literally, as the API matches them (`MONTH=07` and `EMPSZES=1` return no row where `7`
+ * and `001` do) and echoes a matched one. Each dimension is judged on its own: a combination of
+ * matched values with no row is one of the published combinations the record-rows notice describes,
+ * and a dimension no record carries is not judged at all. A NAICS value inside a published sector
+ * range is named with the range; every other value gets the value check `no_data` gives. Returns
+ * undefined when every listed value matched.
+ */
+export function describeUnmatchedPredicateValues(
+  predicates: Readonly<Record<string, string | readonly string[]>>,
+  observed: Readonly<Record<string, ReadonlyArray<{ code: string }>>>,
+  dataset: string,
+  year: number,
+): string | undefined {
+  const listed = Object.entries(predicates).flatMap(([dimension, value]) => {
+    if (typeof value === 'string' || !Object.hasOwn(observed, dimension)) return [];
+    const returned = new Set(observed[dimension]?.map((entry) => entry.code));
+    return [...new Set(value)].map((code) => ({ dimension, code, matched: returned.has(code) }));
+  });
+  const unmatched = listed.filter((value) => !value.matched);
+  if (unmatched.length === 0) return;
+
+  const quote = (value: { dimension: string; code: string }) =>
+    `${value.dimension} "${value.code}"`;
+  const ranges = unmatched.map((value) =>
+    describePredicateRange(dataset, year, value.dimension, value.code),
+  );
+  const unexplained = unmatched.filter((_, index) => !ranges[index]);
+  return [
+    `No row came back for ${unmatched.length} of the ${listed.length} listed predicate values: ${listCodes(unmatched.map(quote))}.`,
+    ...ranges.filter(Boolean),
+    ...(unexplained.length > 0
+      ? [
+          describePredicateValueCheck(
+            dataset,
+            year,
+            listCodes(unexplained.map(quote)),
+            Object.keys(predicates).length > 1,
+          ),
+        ]
+      : []),
+  ].join(' ');
 }
 
 /**
@@ -979,6 +1179,65 @@ export class VariableCacheService {
       for (const attribute of entry.attributeLists.get(code) ?? []) columns.add(attribute);
     }
     return { id: table.id, columns: [...columns] };
+  }
+
+  /**
+   * The notice for requested ACS codes in a Puerto Rico–only table, or in a national table with a
+   * Puerto Rico twin, that read as a bare null — no number, no suppression, no text — on a row the
+   * table does not cover (`describePuertoRicoTables`); `''` when none does. A row whose GEOID
+   * carries its state (`stateOfRow`) is judged by it: a Puerto Rico–only code counts only outside
+   * Puerto Rico and a national code only inside it, since a null on the covered side has another
+   * cause (a table unpublished at the level, or filtered out of the geography). A row of a level
+   * that carries no state — `us`, ZCTA, CBSA — counts for either kind. An "(or part)" level nests
+   * under a state in some hierarchies, so its row's state is unknown rather than absent: a null
+   * there has no side to judge, and counts for neither. `level` is the queried level in lowercase;
+   * `group` names the table requested whole, if any.
+   *
+   * Reads the cached variables.json the data call already loaded, so it sends no request, and none
+   * at all off ACS or when no row holds a bare null.
+   */
+  async describePuertoRicoCoverage(
+    params: {
+      dataset: string;
+      year: number;
+      level: string;
+      rows: readonly CensusDataRow[];
+      group?: string;
+    },
+    ctx: Context,
+  ): Promise<string> {
+    const { dataset, year, level, rows, group } = params;
+    const [first] = rows;
+    if (!isAcsDataset(dataset) || !first) return '';
+    const bare = (row: CensusDataRow, code: string) => {
+      const cell = row.variables[code];
+      return cell?.estimate === null && !cell.suppressed && cell.value === undefined;
+    };
+    // Every row keys the same codes, in request order.
+    const nulls = Object.keys(first.variables).filter((code) =>
+      rows.some((row) => bare(row, code)),
+    );
+    if (nulls.length === 0) return '';
+    const entry = await this.getEntry(dataset, year, ctx);
+    const states = rows.map((row) => stateOfRow(level, row));
+    const stateUnknown = level.endsWith('(or part)');
+    const empty = nulls.filter((code) => {
+      const variable = entry.variables.get(code);
+      const table = variable && tableOf(variable);
+      const puertoRicoOnly = table !== undefined && isPuertoRicoTable(table);
+      return rows.some((row, i) => {
+        const state = states[i];
+        const uncovered = state === undefined ? !stateUnknown : (state === '72') !== puertoRicoOnly;
+        return bare(row, code) && uncovered;
+      });
+    });
+    return describePuertoRicoTables(empty, {
+      tables: tablesOf(entry),
+      variables: entry.variables,
+      dataset,
+      year,
+      group,
+    });
   }
 
   /**

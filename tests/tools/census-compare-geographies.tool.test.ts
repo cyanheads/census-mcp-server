@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusCompareGeographies } from '@/mcp-server/tools/definitions/census-compare-geographies.tool.js';
 import { yearNotAvailable } from '@/services/census-api/errors.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
+import { readNotice } from '../helpers/markdown-readback.js';
 import { readVariableLabels } from '../helpers/variable-labels-readback.js';
 
 vi.mock('@/services/census-api/census-api-service.js', async (importOriginal) => ({
@@ -308,6 +309,65 @@ describe('comparison ranking and paging contract', () => {
   });
 });
 
+/**
+ * #120: a sort column with no number on any row is left unranked, and the notice says what its
+ * cells hold across the matched rows — text, a withheld number, or nothing — in that order.
+ */
+describe('the unranked notice says what the sort column holds (#120)', () => {
+  const CELLS = {
+    text: { estimate: null, value: '(X)', suppressed: false },
+    withheld: { estimate: null, suppressed: true, suppressionReason: 'Too few observations' },
+    empty: { estimate: null, suppressed: false },
+  } as const;
+
+  /** One county row per kind of sort cell, in the order given: 53001, 53003, 53005. */
+  const serveCells = (kinds: ReadonlyArray<keyof typeof CELLS>) =>
+    mockQueryData.mockResolvedValue(
+      kinds.map((kind, i) => {
+        const geoid = `53${String(2 * i + 1).padStart(3, '0')}`;
+        return {
+          geographyName: `County ${geoid}`,
+          geographyFips: geoid.slice(2),
+          geographyGeoid: geoid,
+          variables: { DP02_0070E: CELLS[kind] },
+        };
+      }),
+    );
+  const unranked = (held: string) =>
+    `No row carries a number for DP02_0070E — it ${held} on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it.`;
+  const compare = async (extra: Record<string, unknown> = {}) => {
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['DP02_0070E'],
+      geography_level: 'county',
+      ...extra,
+    });
+    const { notice } = result.structuredContent as { notice: string };
+    expect(readNotice(result)).toBe(notice);
+    return notice;
+  };
+
+  it('says "holds text or was withheld" for a column holding both (characterization)', async () => {
+    serveCells(['text', 'withheld']);
+    expect(await compare()).toBe(unranked('holds text or was withheld'));
+  });
+
+  it.each([
+    [['text', 'text'], 'holds text'],
+    [['withheld', 'withheld'], 'was withheld'],
+    [['empty', 'empty'], 'is empty'],
+    [['empty', 'withheld'], 'was withheld or is empty'],
+    [['empty', 'withheld', 'text'], 'holds text, was withheld, or is empty'],
+  ] as const)('reads %j as a column that %s on every row', async (kinds, held) => {
+    serveCells(kinds);
+    expect(await compare()).toBe(unranked(held));
+  });
+
+  it('judges the rows the geographies filter matched, not the whole fetched scope', async () => {
+    serveCells(['text', 'withheld', 'empty']);
+    expect(await compare({ geographies: ['53001'] })).toBe(unranked('holds text'));
+  });
+});
+
 beforeEach(async () => {
   vi.clearAllMocks();
 
@@ -329,6 +389,8 @@ beforeEach(async () => {
     getRecordDimensions: mockGetRecordDimensions,
     validateYear: mockValidateYear,
     resolveSpellings: mockResolveSpellings,
+    // Default: no requested code is a Puerto Rico table code reading a bare null.
+    describePuertoRicoCoverage: vi.fn(async () => ''),
   } as never);
 
   // Default: the dataset spells every code in uppercase, as every non-comparison-profile one does.
@@ -1025,6 +1087,200 @@ describe('censusCompareGeographies', () => {
     // Non-suppressed should rank first
     expect(result.rows[0]?.geography_name).toBe('King County, WA');
     expect(result.rows[1]?.geography_name).toBe('Tiny County');
+  });
+
+  describe('placeholder rows (#119)', () => {
+    type Ranked = {
+      rows: Array<{ geography_geoid: string; rank: number; scope_rank?: number }>;
+      notice?: string;
+    };
+    const row = (level: string, geoid: string, fipsWidth: number, estimate: number | null) => ({
+      geographyName: `${level} ${geoid}`,
+      geographyFips: geoid.slice(-fipsWidth),
+      geographyGeoid: geoid,
+      variables: { B01003_001E: { estimate, suppressed: estimate === null } },
+    });
+    /**
+     * Michigan county subdivisions as acs/acs5 and dec/pl return them: real ones (a city part
+     * with 0 people among them, and one the Census withheld) beside the county placeholders coded
+     * 00000, which hold 0 people, or 3 in Menominee County on dec/pl 2020.
+     */
+    const subdivisions = () =>
+      (
+        [
+          ['2600300000', 0],
+          ['2600112345', 500],
+          ['2610900000', 3],
+          ['2600154321', 0],
+          ['2600167890', null],
+          ['2600100000', 0],
+        ] as const
+      ).map(([geoid, estimate]) => row('county subdivision', geoid, 5, estimate));
+    const compare = (input: Record<string, unknown>) =>
+      runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'county subdivision',
+        within: '26',
+        within_county: '*',
+        ...input,
+      });
+    const ranks = (result: { structuredContent?: unknown }) =>
+      (result.structuredContent as Ranked).rows.map((r) => [r.geography_geoid, r.rank]);
+
+    it('ranks a congressional district coded 00 and a 00000 at another level as today (characterization)', async () => {
+      mockQueryData.mockResolvedValue([
+        row('congressional district', '1000', 2, 1021191),
+        row('congressional district', '0201', 2, 0),
+      ]);
+      const districts = await compare({
+        geography_level: 'congressional district',
+        within: undefined,
+        within_county: undefined,
+        sort_dir: 'asc',
+      });
+      expect(ranks(districts)).toEqual([
+        ['0201', 1],
+        ['1000', 2],
+      ]);
+      mockQueryData.mockResolvedValue([
+        row('place', '5300000', 5, 0),
+        row('place', '5363000', 5, 0),
+        row('place', '5301000', 5, 10),
+      ]);
+      const places = await compare({ geography_level: 'place', within_county: undefined });
+      expect(ranks(places)).toEqual([
+        ['5301000', 1],
+        ['5300000', 2],
+        ['5363000', 2],
+      ]);
+      for (const result of [districts, places]) {
+        expect((result.structuredContent as Ranked).notice ?? '').not.toContain('placeholder');
+      }
+    });
+
+    it.each([
+      [
+        'asc',
+        [
+          ['2600154321', 1],
+          ['2600112345', 2],
+          ['2600167890', 3],
+          ['2600100000', 4],
+          ['2600300000', 5],
+          ['2610900000', 6],
+        ],
+      ],
+      [
+        'desc',
+        [
+          ['2600112345', 1],
+          ['2600154321', 2],
+          ['2600167890', 3],
+          ['2600100000', 4],
+          ['2600300000', 5],
+          ['2610900000', 6],
+        ],
+      ],
+    ] as const)(
+      'ranks county subdivision placeholders after every other row, withheld ones included, in %s order',
+      async (sort_dir, expected) => {
+        mockQueryData.mockResolvedValue(subdivisions());
+        const result = await compare({ sort_dir });
+        expect(result.isError).toBeFalsy();
+        expect(ranks(result)).toEqual(expected);
+        const { notice } = result.structuredContent as Ranked;
+        expect(notice).toBe(
+          '3 of the 6 matched geographies are placeholders coded geography_fips "00000", standing for the part of a county outside every county subdivision rather than for a county subdivision, so they rank last in either sort direction, taking ranks 4–6 in GEOID order.',
+        );
+        expect(readNotice(result)).toBe(notice);
+        expect(textOf(result)).toContain('### 6. county subdivision 2610900000');
+      },
+    );
+
+    it('ranks the congressional district coded ZZ after the five districts, and counts it', async () => {
+      mockQueryData.mockResolvedValue(
+        (
+          [
+            ['09ZZ', 0],
+            ['0901', 721392],
+            ['0902', 722183],
+            ['0903', 724297],
+            ['0904', 730000],
+            ['0905', 720000],
+          ] as const
+        ).map(([geoid, estimate]) => row('congressional district', geoid, 2, estimate)),
+      );
+      const result = await compare({
+        geography_level: 'congressional district',
+        within: '09',
+        within_county: undefined,
+        sort_dir: 'asc',
+      });
+      expect(ranks(result)).toEqual([
+        ['0905', 1],
+        ['0901', 2],
+        ['0902', 3],
+        ['0903', 4],
+        ['0904', 5],
+        ['09ZZ', 6],
+      ]);
+      expect((result.structuredContent as Ranked).notice).toBe(
+        '1 of the 6 matched geographies is a placeholder coded geography_fips "ZZ", standing for the part of a state outside every congressional district rather than for a congressional district, so it ranks last in either sort direction, at rank 6.',
+      );
+    });
+
+    it('never calls a page boundary beside a placeholder a tie, and pages into the placeholders', async () => {
+      // No withheld row, so the real 0 sits right before the 0-valued placeholders in desc order.
+      mockQueryData.mockResolvedValue(subdivisions().filter((r) => r.geographyFips !== '67890'));
+      for (const [offset, limit, expected] of [
+        [
+          0,
+          2,
+          [
+            ['2600112345', 1],
+            ['2600154321', 2],
+          ],
+        ],
+        [2, 1, [['2600100000', 3]]],
+        [
+          3,
+          2,
+          [
+            ['2600300000', 4],
+            ['2610900000', 5],
+          ],
+        ],
+      ] as const) {
+        const result = await compare({ sort_dir: 'desc', offset, limit });
+        expect(ranks(result)).toEqual(expected);
+        const { notice } = result.structuredContent as Ranked;
+        expect(notice).not.toContain('tie');
+        expect(notice).toContain('taking ranks 3–5 in GEOID order');
+      }
+    });
+
+    it('ranks a placeholder last within the geographies subset and the fetched scope', async () => {
+      mockQueryData.mockResolvedValue(subdivisions());
+      const result = await compare({
+        sort_dir: 'asc',
+        geographies: ['2600100000', '2600112345'],
+      });
+      expect(
+        (result.structuredContent as Ranked).rows.map((r) => [
+          r.geography_geoid,
+          r.rank,
+          r.scope_rank,
+        ]),
+      ).toEqual([
+        ['2600112345', 1, 2],
+        ['2600100000', 2, 4],
+      ]);
+      expect((result.structuredContent as Ranked).notice).toContain(
+        '1 of the 2 matched geographies is a placeholder coded geography_fips "00000"',
+      );
+      const real = await compare({ sort_dir: 'asc', geographies: ['2600112345'] });
+      expect((real.structuredContent as Ranked).notice ?? '').not.toContain('placeholder');
+    });
   });
 
   it('uses sort_by variable when provided', async () => {

@@ -37,7 +37,7 @@ export function queryPredicateSchema(description: string) {
     .meta({
       get description() {
         return activeDiscoveryConfig().predicateLists
-          ? `${description} Pass an array of 1–100 codes to return the published combinations of those values. Each row identifies its selected code in record. A comma in a string stays part of that one value.`
+          ? `${description} Pass an array of 1–100 codes to return the published combinations of those values. Each row identifies its selected code in record, and the notice names each listed code no row came back for: the Census API leaves out a code it publishes nothing for rather than erroring. A comma in a string stays part of that one value.`
           : description;
       },
       get additionalProperties() {

@@ -15,6 +15,8 @@ import {
   initGeographyService,
 } from '@/services/geography/geography-service.js';
 import type { GeographyType } from '@/services/geography/types.js';
+import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
+import { readNotice } from '../../helpers/markdown-readback.js';
 
 /** One TIGERweb feature. */
 const feature = (attributes: Record<string, string>) => ({ attributes });
@@ -278,6 +280,177 @@ describe('GeographyService.resolveGeography — layer detection', () => {
     expect(decodeURIComponent(requestedUrls[0] ?? '')).toContain("STUSAB='WA'");
   });
 
+  /**
+   * #121: every name the resolver reads as a state — the 56 legal names and the four territory
+   * aliases — with the postal code, FIPS code, and TIGERweb NAME the Census publishes for it. An
+   * alias is no substring of the legal name ("U.S. Virgin Islands" of "United States Virgin
+   * Islands"), so a NAME search cannot find it; the postal code does.
+   */
+  describe('a name from the state-name table resolves on STUSAB', () => {
+    const STATE_NAMES: ReadonlyArray<[name: string, abbr: string, fips: string, legal: string]> = [
+      ['Alabama', 'AL', '01', 'Alabama'],
+      ['Alaska', 'AK', '02', 'Alaska'],
+      ['Arizona', 'AZ', '04', 'Arizona'],
+      ['Arkansas', 'AR', '05', 'Arkansas'],
+      ['California', 'CA', '06', 'California'],
+      ['Colorado', 'CO', '08', 'Colorado'],
+      ['Connecticut', 'CT', '09', 'Connecticut'],
+      ['Delaware', 'DE', '10', 'Delaware'],
+      ['District of Columbia', 'DC', '11', 'District of Columbia'],
+      ['Florida', 'FL', '12', 'Florida'],
+      ['Georgia', 'GA', '13', 'Georgia'],
+      ['Hawaii', 'HI', '15', 'Hawaii'],
+      ['Idaho', 'ID', '16', 'Idaho'],
+      ['Illinois', 'IL', '17', 'Illinois'],
+      ['Indiana', 'IN', '18', 'Indiana'],
+      ['Iowa', 'IA', '19', 'Iowa'],
+      ['Kansas', 'KS', '20', 'Kansas'],
+      ['Kentucky', 'KY', '21', 'Kentucky'],
+      ['Louisiana', 'LA', '22', 'Louisiana'],
+      ['Maine', 'ME', '23', 'Maine'],
+      ['Maryland', 'MD', '24', 'Maryland'],
+      ['Massachusetts', 'MA', '25', 'Massachusetts'],
+      ['Michigan', 'MI', '26', 'Michigan'],
+      ['Minnesota', 'MN', '27', 'Minnesota'],
+      ['Mississippi', 'MS', '28', 'Mississippi'],
+      ['Missouri', 'MO', '29', 'Missouri'],
+      ['Montana', 'MT', '30', 'Montana'],
+      ['Nebraska', 'NE', '31', 'Nebraska'],
+      ['Nevada', 'NV', '32', 'Nevada'],
+      ['New Hampshire', 'NH', '33', 'New Hampshire'],
+      ['New Jersey', 'NJ', '34', 'New Jersey'],
+      ['New Mexico', 'NM', '35', 'New Mexico'],
+      ['New York', 'NY', '36', 'New York'],
+      ['North Carolina', 'NC', '37', 'North Carolina'],
+      ['North Dakota', 'ND', '38', 'North Dakota'],
+      ['Ohio', 'OH', '39', 'Ohio'],
+      ['Oklahoma', 'OK', '40', 'Oklahoma'],
+      ['Oregon', 'OR', '41', 'Oregon'],
+      ['Pennsylvania', 'PA', '42', 'Pennsylvania'],
+      ['Rhode Island', 'RI', '44', 'Rhode Island'],
+      ['South Carolina', 'SC', '45', 'South Carolina'],
+      ['South Dakota', 'SD', '46', 'South Dakota'],
+      ['Tennessee', 'TN', '47', 'Tennessee'],
+      ['Texas', 'TX', '48', 'Texas'],
+      ['Utah', 'UT', '49', 'Utah'],
+      ['Vermont', 'VT', '50', 'Vermont'],
+      ['Virginia', 'VA', '51', 'Virginia'],
+      ['Washington', 'WA', '53', 'Washington'],
+      ['West Virginia', 'WV', '54', 'West Virginia'],
+      ['Wisconsin', 'WI', '55', 'Wisconsin'],
+      ['Wyoming', 'WY', '56', 'Wyoming'],
+      ['American Samoa', 'AS', '60', 'American Samoa'],
+      ['Guam', 'GU', '66', 'Guam'],
+      [
+        'Commonwealth of the Northern Mariana Islands',
+        'MP',
+        '69',
+        'Commonwealth of the Northern Mariana Islands',
+      ],
+      ['Puerto Rico', 'PR', '72', 'Puerto Rico'],
+      ['United States Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+      ['Northern Mariana Islands', 'MP', '69', 'Commonwealth of the Northern Mariana Islands'],
+      ['US Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+      ['U.S. Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+      ['Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+    ];
+
+    /** The state layer answers its postal code with the state's row; any other query, no row. */
+    const routeState = (abbr: string, fips: string, legal: string) =>
+      route('State_County/MapServer/0', `STUSAB='${abbr}'`, {
+        features: [feature({ NAME: legal, BASENAME: legal, STATE: fips, STUSAB: abbr })],
+      });
+
+    it.each(STATE_NAMES)(
+      'auto-detects "%s" and resolves it by STUSAB %s to state %s',
+      async (name, abbr, fips, legal) => {
+        routeState(abbr, fips, legal);
+
+        const result = await resolve(name);
+
+        expect(result).toMatchObject({
+          name: legal,
+          geographyType: 'state',
+          stateFips: fips,
+          fipsSummary: fips,
+        });
+        expect(requestedUrls).toHaveLength(1);
+        expect(requestedUrls[0]).toContain('State_County/MapServer/0');
+        expect(whereClauses()).toEqual([`STUSAB='${abbr}'`]);
+      },
+    );
+
+    it.each([
+      ['U.S. Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+      ['us virgin islands', 'VI', '78', 'United States Virgin Islands'],
+      ['Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+      ['US Virgin Islands', 'VI', '78', 'United States Virgin Islands'],
+      ['Northern Mariana Islands', 'MP', '69', 'Commonwealth of the Northern Mariana Islands'],
+      ['guam', 'GU', '66', 'Guam'],
+    ])(
+      'resolves "%s" at geography_type "state" by STUSAB %s to state %s',
+      async (name, abbr, fips, legal) => {
+        routeState(abbr, fips, legal);
+
+        await expect(resolve(name, 'state')).resolves.toMatchObject({
+          name: legal,
+          geographyType: 'state',
+          stateFips: fips,
+        });
+        expect(whereClauses()).toEqual([`STUSAB='${abbr}'`]);
+      },
+    );
+
+    it('answers an alias exactly as its postal code', async () => {
+      routeState('VI', '78', 'United States Virgin Islands');
+
+      const byCode = await resolve('VI');
+      const byAlias = await resolve('U.S. Virgin Islands');
+
+      expect(byAlias).toEqual(byCode);
+      expect(byAlias).toMatchObject({ stateFips: '78', fipsSummary: '78' });
+    });
+
+    it('keeps the NAME search for a name outside the table — "West Virginia University" at the state level is no state', async () => {
+      const err = await resolve('West Virginia University', 'state').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({ data: { reason: 'no_match', attemptedTypes: ['state'] } });
+      expect(whereClauses()).toEqual(["UPPER(NAME) LIKE '%WEST VIRGINIA UNIVERSITY%'"]);
+    });
+
+    it('keeps the NAME search and its ambiguous_name for "Carolina" at the state level', async () => {
+      route('State_County/MapServer/0', "UPPER(NAME) LIKE '%CAROLINA%'", {
+        features: [
+          feature({
+            NAME: 'North Carolina',
+            BASENAME: 'North Carolina',
+            STATE: '37',
+            STUSAB: 'NC',
+          }),
+          feature({
+            NAME: 'South Carolina',
+            BASENAME: 'South Carolina',
+            STATE: '45',
+            STUSAB: 'SC',
+          }),
+        ],
+      });
+
+      const err = await resolve('Carolina', 'state').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [
+            { name: 'North Carolina', fipsSummary: '37' },
+            { name: 'South Carolina', fipsSummary: '45' },
+          ],
+        },
+      });
+      expect(whereClauses()).toEqual(["UPPER(NAME) LIKE '%CAROLINA%'"]);
+    });
+  });
+
   it('requests BASENAME without geometry, and never STUSAB off the state layer', async () => {
     queue({
       features: [feature({ NAME: 'King County', BASENAME: 'King', STATE: '53', COUNTY: '033' })],
@@ -361,6 +534,62 @@ describe('GeographyService.resolveGeography — place-then-county fallback', () 
     const hint = (err as { data: { recovery: { hint: string } } }).data.recovery.hint;
 
     expect(hint).toContain('Add the state abbreviation');
+  });
+
+  /**
+   * A name searched at the state level is itself the state, so a state abbreviation added after a
+   * comma only scopes the same search to a state again — the hint has to name a step that changes
+   * the request.
+   */
+  describe('a state-level no_match never asks for the state abbreviation', () => {
+    const OTHER_LEVELS =
+      'county, county subdivision, place, tract, metropolitan statistical area/micropolitan statistical area, combined statistical area, consolidated city, zip code tabulation area, economic place';
+    const failureOf = async (name: string, type?: GeographyType) => {
+      const err = await resolve(name, type).catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'no_match', attemptedTypes: ['state'] },
+      });
+      const { message, data } = err as { message: string; data: { recovery: { hint: string } } };
+      return { message, hint: data.recovery.hint };
+    };
+
+    it.each([
+      ['XX', undefined],
+      ['Wshington', 'state' as const],
+    ])(
+      'asks "%s" for the full state name or postal abbreviation',
+      async (name, type: GeographyType | undefined) => {
+        const { message, hint } = await failureOf(name, type);
+
+        expect(message).toBe(`No state matched "${name}".`);
+        expect(hint).not.toContain('Add the state abbreviation');
+        expect(hint).toBe(
+          `Check the spelling, or pass the full state name or its two-letter postal abbreviation (e.g., "Washington" or "WA"), set geography_type to search a different level (${OTHER_LEVELS}), or pass a full street address.`,
+        );
+      },
+    );
+
+    it.each([
+      ['U.S. Virgin Islands', 'VI', '78'],
+      ['Guam', 'GU', '66'],
+      ['WA', 'WA', '53'],
+    ])(
+      'gives the FIPS code of "%s" when TIGERweb has no row for postal code %s',
+      async (name, abbr, fips) => {
+        // TIGERweb answers every query, STUSAB='<abbr>' included, with no row.
+        const { message, hint } = await failureOf(name);
+
+        expect(whereClauses()).toEqual([`STUSAB='${abbr}'`]);
+        expect(message).toBe(
+          `No state matched "${name}": TIGERweb returned no row for postal code ${abbr}.`,
+        );
+        expect(hint).not.toContain('Add the state abbreviation');
+        expect(hint).toBe(
+          `${abbr} is state FIPS "${fips}", which census_query_data and census_compare_geographies take with no resolution — as geography_fips at geography_level "state", or as parent_fips or within — or retry the resolution later.`,
+        );
+      },
+    );
   });
 });
 
@@ -1446,7 +1675,8 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
     expect(result).toMatchObject({ geographyType: 'state', stateFips: '13' });
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toContain('State_County/MapServer/0');
-    expect(whereClauses()[0]).toMatch(/LIKE '%Georgia%'$/i);
+    // #121: a name from the state-name table is searched by its postal code, with no suffix scope.
+    expect(whereClauses()).toEqual(["STUSAB='GA'"]);
   });
 });
 
@@ -1999,9 +2229,7 @@ describe('GeographyService.resolveGeography — addresses', () => {
           matchedAddress: '400 BROAD ST, SEATTLE, WA, 98109',
           geographies: {
             'Census Tracts': [{ STATE: '53', COUNTY: '033', TRACT: '007101' }],
-            '2020 Census Blocks': [
-              { STATE: '53', COUNTY: '033', TRACT: '007101', BLKGRP: '2', BLOCK: '2001' },
-            ],
+            'Census Block Groups': [{ STATE: '53', COUNTY: '033', TRACT: '007101', BLKGRP: '2' }],
             ...(withPlace && {
               'Incorporated Places': [{ STATE: '53', PLACE: '63000', NAME: 'Seattle city' }],
             }),
@@ -2028,7 +2256,7 @@ describe('GeographyService.resolveGeography — addresses', () => {
     });
     // Both come from layers the geocoder already answers — no second request.
     expect(requestedUrls).toHaveLength(1);
-    expect(requestedUrls[0]).toContain('layers=8,12,22,28');
+    expect(requestedUrls[0]).toContain('layers=all');
   });
 
   it.each([
@@ -2052,7 +2280,7 @@ describe('GeographyService.resolveGeography — addresses', () => {
       '02000',
     ],
   ])(
-    'carries the county subdivision "%s" sits in, from geocoder layer 22',
+    'carries the county subdivision "%s" sits in, from the geocoder County Subdivisions layer',
     async (address, tract, subdivision, code) => {
       queue({
         result: {
@@ -2074,7 +2302,7 @@ describe('GeographyService.resolveGeography — addresses', () => {
         countySubdivisionFips: code,
       });
       expect(requestedUrls).toHaveLength(1);
-      expect(requestedUrls[0]).toContain('layers=8,12,22,28');
+      expect(requestedUrls[0]).toContain('layers=all');
     },
   );
 
@@ -2092,6 +2320,31 @@ describe('GeographyService.resolveGeography — addresses', () => {
     const result = await resolve('400 Broad St, Seattle, WA 98109');
 
     expect(result).toMatchObject({ tractFips: '007101', blockGroupFips: '2' });
+    expect(result).not.toHaveProperty('placeFips');
+  });
+
+  // The geocoder can answer a census-designated place beside the incorporated one, and an
+  // address's place is the incorporated place alone.
+  it('never reports a census-designated place as an address place', async () => {
+    queue({
+      result: {
+        addressMatches: [
+          {
+            matchedAddress: '100 MAIN ST, SPRINGFIELD, VT, 05156',
+            geographies: {
+              'Census Tracts': [{ STATE: '50', COUNTY: '027', TRACT: '966700' }],
+              'Census Designated Places': [
+                { STATE: '50', PLACE: '69475', NAME: 'Springfield CDP' },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    const result = await resolve('100 Main St, Springfield, VT 05156');
+
+    expect(result).toMatchObject({ tractFips: '966700', fipsSummary: '966700' });
     expect(result).not.toHaveProperty('placeFips');
   });
 
@@ -2138,6 +2391,687 @@ describe('GeographyService.resolveGeography — addresses', () => {
       expect(data.recovery.hint).not.toContain(address);
     },
   );
+});
+
+describe("GeographyService.resolveGeography — an address's districts, ZCTA, metro area, and point", () => {
+  /** A geocoder answer holding one match. */
+  const oneMatch = (
+    matchedAddress: string,
+    geographies: Record<string, unknown[]>,
+    coordinates?: { x: number; y: number },
+  ) => ({
+    result: {
+      addressMatches: [{ matchedAddress, ...(coordinates && { coordinates }), geographies }],
+    },
+  });
+
+  /**
+   * The layers the geocoder answers for "400 Broad St, Seattle, WA 98109" under the ACS 2024
+   * vintage, trimmed to a few fields each. The district layers carry the vintage's congress and
+   * plan year in their names.
+   */
+  const broadStLayers = {
+    'Census Tracts': [{ GEOID: '53033007101', STATE: '53', COUNTY: '033', TRACT: '007101' }],
+    'Census Block Groups': [
+      { GEOID: '530330071012', STATE: '53', COUNTY: '033', TRACT: '007101', BLKGRP: '2' },
+    ],
+    Counties: [{ GEOID: '53033', STATE: '53', COUNTY: '033', NAME: 'King County' }],
+    States: [{ GEOID: '53', STATE: '53', STUSAB: 'WA', NAME: 'Washington' }],
+    'County Subdivisions': [
+      { GEOID: '5303392928', STATE: '53', COUNTY: '033', COUSUB: '92928', NAME: 'Seattle CCD' },
+    ],
+    'Incorporated Places': [
+      { GEOID: '5363000', STATE: '53', PLACE: '63000', NAME: 'Seattle city' },
+    ],
+    '119th Congressional Districts': [{ GEOID: '5307', STATE: '53', CD119: '07', CDSESSN: '119' }],
+    '2024 State Legislative Districts - Upper': [
+      { GEOID: '53036', STATE: '53', SLDU: '036', LSY: '2024' },
+    ],
+    '2024 State Legislative Districts - Lower': [
+      { GEOID: '53036', STATE: '53', SLDL: '036', LSY: '2024' },
+    ],
+    'Unified School Districts': [{ GEOID: '5307710', STATE: '53', SDUNI: '07710' }],
+    '2020 Census ZIP Code Tabulation Areas': [{ GEOID: '98109', ZCTA5: '98109' }],
+    'Metropolitan Statistical Areas': [{ GEOID: '42660', CBSA: '42660' }],
+    // Neither is the metro area: a division sits inside one, and a combined area spans several.
+    'Metropolitan Divisions': [{ GEOID: '4266042644', CBSA: '42660', METDIV: '42644' }],
+    'Combined Statistical Areas': [{ GEOID: '500', CSA: '500' }],
+  };
+  const broadStPoint = { x: -122.348868336565, y: 47.619822816651 };
+
+  it("asks for every layer of the ACS vintage that acs/acs5's latest year tabulates", async () => {
+    queue(oneMatch('400 BROAD ST, SEATTLE, WA, 98109', broadStLayers, broadStPoint));
+
+    await resolve('400 Broad St, Seattle, WA 98109');
+
+    expect(requestedUrls).toHaveLength(1);
+    const url = new URL(requestedUrls[0] ?? '');
+    expect(url.hostname).toBe('geocoding.geo.census.gov');
+    expect(url.searchParams.get('benchmark')).toBe('4');
+    expect(url.searchParams.get('vintage')).toBe(`ACS${latestYearOf('acs/acs5')}_Current`);
+    expect(url.searchParams.get('layers')).toBe('all');
+  });
+
+  it('returns every district, the ZCTA, the metro area, and the point beside the codes it always had', async () => {
+    queue(oneMatch('400 BROAD ST, SEATTLE, WA, 98109', broadStLayers, broadStPoint));
+
+    const result = await resolve('400 Broad St, Seattle, WA 98109');
+
+    expect(result).toEqual({
+      name: '400 BROAD ST, SEATTLE, WA, 98109',
+      geographyType: 'tract',
+      fipsSummary: '007101',
+      stateFips: '53',
+      countyFips: '033',
+      countySubdivisionFips: '92928',
+      tractFips: '007101',
+      blockGroupFips: '2',
+      placeFips: '63000',
+      congressionalDistrictFips: '07',
+      congress: 119,
+      stateLegislativeDistrictUpperFips: '036',
+      stateLegislativeDistrictLowerFips: '036',
+      legislativeDistrictYear: 2024,
+      schoolDistrictUnifiedFips: '07710',
+      zctaFips: '98109',
+      cbsaFips: '42660',
+      latitude: 47.619822816651,
+      longitude: -122.348868336565,
+    });
+  });
+
+  it('reads the elementary and secondary districts where no unified district covers the address', async () => {
+    queue(
+      oneMatch('200 W WASHINGTON ST, PHOENIX, AZ, 85003', {
+        'Census Tracts': [{ STATE: '04', COUNTY: '013', TRACT: '114100' }],
+        'Elementary School Districts': [{ GEOID: '0406300', STATE: '04', SDELM: '06300' }],
+        'Secondary School Districts': [{ GEOID: '0406330', STATE: '04', SDSEC: '06330' }],
+      }),
+    );
+
+    const result = await resolve('200 W Washington St, Phoenix, AZ 85003');
+
+    expect(result).toMatchObject({
+      schoolDistrictElementaryFips: '06300',
+      schoolDistrictSecondaryFips: '06330',
+    });
+    expect(result).not.toHaveProperty('schoolDistrictUnifiedFips');
+  });
+
+  it('reads a micropolitan area as the metro area code', async () => {
+    queue(
+      oneMatch('400 N PEARL ST, ELLENSBURG, WA, 98926', {
+        'Census Tracts': [{ STATE: '53', COUNTY: '037', TRACT: '975600' }],
+        'Micropolitan Statistical Areas': [{ GEOID: '21260', CBSA: '21260' }],
+      }),
+    );
+
+    const result = await resolve('400 N Pearl St, Ellensburg, WA');
+
+    expect(result).toMatchObject({ cbsaFips: '21260' });
+  });
+
+  it('takes neither a metropolitan division nor a combined area for the metro area', async () => {
+    queue(
+      oneMatch('400 BROAD ST, SEATTLE, WA, 98109', {
+        'Census Tracts': [{ STATE: '53', COUNTY: '033', TRACT: '007101' }],
+        'Metropolitan Divisions': broadStLayers['Metropolitan Divisions'],
+        'Combined Statistical Areas': broadStLayers['Combined Statistical Areas'],
+      }),
+    );
+
+    const result = await resolve('400 Broad St, Seattle, WA 98109');
+
+    expect(result).not.toHaveProperty('cbsaFips');
+  });
+
+  it('omits every field whose layer the geocoder did not answer, never defaulting one', async () => {
+    queue(
+      oneMatch('100 MAIN ST, SPRINGFIELD, CO, 81073', {
+        'Census Tracts': [{ STATE: '08', COUNTY: '009', TRACT: '964700' }],
+      }),
+    );
+
+    const result = await resolve('100 Main St, Springfield, CO 81073');
+
+    expect(result).toEqual({
+      name: '100 MAIN ST, SPRINGFIELD, CO, 81073',
+      geographyType: 'tract',
+      fipsSummary: '964700',
+      stateFips: '08',
+      countyFips: '009',
+      tractFips: '964700',
+    });
+  });
+
+  it('carries the upper chamber and its plan year where a state has no lower chamber', async () => {
+    queue(
+      oneMatch('100 MAIN ST, SPRINGFIELD, NE, 68059', {
+        'Census Tracts': [{ STATE: '31', COUNTY: '153', TRACT: '010702' }],
+        '2024 State Legislative Districts - Upper': [
+          { GEOID: '31036', STATE: '31', SLDU: '036', LSY: '2024' },
+        ],
+      }),
+    );
+
+    const result = await resolve('100 Main St, Springfield, NE 68059');
+
+    expect(result).toMatchObject({
+      stateLegislativeDistrictUpperFips: '036',
+      legislativeDistrictYear: 2024,
+    });
+    expect(result).not.toHaveProperty('stateLegislativeDistrictLowerFips');
+  });
+
+  it('picks a layer by name, whatever congress, plan year, or code field the vintage gives it', async () => {
+    queue(
+      oneMatch('1100 CONGRESS AVE, AUSTIN, TX, 78701', {
+        'Census Tracts': [{ STATE: '48', COUNTY: '453', TRACT: '000700' }],
+        '120th Congressional Districts': [
+          { GEOID: '4810', STATE: '48', CD120: '10', CDSESSN: '120' },
+        ],
+        '2026 State Legislative Districts - Lower': [
+          { GEOID: '48049', STATE: '48', SLDL: '049', LSY: '2026' },
+        ],
+      }),
+    );
+
+    const result = await resolve('1100 Congress Ave, Austin, TX');
+
+    expect(result).toMatchObject({
+      congressionalDistrictFips: '10',
+      congress: 120,
+      stateLegislativeDistrictLowerFips: '049',
+      legislativeDistrictYear: 2026,
+    });
+    expect(result).not.toHaveProperty('stateLegislativeDistrictUpperFips');
+  });
+
+  it('keeps a district code that holds letters whole, and an at-large district as 00', async () => {
+    queue(
+      oneMatch('100 MAIN ST, SPRINGFIELD, VT, 05156', {
+        'Census Tracts': [{ STATE: '50', COUNTY: '027', TRACT: '966700' }],
+        '119th Congressional Districts': [{ GEOID: '5000', STATE: '50', CDSESSN: '119' }],
+        '2024 State Legislative Districts - Upper': [
+          { GEOID: '50WSR', STATE: '50', SLDU: 'WSR', LSY: '2024' },
+        ],
+        '2024 State Legislative Districts - Lower': [
+          { GEOID: '50Y-3', STATE: '50', SLDL: 'Y-3', LSY: '2024' },
+        ],
+      }),
+    );
+
+    const result = await resolve('100 Main St, Springfield, VT 05156');
+
+    expect(result).toMatchObject({
+      congressionalDistrictFips: '00',
+      stateLegislativeDistrictUpperFips: 'WSR',
+      stateLegislativeDistrictLowerFips: 'Y-3',
+    });
+  });
+});
+
+describe('GeographyService.resolveGeography — an address the geocoder matches more than once', () => {
+  /** One geocoder match: its address, the tract it sits in, and any other layer given. */
+  const matchAt = (
+    matchedAddress: string,
+    [STATE, COUNTY, TRACT]: [string, string, string],
+    layers: Record<string, unknown[]> = {},
+    coordinates = { x: -72.5, y: 42.1 },
+  ) => ({
+    matchedAddress,
+    coordinates,
+    geographies: { 'Census Tracts': [{ STATE, COUNTY, TRACT }], ...layers },
+  });
+  const answer = (...addressMatches: unknown[]) => ({ result: { addressMatches } });
+
+  type Ambiguity = {
+    code: number;
+    message: string;
+    data: {
+      reason: string;
+      candidates: Array<Record<string, string>>;
+      recovery: { hint: string };
+    };
+  };
+  const ambiguity = (address: string) =>
+    resolve(address).then(
+      () => {
+        throw new Error(`"${address}" resolved instead of failing as ambiguous_name`);
+      },
+      (err: unknown) => err as Ambiguity,
+    );
+
+  /** What the geocoder answers for "1 Main St, Springfield, MA": three ZIPs, three tracts. */
+  const springfieldMa = answer(
+    matchAt('1 MAIN ST, SPRINGFIELD, MA, 01151', ['25', '013', '800202']),
+    matchAt('1 MAIN ST, SPRINGFIELD, MA, 01105', ['25', '013', '801901']),
+    matchAt('1 MAIN ST, SPRINGFIELD, MA, 01107', ['25', '013', '800800']),
+  );
+
+  it('fails as ambiguous_name when the matches sit in different tracts, each a matched address', async () => {
+    queue(springfieldMa);
+
+    const err = await ambiguity('1 Main St, Springfield, MA');
+
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.message).toBe(
+      '"1 Main St, Springfield, MA" matched 3 addresses in different geographies.',
+    );
+    expect(err.data.reason).toBe('ambiguous_name');
+    expect(err.data.candidates).toEqual([
+      {
+        name: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+        geographyType: 'tract',
+        fipsSummary: '800202',
+        stateFips: '25',
+        stateAbbr: 'MA',
+        countyFips: '013',
+        tractFips: '800202',
+      },
+      {
+        name: '1 MAIN ST, SPRINGFIELD, MA, 01105',
+        geographyType: 'tract',
+        fipsSummary: '801901',
+        stateFips: '25',
+        stateAbbr: 'MA',
+        countyFips: '013',
+        tractFips: '801901',
+      },
+      {
+        name: '1 MAIN ST, SPRINGFIELD, MA, 01107',
+        geographyType: 'tract',
+        fipsSummary: '800800',
+        stateFips: '25',
+        stateAbbr: 'MA',
+        countyFips: '013',
+        tractFips: '800800',
+      },
+    ]);
+    expect(err.data.recovery.hint).toBe(
+      'Re-call census_resolve_geography with the matched address you mean — "1 MAIN ST, SPRINGFIELD, MA, 01151" (county 013, tract 800202), "1 MAIN ST, SPRINGFIELD, MA, 01105" (county 013, tract 801901), "1 MAIN ST, SPRINGFIELD, MA, 01107" (county 013, tract 800800) — or add the ZIP code to the address.',
+    );
+    // An address takes no county scope, so a hint pointing there would only fail again.
+    expect(err.data.recovery.hint).not.toContain('county_fips');
+  });
+
+  it('lists the matches across states with each state named', async () => {
+    queue(
+      answer(
+        matchAt('100 MAIN ST, SPRINGFIELD, CO, 81073', ['08', '009', '964700']),
+        matchAt('100 MAIN ST, SPRINGFIELD, MA, 01151', ['25', '013', '800102']),
+        matchAt('100 MAIN ST, SPRINGFIELD, MA, 01105', ['25', '013', '801901']),
+        matchAt('100 MAIN ST, SPRINGFIELD, NE, 68059', ['31', '153', '010702']),
+        matchAt('100 MAIN ST, SPRINGFIELD, OH, 45502', ['39', '023', '003200']),
+        matchAt('100 MAIN ST, SPRINGFIELD, OR, 97477', ['41', '039', '003202']),
+        matchAt('100 MAIN ST, SPRINGFIELD, VT, 05156', ['50', '027', '966700']),
+      ),
+    );
+
+    const err = await ambiguity('100 Main St, Springfield');
+
+    expect(err.data.candidates).toHaveLength(7);
+    expect([...new Set(err.data.candidates.map((c) => c.stateAbbr))]).toEqual([
+      'CO',
+      'MA',
+      'NE',
+      'OH',
+      'OR',
+      'VT',
+    ]);
+    expect(err.data.recovery.hint).not.toContain('more');
+    // The state is a code the candidates differ in, so each lists it beside its county and tract.
+    expect(err.data.recovery.hint).toContain(
+      '"100 MAIN ST, SPRINGFIELD, CO, 81073" (state 08, county 009, tract 964700), "100 MAIN ST, SPRINGFIELD, MA, 01151" (state 25, county 013, tract 800102)',
+    );
+  });
+
+  it('lists the first ten of more than ten matches and says how many more', async () => {
+    queue(
+      answer(
+        ...Array.from({ length: 12 }, (_, i) =>
+          matchAt(`${i + 1} MAIN ST, SPRINGFIELD, MA, 01151`, ['25', '013', String(800100 + i)]),
+        ),
+      ),
+    );
+
+    const err = await ambiguity('1 Main St, Springfield, MA');
+
+    expect(err.message).toBe(
+      '"1 Main St, Springfield, MA" matched 12 addresses in different geographies.',
+    );
+    expect(err.data.candidates).toHaveLength(10);
+    expect(err.data.candidates.at(-1)?.name).toBe('10 MAIN ST, SPRINGFIELD, MA, 01151');
+    // Every match carries ZIP 01151, so adding it to the address would separate none of them.
+    expect(err.data.recovery.hint).toMatch(
+      /"10 MAIN ST, SPRINGFIELD, MA, 01151" \(county 013, tract 800109\), and 2 more\.$/,
+    );
+    expect(err.data.recovery.hint).not.toContain('11 MAIN ST');
+  });
+
+  it('resolves matches whose codes are all identical to the first, with no error', async () => {
+    queue(
+      answer(
+        matchAt(
+          '1 MAIN ST, SPRINGFIELD, MA, 01151',
+          ['25', '013', '800202'],
+          {},
+          { x: -72.51, y: 42.16 },
+        ),
+        matchAt(
+          '1 MAIN ST, SPRINGFIELD, MA, 01151',
+          ['25', '013', '800202'],
+          {},
+          { x: -72.52, y: 42.17 },
+        ),
+      ),
+    );
+
+    const result = await resolve('1 Main St, Springfield, MA 01151');
+
+    expect(result).toEqual({
+      name: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+      geographyType: 'tract',
+      fipsSummary: '800202',
+      stateFips: '25',
+      countyFips: '013',
+      tractFips: '800202',
+      latitude: 42.16,
+      longitude: -72.51,
+    });
+  });
+
+  it('resolves matches that differ only in a district, leaving the district out and naming each match’s', async () => {
+    const lower = (district: string) => ({
+      '2024 State Legislative Districts - Lower': [
+        { GEOID: `25${district}`, STATE: '25', LSY: '2024' },
+      ],
+    });
+    queue(
+      answer(
+        matchAt('1 MAIN ST, SPRINGFIELD, MA, 01151', ['25', '013', '800202'], lower('052'), {
+          x: -72.51,
+          y: 42.16,
+        }),
+        matchAt('1 MAIN STREET, SPRINGFIELD, MA, 01151', ['25', '013', '800202'], lower('053'), {
+          x: -72.52,
+          y: 42.17,
+        }),
+      ),
+    );
+
+    const result = await resolve('1 Main St, Springfield, MA');
+
+    // The plan year qualifies a chamber code, and no chamber code is left for it to qualify.
+    expect(result).toEqual({
+      name: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+      geographyType: 'tract',
+      fipsSummary: '800202',
+      stateFips: '25',
+      countyFips: '013',
+      tractFips: '800202',
+      latitude: 42.16,
+      longitude: -72.51,
+      addressMatches: {
+        omitted: ['stateLegislativeDistrictLowerFips'],
+        matches: [
+          {
+            matchedAddress: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+            values: { stateLegislativeDistrictLowerFips: '052' },
+          },
+          {
+            matchedAddress: '1 MAIN STREET, SPRINGFIELD, MA, 01151',
+            values: { stateLegislativeDistrictLowerFips: '053' },
+          },
+        ],
+      },
+    });
+  });
+
+  /**
+   * What the geocoder answers for "100 State St, Chicago, IL" under the ACS 2024 vintage: N and S
+   * State St, in one block group and every district, on either side of a ZCTA line.
+   */
+  const chicagoLayers = (zcta: string) => ({
+    'Census Block Groups': [{ STATE: '17', COUNTY: '031', TRACT: '839100', BLKGRP: '1' }],
+    'County Subdivisions': [{ STATE: '17', COUNTY: '031', COUSUB: '14000' }],
+    'Incorporated Places': [{ STATE: '17', PLACE: '14000' }],
+    '119th Congressional Districts': [{ GEOID: '1707', STATE: '17', CDSESSN: '119' }],
+    '2024 State Legislative Districts - Upper': [{ GEOID: '17003', STATE: '17', LSY: '2024' }],
+    '2024 State Legislative Districts - Lower': [{ GEOID: '17005', STATE: '17', LSY: '2024' }],
+    'Unified School Districts': [{ GEOID: '1709930', STATE: '17' }],
+    '2020 Census ZIP Code Tabulation Areas': [{ GEOID: zcta }],
+    'Metropolitan Statistical Areas': [{ GEOID: '16980' }],
+  });
+  const stateStChicago = answer(
+    matchAt('100 N STATE ST, CHICAGO, IL, 60602', ['17', '031', '839100'], chicagoLayers('60601'), {
+      x: -87.627948576019,
+      y: 41.883274090181,
+    }),
+    matchAt('100 S STATE ST, CHICAGO, IL, 60603', ['17', '031', '839100'], chicagoLayers('60603'), {
+      x: -87.627807585256,
+      y: 41.880688534874,
+    }),
+  );
+
+  it('resolves matches that share every core code, leaving out the ZCTA they split on, on both surfaces', async () => {
+    queue(stateStChicago);
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '100 State St, Chicago, IL',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).toMatchObject({
+      name: '100 N STATE ST, CHICAGO, IL, 60602',
+      geography_type: 'tract',
+      fips_summary: '839100',
+      state_fips: '17',
+      county_fips: '031',
+      county_subdivision_fips: '14000',
+      tract_fips: '839100',
+      block_group_fips: '1',
+      place_fips: '14000',
+      congressional_district_fips: '07',
+      congress: 119,
+      state_legislative_district_upper_fips: '003',
+      state_legislative_district_lower_fips: '005',
+      legislative_district_year: 2024,
+      school_district_unified_fips: '09930',
+      cbsa_fips: '16980',
+      latitude: 41.883274090181,
+      longitude: -87.627948576019,
+    });
+    expect(structured).not.toHaveProperty('zcta_fips');
+    const split =
+      'The Census Geocoder matched 2 addresses that share every code this result reports but differ in zcta_fips, which is left out: "100 N STATE ST, CHICAGO, IL, 60602" (zcta_fips 60601) and "100 S STATE ST, CHICAGO, IL, 60603" (zcta_fips 60603). The name and coordinates are the first\'s; re-call census_resolve_geography with one of these addresses to resolve it alone.';
+    expect(structured.notice).toEqual(expect.stringContaining(split));
+    expect(readNotice(result)).toContain(split);
+    const text = result.content.map((c) => (c as { text?: string }).text ?? '').join('\n');
+    expect(text).not.toContain('ZCTA FIPS');
+  });
+
+  /** "100 Elm St, Springfield, MA": Elm St and E Elm St in West Springfield, one block group apart. */
+  const elmStLayers = (blockGroup: string) => ({
+    'Census Block Groups': [{ STATE: '25', COUNTY: '013', TRACT: '812201', BLKGRP: blockGroup }],
+    'County Subdivisions': [{ STATE: '25', COUNTY: '013', COUSUB: '77890' }],
+    'Incorporated Places': [{ STATE: '25', PLACE: '77890' }],
+    '2020 Census ZIP Code Tabulation Areas': [{ GEOID: '01089' }],
+  });
+  const elmStSpringfield = answer(
+    matchAt('100 ELM ST, W SPRINGFIELD, MA, 01089', ['25', '013', '812201'], elmStLayers('2')),
+    matchAt('100 E ELM ST, W SPRINGFIELD, MA, 01089', ['25', '013', '812201'], elmStLayers('3')),
+  );
+
+  it('lists matches a block group apart by their block groups, and asks for no ZIP they share', async () => {
+    queue(elmStSpringfield);
+
+    const err = await ambiguity('100 Elm St, Springfield, MA');
+
+    expect(err.message).toBe(
+      '"100 Elm St, Springfield, MA" matched 2 addresses in different geographies.',
+    );
+    const shared = {
+      geographyType: 'tract',
+      fipsSummary: '812201',
+      stateFips: '25',
+      stateAbbr: 'MA',
+      countyFips: '013',
+      countySubdivisionFips: '77890',
+      tractFips: '812201',
+      placeFips: '77890',
+    };
+    expect(err.data.candidates).toEqual([
+      { name: '100 ELM ST, W SPRINGFIELD, MA, 01089', ...shared, blockGroupFips: '2' },
+      { name: '100 E ELM ST, W SPRINGFIELD, MA, 01089', ...shared, blockGroupFips: '3' },
+    ]);
+    expect(err.data.recovery.hint).toBe(
+      'Re-call census_resolve_geography with the matched address you mean — "100 ELM ST, W SPRINGFIELD, MA, 01089" (county 013, tract 812201, block group 2), "100 E ELM ST, W SPRINGFIELD, MA, 01089" (county 013, tract 812201, block group 3).',
+    );
+
+    queue(elmStSpringfield);
+    const result = await runToolContract(censusResolveGeography, {
+      name: '100 Elm St, Springfield, MA',
+    });
+    const text = result.content.map((c) => (c as { text?: string }).text ?? '').join('\n');
+    expect(result.isError).toBe(true);
+    expect(text).toContain(
+      '"100 E ELM ST, W SPRINGFIELD, MA, 01089" (county 013, tract 812201, block group 3)',
+    );
+    expect(text).not.toContain('ZIP');
+  });
+
+  it('names a candidate outside every incorporated place when the candidates differ in place', async () => {
+    queue(
+      answer(
+        matchAt('1 RIVER RD, AGAWAM, MA, 01001', ['25', '013', '811900'], {
+          'Census Block Groups': [{ STATE: '25', COUNTY: '013', TRACT: '811900', BLKGRP: '1' }],
+          'Incorporated Places': [{ STATE: '25', PLACE: '00840' }],
+        }),
+        matchAt('1 RIVER RD, AGAWAM, MA, 01030', ['25', '013', '811900'], {
+          'Census Block Groups': [{ STATE: '25', COUNTY: '013', TRACT: '811900', BLKGRP: '2' }],
+        }),
+      ),
+    );
+
+    const err = await ambiguity('1 River Rd, Agawam, MA');
+
+    expect(err.data.recovery.hint).toBe(
+      'Re-call census_resolve_geography with the matched address you mean — "1 RIVER RD, AGAWAM, MA, 01001" (county 013, tract 811900, block group 1, place 00840), "1 RIVER RD, AGAWAM, MA, 01030" (county 013, tract 811900, block group 2, no incorporated place) — or add the ZIP code to the address.',
+    );
+    expect(err.data.candidates[1]).not.toHaveProperty('placeFips');
+  });
+
+  it('keeps a congress and plan year only beside a district code the matches agree on', async () => {
+    const districts = (cd: string, upper: string, zcta?: string) => ({
+      '119th Congressional Districts': [{ GEOID: `25${cd}`, STATE: '25', CDSESSN: '119' }],
+      '2024 State Legislative Districts - Upper': [
+        { GEOID: `25${upper}`, STATE: '25', LSY: '2024' },
+      ],
+      '2024 State Legislative Districts - Lower': [{ GEOID: '25049', STATE: '25', LSY: '2024' }],
+      ...(zcta && { '2020 Census ZIP Code Tabulation Areas': [{ GEOID: zcta }] }),
+    });
+    queue(
+      answer(
+        matchAt(
+          '1 MAIN ST, SPRINGFIELD, MA, 01151',
+          ['25', '013', '800202'],
+          districts('01', 'D02', '01151'),
+        ),
+        matchAt(
+          '1 MAIN ST, SPRINGFIELD, MA, 01105',
+          ['25', '013', '800202'],
+          districts('02', 'D03'),
+        ),
+      ),
+    );
+
+    const result = await resolve('1 Main St, Springfield, MA');
+
+    expect(result).toMatchObject({
+      stateLegislativeDistrictLowerFips: '049',
+      legislativeDistrictYear: 2024,
+      addressMatches: {
+        omitted: ['congressionalDistrictFips', 'stateLegislativeDistrictUpperFips', 'zctaFips'],
+        matches: [
+          {
+            matchedAddress: '1 MAIN ST, SPRINGFIELD, MA, 01151',
+            values: {
+              congressionalDistrictFips: '01',
+              stateLegislativeDistrictUpperFips: 'D02',
+              zctaFips: '01151',
+            },
+          },
+          {
+            matchedAddress: '1 MAIN ST, SPRINGFIELD, MA, 01105',
+            values: { congressionalDistrictFips: '02', stateLegislativeDistrictUpperFips: 'D03' },
+          },
+        ],
+      },
+    });
+    for (const field of [
+      'congressionalDistrictFips',
+      'congress',
+      'stateLegislativeDistrictUpperFips',
+      'zctaFips',
+    ]) {
+      expect(result).not.toHaveProperty(field);
+    }
+  });
+
+  it('lists each geography once when several matches share it, under the first of them', async () => {
+    queue(
+      answer(
+        matchAt('1 MAIN ST, SPRINGFIELD, MA, 01151', ['25', '013', '800202']),
+        matchAt('1 MAIN STREET, SPRINGFIELD, MA, 01151', ['25', '013', '800202']),
+        matchAt('1 MAIN ST, SPRINGFIELD, MA, 01105', ['25', '013', '801901']),
+      ),
+    );
+
+    const err = await ambiguity('1 Main St, Springfield, MA');
+
+    expect(err.message).toBe(
+      '"1 Main St, Springfield, MA" matched 2 addresses in different geographies.',
+    );
+    expect(err.data.candidates.map((c) => c.name)).toEqual([
+      '1 MAIN ST, SPRINGFIELD, MA, 01151',
+      '1 MAIN ST, SPRINGFIELD, MA, 01105',
+    ]);
+  });
+
+  it('asks for no ZIP the address already ends in', async () => {
+    queue(springfieldMa);
+
+    const err = await ambiguity('1 Main St, Springfield, MA 01151');
+
+    expect(err.data.recovery.hint).toMatch(/\(county 013, tract 800800\)\.$/);
+    expect(err.data.recovery.hint).not.toContain('ZIP');
+  });
+
+  it('returns the error and its candidates on both client surfaces', async () => {
+    queue(springfieldMa);
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '1 Main St, Springfield, MA',
+    });
+
+    expect(result.isError).toBe(true);
+    const { error } = result.structuredContent as {
+      error: {
+        code: number;
+        message: string;
+        data: { reason: string; candidates: unknown[]; recovery: { hint: string } };
+      };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('ambiguous_name');
+    expect(error.data.candidates).toHaveLength(3);
+    const text = result.content.map((c) => (c as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain(error.message);
+    expect(text).toContain('"1 MAIN ST, SPRINGFIELD, MA, 01107" (county 013, tract 800800)');
+    expect(text).toContain('reason ambiguous_name');
+  });
 });
 
 describe('GeographyService.resolveGeography — economic places', () => {
@@ -3814,6 +4748,64 @@ describe('census_resolve_geography over the real GeographyService — subdivisio
       '**County subdivision FIPS:** `12280` — use as `geography_fips` at `geography_level` "county subdivision" in census_query_data, with the state and county',
     );
   });
+
+  it("hands over an address's districts, ZCTA, metro area, and point, on both surfaces", async () => {
+    queue({
+      result: {
+        addressMatches: [
+          {
+            matchedAddress: '200 W WASHINGTON ST, PHOENIX, AZ, 85003',
+            coordinates: { x: -112.076397995695, y: 33.448302410199 },
+            geographies: {
+              'Census Tracts': [{ STATE: '04', COUNTY: '013', TRACT: '114100' }],
+              'Census Block Groups': [{ STATE: '04', COUNTY: '013', TRACT: '114100', BLKGRP: '1' }],
+              '119th Congressional Districts': [{ GEOID: '0403', STATE: '04', CDSESSN: '119' }],
+              '2024 State Legislative Districts - Upper': [
+                { GEOID: '04011', STATE: '04', LSY: '2024' },
+              ],
+              '2024 State Legislative Districts - Lower': [
+                { GEOID: '04011', STATE: '04', LSY: '2024' },
+              ],
+              'Elementary School Districts': [{ GEOID: '0406300', STATE: '04' }],
+              'Secondary School Districts': [{ GEOID: '0406330', STATE: '04' }],
+              '2020 Census ZIP Code Tabulation Areas': [{ GEOID: '85003' }],
+              'Metropolitan Statistical Areas': [{ GEOID: '38060' }],
+            },
+          },
+        ],
+      },
+    });
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '200 W Washington St, Phoenix, AZ 85003',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      geography_type: 'tract',
+      fips_summary: '114100',
+      block_group_fips: '1',
+      congressional_district_fips: '03',
+      congress: 119,
+      state_legislative_district_upper_fips: '011',
+      state_legislative_district_lower_fips: '011',
+      legislative_district_year: 2024,
+      school_district_elementary_fips: '06300',
+      school_district_secondary_fips: '06330',
+      zcta_fips: '85003',
+      cbsa_fips: '38060',
+      latitude: 33.448302410199,
+      longitude: -112.076397995695,
+    });
+    expect(result.structuredContent).not.toHaveProperty('school_district_unified_fips');
+    const text = textOf(result);
+    expect(text).toContain('**Congressional district FIPS:** `03` (119th Congress)');
+    expect(text).toContain('**School district (elementary) FIPS:** `06300`');
+    expect(text).toContain('**School district (secondary) FIPS:** `06330`');
+    expect(text).not.toContain('School district (unified)');
+    expect(text).toContain(
+      '**Coordinates:** latitude `33.448302410199`, longitude `-112.076397995695`',
+    );
+  });
 });
 
 describe('GeographyService — an upstream that fails every attempt is resolution_unavailable', () => {
@@ -4201,6 +5193,115 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     });
     expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
   });
+
+  /**
+   * The geocoder answers a vintage or benchmark it does not serve with the same HTTP 400 it gives a
+   * rejected address, but those are parameters this server sets: no change to the address gets
+   * past them.
+   */
+  it.each(['Invalid vintage in request', 'Invalid benchmark in request'])(
+    'reports the geocoder refusing the request this server built ("%s") as unavailable, never address_rejected',
+    async (stated) => {
+      const fetchStub = vi.mocked(globalThis.fetch);
+      fetchStub.mockImplementation((url) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(
+          new Response(JSON.stringify({ errors: [stated], status: '400' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      });
+
+      const outcome = await settle(
+        runToolContract(censusResolveGeography, { name: '400 Broad St, Seattle, WA 98109' }),
+      );
+      const result = (
+        outcome as {
+          value: {
+            isError?: boolean;
+            structuredContent?: unknown;
+            content: Array<{ text?: string }>;
+          };
+        }
+      ).value;
+
+      const message = `The Census Geocoder refused the request this server sent: ${stated}.`;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message,
+          data: {
+            reason: 'resolution_unavailable',
+            status: 400,
+            retryable: false,
+            upstreamMessage: stated,
+            recovery: { hint: expect.stringContaining('resolve the city or county by name') },
+          },
+        },
+      });
+      const text = result.content.map((c) => c.text ?? '').join('\n');
+      expect(text).toContain(message);
+      expect(text).not.toContain('address_rejected');
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
+    },
+  );
+
+  // Only the geocoder's own statements about the request name a vintage or benchmark: an address
+  // whose words do ("1 Vintage Ave") is still the caller's to correct.
+  it.each([
+    'Address "1 Vintage Ave" could not be parsed',
+    'Address "12 Benchmark Rd" could not be parsed',
+    'Invalid vintage in request for address 1 Main St',
+  ])(
+    'keeps a 400 whose statement only mentions a vintage or benchmark ("%s") as address_rejected',
+    async (stated) => {
+      const fetchStub = vi.mocked(globalThis.fetch);
+      fetchStub.mockImplementation((url) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(
+          new Response(JSON.stringify({ errors: [stated], status: '400' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      });
+
+      const outcome = await settle(
+        runToolContract(censusResolveGeography, { name: '1 Vintage Ave, Seattle, WA' }),
+      );
+      const result = (
+        outcome as {
+          value: {
+            isError?: boolean;
+            structuredContent?: unknown;
+            content: Array<{ text?: string }>;
+          };
+        }
+      ).value;
+
+      const message = `The Census Geocoder rejected the address: ${stated}.`;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message,
+          data: {
+            reason: 'address_rejected',
+            status: 400,
+            upstreamMessage: stated,
+            recovery: { hint: expect.stringContaining('shorter or corrected address') },
+          },
+        },
+      });
+      const text = result.content.map((c) => c.text ?? '').join('\n');
+      expect(text).toContain(message);
+      expect(text).toContain('reason address_rejected');
+      expect(text).not.toContain('Every street address fails');
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
+    },
+  );
 
   // resolution_unavailable is declared under ServiceUnavailable: a TIGERweb 404 is an unavailable
   // service, never the NotFound that no_match carries.

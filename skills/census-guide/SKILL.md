@@ -1,15 +1,15 @@
 ---
 name: census-guide
-description: "Census Bureau data through the census_* tools: choose the dataset and vintage a question needs, find variable codes for lay concepts (rent burden, poverty rate), reach geographies census_resolve_geography cannot name (tribal areas, school districts, congressional districts), and read ACS margins of error before ranking places, comparing a tract with its county, or comparing years. Use before answering from census_query_data or census_compare_geographies numbers."
+description: "Census Bureau data through the census_* tools: choose the dataset and vintage a question needs, find variable codes for lay concepts (rent burden, poverty rate), reach geographies census_resolve_geography cannot name (tribal areas, urban areas, a district without an address), and read ACS margins of error before ranking places, comparing a tract with its county, or comparing years. Use before answering from census_query_data or census_compare_geographies numbers."
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
 
-The census_* tools read the Census Bureau Data API: the American Community Survey (ACS) 1-year and 5-year families, the Population Estimates Program's 2023 vintage, the 2000, 2010, and 2020 decennial files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo, the land and water area of every geography level. Census microdata (PUMS) and the Island Areas files are not served.
+The census_* tools read the Census Bureau Data API: the American Community Survey (ACS) 1-year and 5-year families, the Population Estimates Program's 2023 vintage, the 2000, 2010, and 2020 decennial files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo, the land and water area of every geography level. Census microdata (PUMS) and the Island Areas' own files are not served. Of the datasets here, only cbp and geoinfo 2020 and 2022 carry values for the Island Areas (American Samoa, Guam, the Northern Mariana Islands, the U.S. Virgin Islands), and ecnbasic, nonemp, and acs/acs1/spp publish none for Puerto Rico; a call naming such a state comes back empty with a hint naming the datasets that do.
 
 Dataset discovery, variable search and lookup, geography resolution, and geography listing need no key. census_query_data and census_compare_geographies read the data API, which needs a CENSUS_API_KEY configured on the server. So does census_list_predicate_values for a dimension it enumerates against the data endpoint; one answered from the dataset dictionary (NAICS, POPGROUP) needs no key, though without one its codes come back unchecked against the rows the dataset publishes, and the notice says so. A key error is fixed in the server's configuration, not by retrying the call.
 
@@ -20,7 +20,8 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 | Dataset code and vintage | census_list_datasets. Its available years are the only years the other tools accept. |
 | Variable code | Search census_search_variables with a table ID (B25070, S1701) to get the whole table in code order, then confirm the exact code with census_get_variable in every vintage the query will use. Search matches whole words, so use the Census wording in the vocabulary table below rather than a lay term. To pull every column of one table in a single call, pass its ID (the table ID search returns) as census_query_data's group instead of listing codes; see "A whole table" below. |
 | FIPS for state, county, county subdivision (town, township), place, tract, ZCTA, metro/micro area, combined statistical area, consolidated city, economic place | census_resolve_geography. |
-| Code for any other level (American Indian area, congressional district, school district, urban area, and the rest) | No resolver. Enumerate it: see "Levels the resolver cannot name" below. |
+| Congressional district (with its congress), state legislative districts, school districts, ZCTA, metro/micro area of a street address | census_resolve_geography on the address. It returns each beside the tract, with state_fips as the parent. |
+| Code for any other level (American Indian area, urban area, a district for a place you have no address in, and the rest) | No name resolver. Enumerate it: see "Levels the resolver cannot name" below. |
 
 ## Gates
 
@@ -46,7 +47,9 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 - Connecticut's county level is the eight old counties (001–015) in every vintage through 2021, the 2020 decennial files included, and nine planning regions (110–190) from the 2022 vintage onward. Connecticut county figures do not line up across that break. census_resolve_geography answers "Fairfield County, CT" with old county 001 and a notice; for a vintage from 2022, name the planning region ("Western Connecticut Planning Region, CT"). Connecticut tracts and towns keep their codes across the 2022 change and only change county: a town or tract resolves under its planning region, so for a vintage through 2021 list them with geography_fips "*", county_fips "*", and parent_fips "09" (towns at geography_level "county subdivision") and read each under the old county it carries there, instead of passing the resolver's county_fips. A Connecticut county code in the wrong scheme for the vintage comes back empty with a hint naming the scheme that vintage publishes.
 - ACS vintages from 2020 onward, and the 2020 decennial files, use 2020 census tracts, which are the tracts census_resolve_geography returns. Earlier vintages use 2010 tracts (2000 tracts for acs/acs5 2009 and dec/pl 2000), redrawn since, so do not compare a tract across that break by its code, and expect a resolved tract code to be missing in an earlier vintage. A dec/pl 2000 listing shows a whole-number tract (a code ending in 00) as 4 digits, so Tract 71 is 0071 there; a 6-digit code such as 007100 is read as that form. To find a tract there, list the county's tracts with geography_fips "*" at geography_level "tract" and the same parent_fips and county_fips.
 
-**Before ranking an enumerated level, drop placeholder rows.** County subdivision listings include rows named "County subdivisions not defined", with code 00000 and a population of 0. They distort a ranking unless removed, and an ascending sort puts them first.
+**Puerto Rico has its own tables.** An ACS table ID ending in PR (B05012PR) covers Puerto Rico only and reads null everywhere else; its national twin, the same ID without PR, reads null in Puerto Rico. The notice states which and names the twin. Take the twin's code only when the notice names it, since the labels must be identical; line numbers do not always match. Otherwise run the census_search_variables call the notice gives, with its dataset, year, and limit, and pick the counterpart by label. A null on a row the table does cover (a national table on a Washington row) is filtered or unpublished there, not the wrong table, and gets no such notice.
+
+**Placeholder rows rank last, but stay out of totals.** Some levels carry a row for the part of a parent outside every geography at the level: county subdivision 00000, congressional district ZZ, state legislative district ZZZ. census_compare_geographies ranks them after every other row in either direction, and both data tools' notices count them, so do not drop them by hand to rank; leave them out of any sum or average over the rows. They share no name and do not all hold 0 people: Menominee County, Michigan's county subdivision placeholder holds 3 people on dec/pl 2020, and Michigan's hold Great Lakes water on geoinfo. The tools do not mark placeholders at voting district or school district levels; check those listings by name.
 
 ## Workflows
 
@@ -60,11 +63,13 @@ In CT, ME, MA, MI, MN, NH, NJ, NY, PA, RI, VT, and WI, put the state after the n
 
 ### Levels the resolver cannot name
 
+A street address already returns its districts, ZCTA, and metro/micro area from census_resolve_geography; enumerate for any other level, or a district of a place you have no address in.
+
 1. Call census_list_geographies for the dataset and year to get the level's exact name and the parents it requires.
 2. Call census_query_data at that level with geography_fips `"*"`, requesting `GEO_ID`, and supply the parents the level still requires. With `"*"` some levels need fewer parents than a single code does: on the 2020 decennial files county subdivision needs only the state, and the national American Indian area/Alaska Native area/Hawaiian home land level needs none. When following up with a concrete code, replace wildcard parents with the row's concrete parent codes.
-3. Pick the row by its geography name, then carry its code and the same parents into the real query, or pass its GEOID (geography_geoid) to census_compare_geographies. census_query_data reads numeric GEOIDs for congressional districts, all three school district levels, and both state legislative chambers. For a legislative district with letters in its code, pass the published level code and state.
+3. Pick the row by its geography name, then carry its code and the same parents into the real query, or pass its GEOID (geography_geoid) to census_compare_geographies. census_query_data reads GEOIDs for congressional districts, all three school district levels, and both state legislative chambers, a district code with letters included ("0200B", "50A-1").
 
-Towns in the states above are county subdivisions ("Brookline town, Norfolk County, Massachusetts"), not places. To rank every town in a state, call census_compare_geographies at county subdivision within the state, after dropping the placeholder rows.
+Towns in the states above are county subdivisions ("Brookline town, Norfolk County, Massachusetts"), not places. To rank every town in a state, call census_compare_geographies at county subdivision within the state; its placeholder rows rank last.
 
 ### Intersecting geographies
 

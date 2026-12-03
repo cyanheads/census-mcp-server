@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.3](changelog/0.8.x/0.8.3.md) — 2026-12-03
+
+A street address now resolves to its districts, ZIP code tabulation area, metro area, and coordinates, and fails as ambiguous when matches differ in a core code. Notices name territory coverage, unmatched predicate values, placeholder rows, and Puerto Rico–only tables.
+
 ## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-01
 
 Query and rank intersecting Census geographies, select multiple values per query predicate, and retrieve the known codes from a mixed variable lookup.

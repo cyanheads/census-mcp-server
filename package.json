@@ -92,7 +92,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@cyanheads/mcp-ts-core": "^0.13.25",
+    "@cyanheads/mcp-ts-core": "^0.13.26",
     "pino-pretty": "^13.2.0",
     "zod": "^4.6.7"
   },

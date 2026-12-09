@@ -10,6 +10,7 @@ import {
   notFound,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
+import { defaultIsTransient } from '@cyanheads/mcp-ts-core/utils';
 
 /**
  * Render a year list with contiguous runs collapsed — `[2005…2019, 2021…2025]` reads as
@@ -102,9 +103,6 @@ function upstreamMessage(body: unknown): string | undefined {
 /** How every data-request `variable_not_found` recovery ends: upstream stops at the first miss. */
 export const FIRST_UNKNOWN_ONLY =
   'The Census API names only the first unknown code in a request, so check the others before retrying.';
-
-/** Statuses `withRetry` treats as transient, so the hint can tell a retry from a rejection. */
-const RETRYABLE_STATUSES = new Set([408, 425, 429, 502, 503, 504]);
 
 /** The next step for a data-endpoint failure that a later call can get past. */
 const RETRY_LATER_HINT =
@@ -213,8 +211,12 @@ const UNKNOWN_VARIABLE = /^error: unknown variable '([^']+)'$/;
  * publishes the code when a lookup confirms one, once its retries are over.
  *
  * Every other status keeps the status-mapped code it already had, which is what decides whether
- * `withRetry` tries again. Anything that is not an HTTP failure (timeout, abort, network error)
- * is returned unchanged for its own handling.
+ * `withRetry` tries again. `data.retryable` carries that same verdict — the framework's
+ * `defaultIsTransient` on the failure, 501's own opt-out included — and the hint follows it, so
+ * the caller is told to retry exactly the failures the server retried. It is written explicitly
+ * because every tool contract declares `upstream_error` retryable, and the contract's value fills
+ * any failure that carries none. Anything that is not an HTTP failure (timeout, abort, network
+ * error) is returned unchanged for its own handling.
  *
  * Returns the error to throw rather than throwing, so the call site reads as a `throw`.
  */
@@ -265,7 +267,7 @@ export function censusHttpError(
     );
   }
 
-  const retryable = status === undefined || RETRYABLE_STATUSES.has(status) || status >= 500;
+  const retryable = defaultIsTransient(error);
 
   return new McpError(
     error.code,
@@ -275,6 +277,7 @@ export function censusHttpError(
     {
       ...rest,
       reason: 'upstream_error',
+      retryable,
       dataset: scope.dataset,
       year: scope.year,
       ...(status !== undefined && { status }),

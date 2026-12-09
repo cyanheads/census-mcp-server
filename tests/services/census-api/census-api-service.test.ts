@@ -165,6 +165,157 @@ describe('CensusApiService.parseResponse — GEOID composition', () => {
     ]);
   });
 
+  it('reads a digit-only collection, a second "US" inside the GEOID included', async () => {
+    queue([
+      ['NAME', 'P1_001N', 'ucgid'],
+      ['SHL 32-0001 Voting District', '1002', '7000000US53033000001'],
+      ['US01 Voting District', '980', '7000000US1719500US01'],
+    ]);
+
+    const rows = await query('voting district', {
+      variables: ['P1_001N'],
+      dataset: 'dec/pl',
+      year: 2020,
+      ucgid: 'pseudo(0500000US53033$7000000)',
+    });
+    expect(rows.map((row) => [row.geographyFips, row.geographyGeoid])).toEqual([
+      ['000001', '53033000001'],
+      ['00US01', '1719500US01'],
+    ]);
+  });
+
+  it("reads the nation's echo, which carries nothing after US, as GEOID 1", async () => {
+    queue([
+      ['NAME', 'B19013_001E', 'ucgid'],
+      ['United States', '78538', '0100000US'],
+    ]);
+
+    const rows = await query('us', { ucgid: 'pseudo(0100000US$0100000)' });
+    expect(rows[0]).toMatchObject({ geographyFips: '1', geographyGeoid: '1' });
+  });
+
+  /**
+   * The GEOID after "US" is read as published. Each form here is one the Census echoes: Vermont's
+   * legislative districts on acs/acs5 2019 and 2024, and voting districts on dec/pl 2000, 2010, and
+   * 2020, whose codes carry hyphens, periods, slashes, and lowercase letters.
+   */
+  it.each([
+    ['state legislative district (lower chamber)', 'acs/acs5', 2024, '620L900US50A-1', 'A-1'],
+    ['state legislative district (lower chamber)', 'acs/acs5', 2024, '620L900US50A-R', 'A-R'],
+    ['state legislative district (lower chamber)', 'acs/acs5', 2019, '620L600US50B-1', 'B-1'],
+    ['state legislative district (upper chamber)', 'acs/acs5', 2019, '610U600US50E-O', 'E-O'],
+    ['voting district', 'dec/pl', 2020, '7000000US010130012.2', '0012.2'],
+    ['voting district', 'dec/pl', 2020, '7000000US72001055.10', '055.10'],
+    ['voting district', 'dec/pl', 2020, '7000000US17091Arom01', 'Arom01'],
+    ['voting district', 'dec/pl', 2020, '7000000US3002301-77E', '01-77E'],
+    ['voting district', 'dec/pl', 2020, '7000000US05081000L/C', '000L/C'],
+    ['voting district', 'dec/pl', 2010, '7000000US1328900JV/W', '00JV/W'],
+    ['voting district', 'dec/pl', 2010, '7000000US0401300011a', '00011a'],
+    ['voting district', 'dec/pl', 2010, '7000000US490350z1104', '0z1104'],
+    ['voting district', 'dec/pl', 2010, '7000000US17099BC6/10', 'BC6/10'],
+    ['voting district', 'dec/pl', 2010, '7000000US46023VTD-3c', 'VTD-3c'],
+    ['voting district', 'dec/pl', 2000, '7000000US4900300R/EG', '00R/EG'],
+    ['voting district', 'dec/pl', 2000, '7000000US49013DU1-02', 'DU1-02'],
+  ] as const)(
+    'reads %s on %s %i from %s, the GEOID unchanged',
+    async (level, dataset, year, echo, fips) => {
+      queue([
+        ['NAME', 'P1_001N', 'ucgid'],
+        ['Geography', '100', echo],
+      ]);
+
+      const rows = await query(level, {
+        variables: ['P1_001N'],
+        dataset,
+        year,
+        ucgid: `pseudo(0400000US${echo.slice(9, 11)}$${echo.slice(0, 3)}0000)`,
+      });
+      expect(rows).toMatchObject([{ geographyFips: fips, geographyGeoid: echo.slice(9) }]);
+    },
+  );
+
+  it('reads every row of a collection that mixes digit-only and other GEOIDs', async () => {
+    queue([
+      ['NAME', 'P001001', 'ucgid'],
+      ['289DB - DRY BRANCH Voting District', '2477', '7000000US132890000DB'],
+      ['289JV/W - JEFFERSONVILLE Voting District', '1895', '7000000US1328900JV/W'],
+      ['289SG/T - SHADY GROVE/TAR Voting District', '1156', '7000000US1328900SG/T'],
+    ]);
+
+    const rows = await query('voting district', {
+      variables: ['P001001'],
+      dataset: 'dec/pl',
+      year: 2010,
+      ucgid: 'pseudo(0500000US13289$7000000)',
+    });
+    expect(rows.map((row) => [row.geographyFips, row.geographyGeoid])).toEqual([
+      ['0000DB', '132890000DB'],
+      ['00JV/W', '1328900JV/W'],
+      ['00SG/T', '1328900SG/T'],
+    ]);
+    expect(rows.map((row) => row.variables.P001001?.estimate)).toEqual([2477, 1895, 1156]);
+  });
+
+  /**
+   * A row whose echo is not the seven-character summary identifier, "US", and a GEOID fails the
+   * whole response. The same request returns the same response, so the failure is not retryable
+   * and its hint names the request to make instead.
+   */
+  it.each([
+    ['a bare GEOID', '53033000001'],
+    ['a six-character summary identifier', '700000US53033000001'],
+    ['a lowercase "us"', '7000000us53033000001'],
+    ['no "US" after the summary identifier', '7000000XX53033000001'],
+    ['a lowercase summary identifier', '620l900US50A-1'],
+    ['an empty cell', ''],
+    ['a space in the GEOID', '7000000US53033 00001'],
+    ['a line break after the GEOID', '7000000US53033000001\n'],
+    ['a character outside ASCII', '7000000US5303300000é'],
+    ['nothing after "US" below the nation', '0500000US'],
+  ])('fails the collection, not retryable, on %s', async (_, echo) => {
+    queue([
+      ['NAME', 'P1_001N', 'ucgid'],
+      ['SHL 32-0001 Voting District', '1002', '7000000US53033000001'],
+      ['Geography', '100', echo],
+    ]);
+
+    const error = await query('voting district', {
+      variables: ['P1_001N'],
+      dataset: 'dec/pl',
+      year: 2020,
+      ucgid: 'pseudo(0500000US53033$7000000)',
+    }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(McpError);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'upstream_error',
+        retryable: false,
+        recovery: { hint: expect.stringContaining('geography_level') },
+      },
+    });
+    expect((error as McpError).data?.recovery).not.toMatchObject({
+      hint: expect.stringMatching(/retry/i),
+    });
+    expect(requestedUrls).toHaveLength(1);
+  });
+
+  it('fails the collection when the response carries no ucgid column', async () => {
+    queue([
+      ['NAME', 'P1_001N'],
+      ['SHL 32-0001 Voting District', '1002'],
+    ]);
+
+    await expect(
+      query('voting district', {
+        variables: ['P1_001N'],
+        dataset: 'dec/pl',
+        year: 2020,
+        ucgid: 'pseudo(0500000US53033$7000000)',
+      }),
+    ).rejects.toMatchObject({ data: { reason: 'upstream_error', retryable: false } });
+  });
+
   it('composes the state-qualified GEOID for a nationwide county query', async () => {
     queue([
       ['NAME', 'B19013_001E', 'state', 'county'],

@@ -71,6 +71,18 @@ const COLLECTION_CODE_WIDTHS = new Map([
   ['980', 5], // Administrative school district
 ]);
 
+/**
+ * A collection row's echoed ucgid: the child's seven-character summary identifier (its summary
+ * level, then its variant, as in `620L900`), `US`, then the row's GEOID as the Census publishes it,
+ * whatever its characters — voting district codes carry hyphens, periods, slashes, and lowercase
+ * letters (`7000000US1328900JV/W`, `7000000US0401300011a`), Vermont's legislative districts
+ * hyphens (`620L900US50A-1`). The identifier starts after the fixed nine characters, so a second
+ * `US` inside it (`7000000US1719500US01`) is part of it. Every GEOID the Census publishes is
+ * printable ASCII without a space, so a value with whitespace, a control character, or a character
+ * outside ASCII is not one. Only the nation's (`0100000US`) is empty.
+ */
+const COLLECTION_UCGID = /^([A-Z0-9]{3})[A-Z0-9]{4}US([!-~]*)$/;
+
 /** Longest one data-endpoint attempt may run, response body included. */
 const DATA_ATTEMPT_TIMEOUT_MS = 15_000;
 
@@ -1159,13 +1171,17 @@ export class CensusApiService {
       if (params.ucgid) {
         // The predicate is echoed even when GEO_ID wasn't requested. Its variant may differ
         // from the child's selector, and the suffix is the row's own unprefixed GEOID.
-        const [, summary, id] =
-          row[ucgidIdx]?.match(/^([A-Z0-9]{3})[A-Z0-9]{4}US([A-Z0-9]*)$/) ?? [];
-        if (summary === undefined || id === undefined) {
+        const [, summary, id] = row[ucgidIdx]?.match(COLLECTION_UCGID) ?? [];
+        if (summary === undefined || id === undefined || (id === '' && summary !== '010')) {
           throw serviceUnavailable(
             'Census API collection response is missing a fully qualified ucgid.',
             {
               reason: 'upstream_error',
+              // The Census answers the same request the same way, so the step is a different one.
+              retryable: false,
+              recovery: {
+                hint: 'The response could not be read as a collection. Request the same child geographies with geography_level and the standard geography inputs in place of ucgid.',
+              },
             },
           );
         }

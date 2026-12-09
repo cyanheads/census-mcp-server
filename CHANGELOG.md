@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.4](changelog/0.8.x/0.8.4.md) — 2026-12-09 · 🛡️ Security
+
+Residual rows (school districts, tribal subdivisions, voting districts, economic-place county balances) rank last, retry verdicts follow the framework's transient-status predicate, state suffixes scope by the first recognized postal code, and blank list members are dropped before any request.
+
 ## [0.8.3](changelog/0.8.x/0.8.3.md) — 2026-12-03
 
 A street address now resolves to its districts, ZIP code tabulation area, metro area, and coordinates, and fails as ambiguous when matches differ in a core code. Notices name territory coverage, unmatched predicate values, placeholder rows, and Puerto Rico–only tables.

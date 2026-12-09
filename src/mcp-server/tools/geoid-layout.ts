@@ -226,13 +226,25 @@ export interface GeoidMember {
   readonly sent: string;
 }
 
+/**
+ * The codes a comma-separated `geography_fips` lists, each trimmed, in the order written. A blank
+ * member — the empty one a leading, doubled, or trailing comma leaves, or one of spaces — names no
+ * geography and is dropped, so a value of nothing but blanks and commas lists none.
+ */
+export function listedGeographyFips(geographyFips: string): string[] {
+  return geographyFips.split(',').flatMap((member) => member.trim() || []);
+}
+
 /** A `geography_fips` list read against a call's scope. */
 export interface GeoidReading {
   /** Omitted or wildcard parents the GEOIDs name more than one code for, in order. */
   readonly disagreements: ReadonlyMap<SuppliedParent, readonly string[]>;
-  /** What to send: `geography_fips` unchanged when no member was read, else each sent code once. */
+  /**
+   * What to send: `geography_fips` unchanged when no member was read and none was blank, else each
+   * sent code once — empty when every member was blank.
+   */
   readonly geographyFips: string;
-  /** The distinct members, in the order written. */
+  /** The distinct members, in the order written, blank ones dropped. */
   readonly members: readonly GeoidMember[];
   /**
    * The parents to send: the scope, with each omitted parent the members' GEOIDs all name filled
@@ -255,6 +267,8 @@ export interface GeoidReading {
  * written. Bare codes, `*`, and levels with no layout pass through untouched, except that a tract
  * code — a bare one at the tract level, the scope's tract, or a GEOID's — goes out in the form the
  * vintage lists it. Parents compare with a tract in 6 digits, whichever width the input carries.
+ * A blank member is dropped before any of this (`listedGeographyFips`), so it neither goes out as
+ * an empty `for=` code nor keeps the other members' GEOIDs from filling in a parent.
  */
 export function readGeoids(
   level: string,
@@ -262,7 +276,11 @@ export function readGeoids(
   given: GeoidScope,
   vintage: Vintage,
 ): GeoidReading {
-  const written = [...new Set(geographyFips.split(',').map((member) => member.trim()))];
+  const nonBlank = listedGeographyFips(geographyFips);
+  // Fewer codes than comma-separated parts means a blank one was dropped, so the value as written
+  // would send an empty code.
+  const blankDropped = nonBlank.length < geographyFips.split(',').length;
+  const written = [...new Set(nonBlank)];
   const layout = geoidLayout(level);
   const geoids = written.map((member) => splitGeoid(level, member, vintage));
   const scope: Record<SuppliedParent, string | undefined> = { ...given };
@@ -313,9 +331,10 @@ export function readGeoids(
   }
 
   return {
-    geographyFips: members.every((member) => member.sent === member.given)
-      ? geographyFips
-      : [...new Set(members.map((member) => member.sent))].join(','),
+    geographyFips:
+      !blankDropped && members.every((member) => member.sent === member.given)
+        ? geographyFips
+        : [...new Set(members.map((member) => member.sent))].join(','),
     scope: { ...scope, tract: scope.tract && tractAsListed(scope.tract, vintage) },
     members,
     disagreements,

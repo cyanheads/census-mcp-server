@@ -15,10 +15,7 @@ import {
   type Vintage,
 } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
-import {
-  describePlaceholderRanks,
-  isPlaceholderRow,
-} from '@/mcp-server/tools/placeholder-geographies.js';
+import { describeRemainderRanks, isRemainderRow } from '@/mcp-server/tools/remainder-rows.js';
 import {
   describeTerritoryGap,
   explainTerritoryMisses,
@@ -125,7 +122,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .string()
       .optional()
       .describe(
-        'The level to compare across (e.g., "state", "county", "tract"). Required for standard scopes; omit for ucgid. Use census_list_geographies to see valid values for the dataset.',
+        'The level to compare across (e.g., "state", "county", "tract"). Required for standard scopes; omit for ucgid. A blank value, empty or spaces only, is treated as omitted. Use census_list_geographies to see valid values for the dataset.',
       ),
     within: z
       .union([
@@ -140,7 +137,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       ])
       .optional()
       .describe(
-        'State FIPS to constrain results (e.g., "53" to compare counties or tracts within WA only). Omit to compare all geographies at the level nationally. Use census_resolve_geography to get state_fips. Pass "*" to span every state on the levels whose hierarchy lets "*" stand in for the state, such as county and place; tract, block group, and county subdivision need one state. Blank is treated as omitted.',
+        'State FIPS to constrain results (e.g., "53" to compare counties or tracts within WA only). Omit to compare all geographies at the level nationally. Use census_resolve_geography to get state_fips. Pass "*" to span every state on the levels whose hierarchy lets "*" stand in for the state, such as county and place; tract, block group, and county subdivision need one state. An empty string is treated as omitted.',
       ),
     within_county: z
       .union([
@@ -152,13 +149,13 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       ])
       .optional()
       .describe(
-        'County FIPS to constrain tract or block-group comparisons to a single county within the state specified by within (e.g., "033" for King County). Required when geography_level is "tract" or "block group" and you want county-scoped results. census_resolve_geography returns this as county_fips. Pass "*" to span every county in the state, which is the only way a block-group comparison reaches a whole state; "*" works on the levels whose hierarchy lets it stand in for the county, such as tract and block group. Blank is treated as omitted.',
+        'County FIPS to constrain tract or block-group comparisons to a single county within the state specified by within (e.g., "033" for King County). Required when geography_level is "tract" or "block group" and you want county-scoped results. census_resolve_geography returns this as county_fips. Pass "*" to span every county in the state, which is the only way a block-group comparison reaches a whole state; "*" works on the levels whose hierarchy lets it stand in for the county, such as tract and block group. An empty string is treated as omitted.',
       ),
     geographies: z
       .array(z.string())
       .optional()
       .describe(
-        'Optional list of specific geographies to include; only these are returned. Prefer full GEOIDs — the level concatenated with its parents, e.g. "53033" for King County WA and "06037" for Los Angeles County CA — which are nationally unique and so work across states. Bare level codes ("033") are also accepted but match that code under every parent the comparison leaves open: in every state unless within names one, and in every county unless within_county does. A GEOID is easiest taken from the geography_geoid field of a census_query_data or census_compare_geographies row; from census_resolve_geography, concatenate state_fips, then county_fips when it is present, then fips_summary. On dec/pl 2000, whole-number tracts have a 4-digit bare code ("0071") and a full GEOID ("53033007100"). The 6-digit bare code ("007100") and legacy short GEOID ("530330071") also match. Entries that match nothing, and bare codes that match more than one geography, are named in the response notice.',
+        'Optional list of specific geographies to include; only these are returned. Prefer full GEOIDs — the level concatenated with its parents, e.g. "53033" for King County WA and "06037" for Los Angeles County CA — which are nationally unique and so work across states. Bare level codes ("033") are also accepted but match that code under every parent the comparison leaves open: in every state unless within names one, and in every county unless within_county does. A GEOID is easiest taken from the geography_geoid field of a census_query_data or census_compare_geographies row; from census_resolve_geography, concatenate state_fips, then county_fips when it is present, then fips_summary. On dec/pl 2000, whole-number tracts have a 4-digit bare code ("0071") and a full GEOID ("53033007100"). The 6-digit bare code ("007100") and legacy short GEOID ("530330071") also match. Entries that match nothing, and bare codes that match more than one geography, are named in the response notice. Blank entries are ignored, so a list of nothing but blanks compares every geography in scope, as an empty list does.',
       ),
     predicates: z
       .record(z.string(), z.string())
@@ -249,7 +246,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
             rank: z
               .number()
               .describe(
-                'Competition rank in the matched set before paging (1 = highest when sort_dir is desc). Equal numeric estimates share a rank, with gaps after ties: 1, 2, 2, 4. Nonnumeric rows follow every number with sequential ordinals; an entirely nonnumeric comparison retains Census return order. Placeholder rows follow every other row, nonnumeric ones included, with sequential ordinals in GEOID order: geography_fips "00000" at the county subdivision level, "ZZ" at congressional district, and "ZZZ" at either state legislative district level, each standing for the part of a county or state outside every geography at the level rather than for one of them.',
+                'Competition rank in the matched set before paging (1 = highest when sort_dir is desc). Equal numeric estimates share a rank, with gaps after ties: 1, 2, 2, 4. Nonnumeric rows follow every number with sequential ordinals; an entirely nonnumeric comparison retains Census return order. Remainder rows, each standing for the part of a parent outside every geography at the level, follow every other row, nonnumeric ones included, with sequential ordinals in GEOID order, and keep their values. Placeholders stand for no geography of the level: geography_fips "00000" at the county subdivision level, the part of a county, and "ZZ" at congressional district and "ZZZ" at either state legislative district level, the part of a state. Residual rows hold the people of that part, who count toward the parent: "99999" at each school district level and "99997" and "99998" at school district (unified), the part of a state; "999" at tribal subdivision/remainder or american indian tribal subdivision (that level\'s name on most 2010–2019 ACS 5-year vintages), the part of an American Indian area; and a voting district named "Voting Districts not defined", whatever its code, the part of a county. On ecnbasic, an economic place, or a 2017 or 2012 place, whose place code is "98" plus its county\'s code is that county\'s balance, whose establishments count toward the county.',
               ),
             scope_rank: z
               .number()
@@ -295,7 +292,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .string()
       .optional()
       .describe(
-        'Guidance when results were truncated or a limit above 500 was served at 500, when the sort column holds no number on any row, saying whether its cells hold text, were withheld, or are empty (so the rows are in the order the Census returned them rather than ranked), when a geographies entry carrying a 6-digit tract was matched by its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way, when geographies entries matched no row, when a bare level code matched more than one geography, when matched geographies are placeholders (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), each the part of a county or state outside every geography at the level, with how many and the last ranks they take, when a requested code in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it, or when the dataset declares filter dimensions the comparison left unset — how to narrow scope, raise the limit, correct the FIPS codes, or add the predicates that pin what the ranking covers. Unmatched geographies include applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes. A geographies entry in a state the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp), at the state level or by its GEOID\'s state, is named with the datasets that publish values for it in place of the GEOID guidance and ACS coverage, which stay when another entry is unmatched. For an unset dimension it also quotes the label of the default the Census API applied, which is what says whether the ranking is on a total or on one category. On dec/ddhca and dec/ddhcb tables that split the population groups between them, it names the sibling tables a geography left out of the ranking may sit in. Also names any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 and ranks as one.',
+        "Guidance when results were truncated or a limit above 500 was served at 500, when the sort column holds no number on any row, saying whether its cells hold text, were withheld, or are empty (so the rows are in the order the Census returned them rather than ranked), when a geographies entry carrying a 6-digit tract was matched by its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way, when geographies entries matched no row, when a bare level code matched more than one geography, when matched geographies are remainder rows (listed under rank) — placeholders, or residual rows whose people (on ecnbasic, establishments) count toward the parent — each the part of a parent outside every geography at the level, with how many, the codes they carry (the name, at voting district), and the last ranks they take, when a requested code in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, reads as an empty cell on a row the table does not cover, judged by the row's own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an \"(or part)\" level), with the table's coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it, or when the dataset declares filter dimensions the comparison left unset — how to narrow scope, raise the limit, correct the FIPS codes, or add the predicates that pin what the ranking covers. Unmatched geographies include applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes. A geographies entry in a state the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp), at the state level or by its GEOID's state, is named with the datasets that publish values for it in place of the GEOID guidance and ACS coverage, which stay when another entry is unmatched. For an unset dimension it also quotes the label of the default the Census API applied, which is what says whether the ranking is on a total or on one category. On dec/ddhca and dec/ddhcb tables that split the population groups between them, it names the sibling tables a geography left out of the ranking may sit in. Also names any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 and ranks as one.",
       ),
   },
   // The notice quotes unmatched geographies entries and the labels of applied defaults.
@@ -377,7 +374,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     {
       reason: 'variables_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The variable metadata endpoint returned an unparseable response for this dataset and year.',
+      when: "The dataset's variables.json for this year, which the comparison is checked against, came back as HTML or could not be parsed, still failed in transport (a network error, timeout, or unreadable body) once its retries were spent, or could not be fetched within what was left of the shared 50-second upstream budget.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -414,7 +411,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "Census API returned an error, was unreachable, or exceeded the shared 50-second upstream budget or the data request's 40-second ceiling within it.",
+      when: "Census API returned an error, was unreachable, or exceeded the shared 50-second upstream budget or the data request's 40-second ceiling within it. A request the Census API refused outright, rather than failing transiently, is marked not retryable, as is a ucgid response whose row echo cannot be read as a collection identifier.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -437,7 +434,8 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     // The Census API matches a level name regardless of case and surrounding space, so every check
     // and request below works on the name as geography.json writes it.
     const { ucgid } = input;
-    if (ucgid === undefined && input.geography_level === undefined) {
+    // A blank geography_level names no level; resolveUcgidLevel already reads it as omitted.
+    if (ucgid === undefined && !input.geography_level?.trim()) {
       throw ctx.fail('geography_scope_required', 'The request is missing its geography scope.');
     }
     const vintage: Vintage = { dataset, year };
@@ -756,15 +754,16 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       );
     }
 
-    // A placeholder row stands for the part of a parent outside every geography at the level,
-    // not for one of them, so it follows every row that does — withheld and text ones included —
-    // in either direction, in GEOID order.
-    const placeholder = (row: CensusDataRow) => isPlaceholderRow(level, row);
+    // A remainder row (a placeholder or a residual row) stands for the part of a parent outside
+    // every geography at the level, not for one of them, so it follows every row that does —
+    // withheld and text ones included — in either direction, in GEOID order.
+    const remainders = new Set(rows.filter((row) => isRemainderRow({ dataset, level }, row)));
+    const remainder = (row: CensusDataRow) => remainders.has(row);
     const byGeoid = (a: CensusDataRow, b: CensusDataRow) =>
       a.geographyGeoid < b.geographyGeoid ? -1 : a.geographyGeoid > b.geographyGeoid ? 1 : 0;
     const sortedScope = [...rows].sort((a, b) => {
-      const aHolds = placeholder(a);
-      const bHolds = placeholder(b);
+      const aHolds = remainder(a);
+      const bHolds = remainder(b);
       if (aHolds || bHolds) return aHolds && bHolds ? byGeoid(a, b) : aHolds ? 1 : -1;
       const aVal = a.variables[sortBy]?.estimate;
       const bVal = b.variables[sortBy]?.estimate;
@@ -775,13 +774,13 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     });
     // Offsets count rows, while equal numeric values share a competition rank. Use the same
     // rule over the fetched scope and the matched subset before slicing either into pages.
-    // Nonnumeric and placeholder rows take sequential ordinals.
+    // Nonnumeric and remainder rows take sequential ordinals.
     const rankRows = (ordered: CensusDataRow[]) => {
       let rank = 0;
       let previous: number | null | undefined;
       return ordered.map((row, index) => {
         const value = row.variables[sortBy]?.estimate;
-        if (typeof value !== 'number' || value !== previous || placeholder(row)) rank = index + 1;
+        if (typeof value !== 'number' || value !== previous || remainder(row)) rank = index + 1;
         previous = value;
         return { row, rank };
       });
@@ -795,12 +794,14 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     let shortened: string | undefined;
     const collectionFilterHint =
       'A valid GEOID can fall outside this collection. Pass full geography_geoid values from census_query_data using the same ucgid, or omit geographies to see all collection members.';
-    if (input.geographies && input.geographies.length > 0) {
+    // A blank entry names no geography, so a list of nothing but blanks is no subset: every
+    // geography in scope is compared, with no scope_rank or scopeCount, as for an empty list.
+    const subset = [...new Set((input.geographies ?? []).map((g) => g.trim()).filter(Boolean))];
+    const hasSubset = subset.length > 0;
+    if (hasSubset) {
       // Match canonical GEOIDs and the vintage's bare level codes. A bare code can match in
       // multiple parents when a comparison leaves those parents open.
-      const requested = [...new Set(input.geographies.map((g) => g.trim()).filter(Boolean))].map(
-        (given) => ({ given, form: listedForm(level, given, vintage) }),
-      );
+      const requested = subset.map((given) => ({ given, form: listedForm(level, given, vintage) }));
       const geoSet = new Set(requested.map((entry) => entry.form));
       filteredRows = sortedScope.filter(
         (r) => geoSet.has(r.geographyGeoid) || geoSet.has(r.geographyFips),
@@ -887,7 +888,6 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     const sliced = rankedRows.slice(offset, offset + limit);
     const end = offset + sliced.length;
     const truncated = end < totalCount;
-    const hasSubset = input.geographies !== undefined && input.geographies.length > 0;
 
     const resultRows = sliced.map(({ row, rank }) => {
       const enrichedVariables: Record<string, VariableEntry> = {};
@@ -958,8 +958,8 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       upstream,
     );
     if (puertoRico) notices.push(puertoRico);
-    const placeholders = describePlaceholderRanks(level, filteredRows);
-    if (placeholders) notices.push(placeholders);
+    const remainderRanks = describeRemainderRanks({ dataset, level }, filteredRows);
+    if (remainderRanks) notices.push(remainderRanks);
     // A scope input narrows only when the level takes that parent and the comparison left it
     // open; without geography metadata nothing is known about the parents, so none is offered.
     const accepted = check.acceptedParents ?? [];
@@ -993,7 +993,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       );
     }
     // Only a numeric tie shares a rank, so a boundary crosses one exactly where the rows on either
-    // side of it share their rank — never beside a placeholder or a nonnumeric row.
+    // side of it share their rank — never beside a remainder row or a nonnumeric row.
     const crossesTie = (boundary: number) =>
       boundary > 0 &&
       boundary < rankedRows.length &&

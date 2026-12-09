@@ -13,6 +13,7 @@ import {
   GEOID_LEVELS,
   type GeoidScope,
   listedForm,
+  listedGeographyFips,
   readGeoids,
   splitGeoid,
   type Vintage,
@@ -127,6 +128,7 @@ describe('readGeoids — a geography_fips list read against the scope', () => {
     ['county', '53053,061', NO_SCOPE, 'a GEOID beside a bare code, with no parent'],
     ['county', '53033,06037', NO_SCOPE, 'GEOIDs of two states, with no parent'],
     ['state', '06, 53', NO_SCOPE, 'a level with no layout'],
+    ['state', '06,*', NO_SCOPE, 'a "*" member, left to the Census API to refuse'],
     ['zip code tabulation area', '5398109', NO_SCOPE, 'a level with no layout'],
   ])('sends %s %j exactly as written: %s', (level, fips, given) => {
     const reading = readGeoids(level, fips, given, ACS);
@@ -202,14 +204,11 @@ describe('readGeoids — a geography_fips list read against the scope', () => {
     ]);
   });
 
-  it('passes an empty member through as written beside a GEOID it reads', () => {
+  it('drops an empty member beside a GEOID it reads (#130)', () => {
     const reading = readGeoids('county', '53053,', scope({ state: '53' }), ACS);
 
-    expect(reading.geographyFips).toBe('053,');
-    expect(reading.members).toEqual([
-      { given: '53053', sent: '053' },
-      { given: '', sent: '' },
-    ]);
+    expect(reading.geographyFips).toBe('053');
+    expect(reading.members).toEqual([{ given: '53053', sent: '053' }]);
   });
 
   it.each([
@@ -357,6 +356,73 @@ describe('readGeoids — a geography_fips list read against the scope', () => {
     [PL_2000, 1],
   ])('reads tract "53033007100" on %j with %i tract codes shortened', (vintage, size) => {
     expect(readGeoids('tract', '53033007100', NO_SCOPE, vintage).shortened.size).toBe(size);
+  });
+
+  /**
+   * #130: a blank member names no geography. Sent, it made the `for=` list one the Census API
+   * refuses with HTTP 400 ("06,53," went out as `state:06,53,`), so it is dropped and the rest of
+   * the list goes out without it.
+   */
+  it.each([
+    ['', []],
+    [' ', []],
+    [',', []],
+    [' , ', []],
+    [',,', []],
+    ['06,,53', ['06', '53']],
+    [',06,53', ['06', '53']],
+    ['06,53,', ['06', '53']],
+    [' 06 , , 53 ', ['06', '53']],
+    ['06,06,', ['06', '06']],
+    ['*,', ['*']],
+    ['06,*', ['06', '*']],
+  ])('lists the codes of %j as %j', (fips, codes) => {
+    expect(listedGeographyFips(fips)).toEqual(codes);
+  });
+
+  it.each([
+    ['state', '06,,53', NO_SCOPE, '06,53', NO_SCOPE],
+    ['state', ',06,53', NO_SCOPE, '06,53', NO_SCOPE],
+    ['state', '06,53,', NO_SCOPE, '06,53', NO_SCOPE],
+    ['state', ' 06 , , 53 ', NO_SCOPE, '06,53', NO_SCOPE],
+    ['state', '06,06,', NO_SCOPE, '06', NO_SCOPE],
+    ['state', '*,', NO_SCOPE, '*', NO_SCOPE],
+    ['county', '033,,061', scope({ state: '53' }), '033,061', scope({ state: '53' })],
+    // The blank no longer stands between the GEOIDs and the state they all name.
+    ['county', '53033,,53061', NO_SCOPE, '033,061', scope({ state: '53' })],
+    ['county', ',53033', NO_SCOPE, '033', scope({ state: '53' })],
+  ])(
+    'sends %s %j under %j as %j, blank members dropped, with the scope %j (#130)',
+    (level, fips, given, sent, expectedScope) => {
+      const reading = readGeoids(level, fips, given, ACS);
+
+      expect(reading.geographyFips).toBe(sent);
+      expect(reading.scope).toEqual(expectedScope);
+      expect(reading.members.every((member) => member.given !== '')).toBe(true);
+    },
+  );
+
+  it.each(['', ' ', ',', ' , ', ',,'])('reads %j as no member at all (#130)', (fips) => {
+    const reading = readGeoids('state', fips, NO_SCOPE, ACS);
+
+    expect(reading.members).toEqual([]);
+    expect(reading.geographyFips).toBe('');
+  });
+
+  it('reads the tract a blank-separated dec/pl 2000 list names in the 4 digits it is listed by', () => {
+    const reading = readGeoids(
+      'tract',
+      '007100,,000401',
+      scope({ state: '53', county: '033' }),
+      PL_2000,
+    );
+
+    expect(reading.geographyFips).toBe('0071,000401');
+    expect(reading.members).toEqual([
+      { given: '007100', sent: '0071' },
+      { given: '000401', sent: '000401' },
+    ]);
+    expect([...reading.shortened]).toEqual([['007100', '0071']]);
   });
 });
 

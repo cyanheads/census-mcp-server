@@ -222,6 +222,55 @@ describe('comparison ranking and paging contract', () => {
     expect(data).toMatchObject({ scopeCount: 5, totalCount: 3, nextOffset: 2 });
   });
 
+  /** #130: a blank entry names no geography, so a list of nothing but blanks filters nothing. */
+  it.each([[['']], [[' ']], [['', ' ', '\t']]])(
+    'compares every geography for geographies %j, as for an empty list',
+    async (geographies) => {
+      mockQueryData.mockResolvedValue(fixture());
+      const result = await runToolContract(censusCompareGeographies, { ...base, geographies });
+
+      expect(result.isError).toBeFalsy();
+      const data = result.structuredContent as {
+        rows: Array<{ geography_geoid: string; scope_rank?: number }>;
+        totalCount: number;
+      };
+      expect(data.rows.map((row) => row.geography_geoid)).toEqual([
+        '53001',
+        '53003',
+        '53005',
+        '53007',
+        '53009',
+      ]);
+      expect(data.totalCount).toBe(5);
+      expect(data).not.toHaveProperty('scopeCount');
+      expect(data).not.toHaveProperty('notice');
+      expect(data.rows.every((row) => !Object.hasOwn(row, 'scope_rank'))).toBe(true);
+      const text = textOf(result);
+      expect(text).not.toContain('Scope rank');
+      expect(text).not.toContain('scopeCount');
+    },
+  );
+
+  it('filters to the entries a list holds beside blank ones, ranked within the scope', async () => {
+    mockQueryData.mockResolvedValue(fixture());
+    const result = await runToolContract(censusCompareGeographies, {
+      ...base,
+      geographies: ['', ' ', '53005'],
+    });
+
+    const data = result.structuredContent as {
+      rows: Array<{ geography_geoid: string; rank: number; scope_rank?: number }>;
+      scopeCount: number;
+      totalCount: number;
+    };
+    expect(data.rows.map((row) => [row.geography_geoid, row.rank, row.scope_rank])).toEqual([
+      ['53005', 1, 2],
+    ]);
+    expect(data).toMatchObject({ scopeCount: 5, totalCount: 1 });
+    expect(data).not.toHaveProperty('notice');
+    expect(textOf(result)).toContain('Scope rank');
+  });
+
   it('ties open-ended boundaries and warns when the cap cuts through them', async () => {
     mockQueryData.mockResolvedValue(
       fixture()
@@ -1283,6 +1332,245 @@ describe('censusCompareGeographies', () => {
     });
   });
 
+  /**
+   * #122, #123, and ecnbasic's county balances: a residual row holds the people (or the
+   * establishments) of the part of a parent outside every geography at the level. Which levels,
+   * codes, and names are residual is tabled in remainder-rows.test.ts; these cases prove
+   * the comparison hands each row's name and the dataset to that table, and ranks and words what
+   * it matches.
+   */
+  describe('residual rows (#122, #123)', () => {
+    type Ranked = { rows: Array<{ geography_geoid: string; rank: number }>; notice?: string };
+    type Fixture = readonly [geoid: string, fipsWidth: number, name: string, value: number | null];
+    const rowsOf = (variable: string, fixtures: readonly Fixture[]) =>
+      fixtures.map(([geoid, fipsWidth, name, estimate]) => ({
+        geographyName: name,
+        geographyFips: geoid.slice(geoid.length - fipsWidth),
+        geographyGeoid: geoid,
+        variables: { [variable]: { estimate, suppressed: estimate === null } },
+      }));
+    const ranks = (result: { structuredContent?: unknown }) =>
+      (result.structuredContent as Ranked).rows.map((r) => [r.geography_geoid, r.rank]);
+
+    it.each([
+      [
+        'desc',
+        [
+          ['0404970', 1],
+          ['0400020', 2],
+          ['0400010', 3],
+          ['0499997', 4],
+          ['0499999', 5],
+        ],
+      ],
+      [
+        'asc',
+        [
+          ['0400020', 1],
+          ['0404970', 2],
+          ['0400010', 3],
+          ['0499997', 4],
+          ['0499999', 5],
+        ],
+      ],
+    ] as const)(
+      'ranks school district residual rows after every other row, withheld ones included, in %s order',
+      async (sort_dir, expected) => {
+        mockQueryData.mockResolvedValue(
+          rowsOf('B01003_001E', [
+            ['0499999', 5, 'Remainder of Arizona, Arizona', 2395227],
+            ['0404970', 5, 'Mesa Unified District, Arizona', 495306],
+            ['0499997', 5, 'School District Not Defined, Arizona', 69153],
+            ['0400010', 5, 'Withheld Unified District, Arizona', null],
+            ['0400020', 5, 'Small Unified District, Arizona', 10],
+          ]),
+        );
+        const result = await runToolContract(censusCompareGeographies, {
+          variables: ['B01003_001E'],
+          geography_level: 'school district (unified)',
+          within: '04',
+          sort_dir,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(ranks(result)).toEqual(expected);
+        const { notice } = result.structuredContent as Ranked;
+        expect(notice).toBe(
+          '2 of the 5 matched geographies are residual rows coded geography_fips "99997" or "99999", standing for the part of a state outside every school district (unified), whose people count toward the state, so they rank last in either sort direction, taking ranks 4–5 in GEOID order.',
+        );
+        expect(readNotice(result)).toBe(notice);
+        expect(textOf(result)).toContain('### 5. Remainder of Arizona, Arizona');
+      },
+    );
+
+    /**
+     * Most 2010–2019 ACS 5-year vintages name the tribal subdivision level "american indian tribal
+     * subdivision" and publish its residual rows there; these are acs/acs5 2019 rows.
+     */
+    it.each([
+      [
+        'desc',
+        [
+          ['5550640', 1],
+          ['1505262', 2],
+          ['1505050', 3],
+          ['0605999', 4],
+          ['2175999', 5],
+        ],
+      ],
+      [
+        'asc',
+        [
+          ['1505050', 1],
+          ['1505262', 2],
+          ['5550640', 3],
+          ['0605999', 4],
+          ['2175999', 5],
+        ],
+      ],
+    ] as const)(
+      'ranks tribal subdivision residual rows last under the level name earlier vintages use, in %s order',
+      async (sort_dir, expected) => {
+        mockQueryData.mockResolvedValue(
+          rowsOf('B01003_001E', [
+            ['2175999', 3, 'Remainder of Menominee Reservation; Menominee Reservation, WI', 2631],
+            [
+              '0605999',
+              3,
+              'Remainder of Cheyenne River Reservation; Cheyenne River Reservation and Off-Reservation Trust Land, SD',
+              0,
+            ],
+            ['1505262', 3, 'RU262; Hopi Reservation and Off-Reservation Trust Land, AZ', 5],
+            ['5550640', 3, 'Tulsa Non-Community; Cherokee OTSA, OK', 122119],
+            [
+              '1505050',
+              3,
+              'Blue Point District; Hopi Reservation and Off-Reservation Trust Land, AZ',
+              0,
+            ],
+          ]),
+        );
+        const result = await runToolContract(censusCompareGeographies, {
+          dataset: 'acs/acs5',
+          year: 2019,
+          variables: ['B01003_001E'],
+          geography_level: 'american indian tribal subdivision',
+          sort_dir,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(ranks(result)).toEqual(expected);
+        const { notice } = result.structuredContent as Ranked;
+        expect(notice).toBe(
+          '2 of the 5 matched geographies are residual rows coded geography_fips "999", standing for the part of an American Indian area outside every tribal subdivision, whose people count toward the American Indian area, so they rank last in either sort direction, taking ranks 4–5 in GEOID order.',
+        );
+        expect(readNotice(result)).toBe(notice);
+        expect(textOf(result)).toContain('### 5. Remainder of Menominee Reservation');
+      },
+    );
+
+    it('ranks voting districts named "Voting Districts not defined" last whatever their code, and a precinct coded 000000 as a precinct', async () => {
+      mockQueryData.mockResolvedValue(
+        rowsOf('P1_001N', [
+          ['26001ZZZZZZ', 6, 'Voting Districts Not Defined, Alcona County, Michigan', 0],
+          ['26003000000', 6, 'Voting Districts not defined, Alger County, Michigan', 5],
+          ['26005000000', 6, 'Precinct 0, Allegan County, Michigan', 7],
+          ['26007000001', 6, 'Alpena city precinct 1, Alpena County, Michigan', 0],
+          // dec/pl 2010 gives a whole-county row no code at all.
+          ['26009', 0, 'Voting Districts not defined, Antrim County, Michigan', 23431],
+        ]),
+      );
+      const result = await runToolContract(censusCompareGeographies, {
+        dataset: 'dec/pl',
+        year: 2020,
+        variables: ['P1_001N'],
+        geography_level: 'voting district',
+        within: '26',
+        within_county: '*',
+        sort_dir: 'desc',
+      });
+      expect(ranks(result)).toEqual([
+        ['26005000000', 1],
+        ['26007000001', 2],
+        ['26001ZZZZZZ', 3],
+        ['26003000000', 4],
+        ['26009', 5],
+      ]);
+      expect((result.structuredContent as Ranked).notice).toBe(
+        '3 of the 5 matched geographies are residual rows named "Voting Districts not defined", standing for the part of a county outside every voting district, whose people count toward the county, so they rank last in either sort direction, taking ranks 3–5 in GEOID order.',
+      );
+    });
+
+    it('ranks an ecnbasic county balance, and a whole-county economic place, after every real place', async () => {
+      mockQueryData.mockResolvedValue(
+        rowsOf('ESTAB', [
+          ['4820198201', 8, 'Balance of Harris County, Texas', 1765],
+          ['4800035000', 8, 'Houston city, Texas', 5000],
+          ['4830198301', 8, 'Loving County, Texas', 3],
+          ['4820112345', 8, 'Smalltown city, Texas', 1],
+        ]),
+      );
+      const result = await runToolContract(censusCompareGeographies, {
+        dataset: 'ecnbasic',
+        year: 2022,
+        variables: ['ESTAB'],
+        geography_level: 'economic place',
+        within: '48',
+        predicates: { NAICS2022: '44-45' },
+        sort_dir: 'asc',
+      });
+      expect(ranks(result)).toEqual([
+        ['4820112345', 1],
+        ['4800035000', 2],
+        ['4820198201', 3],
+        ['4830198301', 4],
+      ]);
+      expect((result.structuredContent as Ranked).notice).toBe(
+        '2 of the 4 matched geographies are residual rows coded with a place part of "98" plus the county code (geography_fips "20198201" is county 201\'s), standing for the part of a county outside every economic place, whose establishments count toward the county, so they rank last in either sort direction, taking ranks 3–4 in GEOID order.',
+      );
+    });
+
+    const places = (variable: string) =>
+      rowsOf(variable, [
+        ['3398005', 5, 'Balance of Cheshire County, New Hampshire', 1000],
+        ['3345140', 5, 'Manchester city, New Hampshire', 900],
+        ['3350260', 5, 'Nashua city, New Hampshire', 700],
+      ]);
+
+    it('ranks a place coded 98 outside ecnbasic as a place (characterization)', async () => {
+      mockQueryData.mockResolvedValue(places('B01003_001E'));
+      const acs = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'place',
+        within: '33',
+      });
+      expect(ranks(acs)).toEqual([
+        ['3398005', 1],
+        ['3345140', 2],
+        ['3350260', 3],
+      ]);
+      expect((acs.structuredContent as Ranked).notice).toBeUndefined();
+    });
+
+    it("ranks an ecnbasic 2017 place coded 98 plus a county as that county's balance", async () => {
+      mockQueryData.mockResolvedValue(places('ESTAB'));
+      const balance = await runToolContract(censusCompareGeographies, {
+        dataset: 'ecnbasic',
+        year: 2017,
+        variables: ['ESTAB'],
+        geography_level: 'place',
+        within: '33',
+        predicates: { NAICS2017: '44-45' },
+      });
+      expect(ranks(balance)).toEqual([
+        ['3345140', 1],
+        ['3350260', 2],
+        ['3398005', 3],
+      ]);
+      expect((balance.structuredContent as Ranked).notice).toBe(
+        '1 of the 3 matched geographies is a residual row coded with a place part of "98" plus the county code (geography_fips "98005" is county 005\'s), standing for the part of a county outside every place, whose establishments count toward the county, so it ranks last in either sort direction, at rank 3.',
+      );
+    });
+  });
+
   it('uses sort_by variable when provided', async () => {
     mockQueryData.mockResolvedValue([
       {
@@ -2336,5 +2624,147 @@ describe('censusCompareGeographies — declared contract text', () => {
     expect(censusCompareGeographies.enrichment?.notice.description).toContain(
       'for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes',
     );
+  });
+
+  it('declares variables_unavailable for every way the variables.json fetch fails', () => {
+    const entry = declared('variables_unavailable');
+
+    expect(entry?.when).toContain('variables.json');
+    expect(entry?.when).toContain('HTML');
+    expect(entry?.when).toContain('network error, timeout, or unreadable body');
+    expect(entry?.when).toContain('the shared 50-second upstream budget');
+  });
+
+  it('declares which upstream_error failures are not retryable', () => {
+    expect(declared('upstream_error')?.when).toContain(
+      'A request the Census API refused outright, rather than failing transiently, is marked not retryable, as is a ucgid response whose row echo cannot be read as a collection identifier.',
+    );
+  });
+
+  const properties = () =>
+    (
+      censusCompareGeographies.input.toJSONSchema() as {
+        properties: Record<string, { description?: string }>;
+      }
+    ).properties;
+
+  it('says blank geographies entries are ignored (#130)', () => {
+    expect(properties().geographies?.description).toContain(
+      'Blank entries are ignored, so a list of nothing but blanks compares every geography in scope, as an empty list does.',
+    );
+  });
+
+  /** Only "" is the literal alternative to each scope's pattern; spaces fail the pattern. */
+  it.each(['within', 'within_county'])(
+    'says %s treats an empty string, not any blank, as omitted',
+    (name) => {
+      const description = properties()[name]?.description ?? '';
+
+      expect(description).toContain('An empty string is treated as omitted.');
+      expect(description).not.toContain('Blank is treated as omitted.');
+      const input = { variables: ['B01003_001E'], geography_level: 'county' };
+      expect(censusCompareGeographies.input.safeParse({ ...input, [name]: '' }).success).toBe(true);
+      expect(censusCompareGeographies.input.safeParse({ ...input, [name]: ' ' }).success).toBe(
+        false,
+      );
+    },
+  );
+
+  it('says a blank geography_level is treated as omitted', () => {
+    expect(properties().geography_level?.description).toContain(
+      'A blank value, empty or spaces only, is treated as omitted.',
+    );
+  });
+});
+
+/**
+ * A blank geography_level names no level. Without ucgid it is no scope at all, refused before any
+ * request instead of reaching the geography check as a level named "".
+ */
+describe('censusCompareGeographies — a blank geography_level', () => {
+  const error = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { error: { data: { reason: string; scopes?: string[] } } }).error;
+
+  it.each(['', ' ', '\t'])(
+    'fails geography_level %j with geography_scope_required before any request',
+    async (geography_level) => {
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(error(result).data.reason).toBe('geography_scope_required');
+      expect(textOf(result)).toContain(
+        'Pass geography_level, or use ucgid as the geography scope.',
+      );
+      expect(mockCheckGeography).not.toHaveBeenCalled();
+      expect(mockCheckPredicates).not.toHaveBeenCalled();
+      expect(mockQueryData).not.toHaveBeenCalled();
+    },
+  );
+
+  describe('beside ucgid', () => {
+    const ucgid = 'pseudo(310M700US42660$0500000)';
+
+    beforeEach(async () => {
+      const { getCensusApiService } = await import('@/services/census-api/census-api-service.js');
+      vi.mocked(getCensusApiService).mockReturnValue({
+        queryData: mockQueryData,
+        checkGeography: mockCheckGeography,
+        fetchGeographyLevels: vi.fn(async () => [{ name: 'county', geoLevelDisplay: '050' }]),
+      } as never);
+      const { getVariableCacheService } = await import(
+        '@/services/variable-cache/variable-cache-service.js'
+      );
+      vi.mocked(getVariableCacheService).mockReturnValue({
+        lookupVariables: mockLookupVariables,
+        checkPredicates: mockCheckPredicates,
+        getRecordDimensions: mockGetRecordDimensions,
+        validateYear: mockValidateYear,
+        resolveSpellings: mockResolveSpellings,
+        describePuertoRicoCoverage: vi.fn(async () => ''),
+        supportsUcgid: vi.fn(async () => true),
+      } as never);
+    });
+
+    // Unchanged: the collection scope already read a blank level as omitted.
+    it.each(['', ' '])(
+      'ranks the collection beside geography_level %j',
+      async (geography_level) => {
+        mockQueryData.mockResolvedValue([
+          {
+            geographyName: 'King County, Washington',
+            geographyFips: '033',
+            geographyGeoid: '53033',
+            variables: { B01003_001E: { estimate: 9, suppressed: false } },
+          },
+        ]);
+
+        const result = await runToolContract(censusCompareGeographies, {
+          variables: ['B01003_001E'],
+          ucgid,
+          geography_level,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ ucgid, scopeCount: 1, totalCount: 1 });
+        expect(textOf(result)).toContain(ucgid);
+      },
+    );
+
+    it('still refuses a named level as a competing scope', async () => {
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        ucgid,
+        geography_level: 'county',
+      });
+
+      expect(error(result).data).toMatchObject({
+        reason: 'ucgid_scope_conflict',
+        scopes: ['geography_level'],
+      });
+      expect(mockQueryData).not.toHaveBeenCalled();
+    });
   });
 });

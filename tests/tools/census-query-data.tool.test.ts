@@ -1219,6 +1219,112 @@ describe('censusQueryData', () => {
   });
 
   /**
+   * #122, #123, and ecnbasic's county balances: residual rows are counted the way #119's
+   * placeholders are, in their own wording. Which levels, codes, and names are residual is tabled
+   * in remainder-rows.test.ts; these cases prove the query hands each row's name and the
+   * dataset to that table.
+   */
+  describe('residual rows (#122, #123)', () => {
+    const rowsOf = (variable: string, fixtures: readonly (readonly [string, number, string])[]) =>
+      fixtures.map(([geoid, fipsWidth, name]) => ({
+        geographyName: name,
+        geographyFips: geoid.slice(geoid.length - fipsWidth),
+        geographyGeoid: geoid,
+        variables: { [variable]: { estimate: 10, suppressed: false } },
+      }));
+    const noticeOf = (result: { structuredContent?: unknown }) =>
+      (result.structuredContent as { notice?: string }).notice;
+
+    it('counts school district residual rows over the matched set on every page, never as placeholders', async () => {
+      mockQueryData.mockResolvedValue(
+        rowsOf('B01003_001E', [
+          ['0400010', 5, 'Small Unified District, Arizona'],
+          ['0404970', 5, 'Mesa Unified District, Arizona'],
+          ['0420000', 5, 'Another Unified District, Arizona'],
+          ['0499997', 5, 'School District Not Defined, Arizona'],
+          ['0499999', 5, 'Remainder of Arizona, Arizona'],
+        ]),
+      );
+      const notice =
+        '2 of the 5 rows are residual rows coded geography_fips "99997" or "99999", standing for the part of a state outside every school district (unified), whose people count toward the state.';
+      for (const offset of [0, 2, 4]) {
+        const result = await runToolContract(censusQueryData, {
+          variables: ['B01003_001E'],
+          geography_level: 'school district (unified)',
+          geography_fips: '*',
+          parent_fips: '04',
+          limit: 2,
+          offset,
+        });
+        const data = result.structuredContent as { notice: string; totalCount: number };
+        expect(data.totalCount).toBe(5);
+        expect(data.notice).toContain(notice);
+        expect(data.notice).not.toContain('placeholder');
+        expect(readNotice(result)).toBe(data.notice);
+      }
+    });
+
+    it('names the voting districts named "Voting Districts not defined", whatever their code', async () => {
+      mockQueryData.mockResolvedValue(
+        rowsOf('P1_001N', [
+          ['26001ZZZZZZ', 6, 'Voting Districts Not Defined, Alcona County, Michigan'],
+          ['26003000010', 6, 'Munising city precinct 1, Alger County, Michigan'],
+          ['26005000000', 6, 'Voting Districts not defined, Allegan County, Michigan'],
+        ]),
+      );
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'dec/pl',
+        year: 2020,
+        variables: ['P1_001N'],
+        geography_level: 'voting district',
+        geography_fips: '*',
+        parent_fips: '26',
+        county_fips: '*',
+      });
+      expect(noticeOf(result)).toBe(
+        '2 of the 3 rows are residual rows named "Voting Districts not defined", standing for the part of a county outside every voting district, whose people count toward the county.',
+      );
+    });
+
+    const query = (dataset: string, year: number, level: string, variable: string) =>
+      runToolContract(censusQueryData, {
+        dataset,
+        year,
+        variables: [variable],
+        geography_level: level,
+        geography_fips: '*',
+        parent_fips: '33',
+      });
+    const places = (variable: string) =>
+      rowsOf(variable, [
+        ['3345140', 5, 'Manchester city, New Hampshire'],
+        ['3398005', 5, 'Balance of Cheshire County, New Hampshire'],
+      ]);
+
+    it('leaves a place coded 98 outside ecnbasic uncounted (characterization)', async () => {
+      mockQueryData.mockResolvedValue(places('B01003_001E'));
+      expect(noticeOf(await query('acs/acs5', 2024, 'place', 'B01003_001E'))).toBeUndefined();
+    });
+
+    it('counts ecnbasic county balances at economic place (2022) and at place (2017)', async () => {
+      mockQueryData.mockResolvedValue(
+        rowsOf('ESTAB', [
+          ['3300598005', 8, 'Balance of Cheshire County, New Hampshire'],
+          ['3301150260', 8, 'Nashua city, New Hampshire'],
+        ]),
+      );
+      expect(noticeOf(await query('ecnbasic', 2022, 'economic place', 'ESTAB'))).toBe(
+        '1 of the 2 rows is a residual row coded with a place part of "98" plus the county code (geography_fips "00598005" is county 005\'s), standing for the part of a county outside every economic place, whose establishments count toward the county.',
+      );
+
+      mockQueryData.mockResolvedValue(places('ESTAB'));
+      expect(noticeOf(await query('ecnbasic', 2017, 'place', 'ESTAB'))).toBe(
+        '1 of the 2 rows is a residual row coded with a place part of "98" plus the county code (geography_fips "98005" is county 005\'s), standing for the part of a county outside every place, whose establishments count toward the county.',
+      );
+    });
+  });
+
+  /**
    * The Census API matches FIPS literally, so `in=state:5` is a query that finds nothing while
    * `in=state:05` returns Arkansas. census_resolve_geography already pads the codes it hands
    * back; a caller who types the short form got a `no_data` blaming its geography codes.
@@ -2321,5 +2427,288 @@ describe('censusQueryData — a whole table through group (#88)', () => {
     });
     expect(error.message).toContain('50 variable codes requested beside table B01001');
     expect(mockQueryData).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * #130: a blank geography_fips member names no geography. The handler reads the value with its
+ * blank members dropped: nothing left is no scope at all, and what is left goes out without them.
+ */
+describe('censusQueryData — blank geography_fips members (#130)', () => {
+  const atStates = { variables: ['B01003_001E'], geography_level: 'state' };
+  const stateRow = (fips: string, name: string) => ({
+    geographyName: name,
+    geographyFips: fips,
+    geographyGeoid: fips,
+    variables: { B01003_001E: { estimate: 100, suppressed: false } },
+  });
+  const countyRow = (fips: string, name: string) => ({
+    geographyName: name,
+    geographyFips: fips,
+    geographyGeoid: `53${fips}`,
+    variables: { B01003_001E: { estimate: 100, suppressed: false } },
+  });
+  const error = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { error: { data: { reason: string; scopes?: string[] } } }).error;
+
+  it.each(['', ' ', ',', ' , ', ',,'])(
+    'fails geography_fips %j with geography_scope_required before any request',
+    async (geography_fips) => {
+      const result = await runToolContract(censusQueryData, { ...atStates, geography_fips });
+
+      expect(result.isError).toBe(true);
+      expect(error(result).data.reason).toBe('geography_scope_required');
+      expect(textOf(result)).toContain(
+        'Pass geography_level and geography_fips, or use ucgid as the geography scope.',
+      );
+      expect(mockCheckGeography).not.toHaveBeenCalled();
+      expect(mockCheckPredicates).not.toHaveBeenCalled();
+      expect(mockQueryData).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['06,,53', '06,53'],
+    [',06,53', '06,53'],
+    ['06,53,', '06,53'],
+    ['*,', '*'],
+  ])('sends geography_fips %j as %j', async (geography_fips, sent) => {
+    mockQueryData.mockResolvedValue([stateRow('06', 'California'), stateRow('53', 'Washington')]);
+
+    const result = await runToolContract(censusQueryData, { ...atStates, geography_fips });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockCheckGeography).toHaveBeenCalledWith(
+      expect.objectContaining({ geographyFips: sent }),
+      expect.anything(),
+    );
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ geographyFips: sent }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ totalCount: 2 });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('sends "033,,061" under parent_fips 53 as two counties', async () => {
+    mockQueryData.mockResolvedValue([
+      countyRow('033', 'King County, Washington'),
+      countyRow('061', 'Snohomish County, Washington'),
+    ]);
+
+    const result = await runToolContract(censusQueryData, {
+      ...atStates,
+      geography_level: 'county',
+      geography_fips: '033,,061',
+      parent_fips: '53',
+    });
+
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ geographyFips: '033,061', parentFips: '53' }),
+      expect.anything(),
+    );
+    expect(
+      (result.structuredContent as { rows: Array<{ geography_geoid: string }> }).rows.map(
+        (row) => row.geography_geoid,
+      ),
+    ).toEqual(['53033', '53061']);
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('counts only the codes written when naming one no row came back for', async () => {
+    mockQueryData.mockResolvedValue([stateRow('06', 'California')]);
+
+    const result = await runToolContract(censusQueryData, {
+      ...atStates,
+      geography_fips: '06,99,',
+    });
+    const notice = (result.structuredContent as { notice: string }).notice;
+
+    expect(notice).toContain('No row came back for 1 of the 2 geography_fips codes: 99.');
+    expect(readNotice(result)).toBe(notice);
+  });
+
+  it('reads one code beside a blank member as a single code, with no unmatched notice', async () => {
+    mockQueryData.mockResolvedValue([stateRow('06', 'California')]);
+
+    const result = await runToolContract(censusQueryData, { ...atStates, geography_fips: '06,' });
+
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ geographyFips: '06' }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(textOf(result)).not.toContain('geography_fips codes');
+  });
+
+  describe('beside ucgid', () => {
+    const ucgid = 'pseudo(310M700US42660$0500000)';
+    const collection = { variables: ['B01003_001E'], ucgid };
+    const mockSupportsUcgid = vi.fn(async () => true);
+    const mockFetchGeographyLevels = vi.fn(async () => [
+      { name: 'county', geoLevelDisplay: '050' },
+    ]);
+
+    beforeEach(async () => {
+      const { getCensusApiService } = await import('@/services/census-api/census-api-service.js');
+      vi.mocked(getCensusApiService).mockReturnValue({
+        queryData: mockQueryData,
+        checkGeography: mockCheckGeography,
+        fetchGeographyLevels: mockFetchGeographyLevels,
+      } as never);
+      const { getVariableCacheService } = await import(
+        '@/services/variable-cache/variable-cache-service.js'
+      );
+      vi.mocked(getVariableCacheService).mockReturnValue({
+        lookupVariables: mockLookupVariables,
+        checkPredicates: mockCheckPredicates,
+        getRecordDimensions: mockGetRecordDimensions,
+        validateYear: mockValidateYear,
+        resolveSpellings: mockResolveSpellings,
+        resolveGroup: mockResolveGroup,
+        describePuertoRicoCoverage: mockDescribePuertoRicoCoverage,
+        supportsUcgid: mockSupportsUcgid,
+      } as never);
+    });
+
+    // "" and " " were already read as omitted here; " , " and "," were a competing scope.
+    it.each(['', ' ', ' , ', ','])(
+      'reads geography_fips %j as omitted, so the collection is queried',
+      async (geography_fips) => {
+        mockQueryData.mockResolvedValue([
+          countyRow('033', 'King County, Washington'),
+          countyRow('053', 'Pierce County, Washington'),
+          countyRow('061', 'Snohomish County, Washington'),
+        ]);
+
+        const result = await runToolContract(censusQueryData, { ...collection, geography_fips });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockQueryData).toHaveBeenCalledWith(
+          expect.objectContaining({ ucgid, geographyLevel: 'county' }),
+          expect.anything(),
+        );
+        expect(result.structuredContent).toMatchObject({ ucgid, totalCount: 3 });
+        expect(textOf(result)).toContain(ucgid);
+      },
+    );
+
+    it('still refuses a code beside the blank members as a competing scope', async () => {
+      const result = await runToolContract(censusQueryData, {
+        ...collection,
+        geography_fips: ',033,',
+      });
+
+      expect(error(result).data).toMatchObject({
+        reason: 'ucgid_scope_conflict',
+        scopes: ['geography_fips'],
+      });
+      expect(mockQueryData).not.toHaveBeenCalled();
+    });
+
+    // Unchanged: the collection scope already read a blank level as omitted.
+    it.each(['', ' '])(
+      'queries the collection beside geography_level %j',
+      async (geography_level) => {
+        mockQueryData.mockResolvedValue([countyRow('033', 'King County, Washington')]);
+
+        const result = await runToolContract(censusQueryData, { ...collection, geography_level });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ ucgid, totalCount: 1 });
+      },
+    );
+
+    it('still refuses a named level as a competing scope', async () => {
+      const result = await runToolContract(censusQueryData, {
+        ...collection,
+        geography_level: 'county',
+      });
+
+      expect(error(result).data).toMatchObject({
+        reason: 'ucgid_scope_conflict',
+        scopes: ['geography_level'],
+      });
+      expect(mockQueryData).not.toHaveBeenCalled();
+    });
+  });
+});
+
+/**
+ * A blank geography_level names no level. Without ucgid it is no scope at all, refused before any
+ * request instead of reaching the geography check as a level named "".
+ */
+describe('censusQueryData — a blank geography_level', () => {
+  it.each(['', ' ', '\t'])(
+    'fails geography_level %j with geography_scope_required before any request',
+    async (geography_level) => {
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        geography_level,
+        geography_fips: '06',
+      });
+      const error = (result.structuredContent as { error: { data: { reason: string } } }).error;
+
+      expect(result.isError).toBe(true);
+      expect(error.data.reason).toBe('geography_scope_required');
+      expect(textOf(result)).toContain(
+        'Pass geography_level and geography_fips, or use ucgid as the geography scope.',
+      );
+      expect(mockCheckGeography).not.toHaveBeenCalled();
+      expect(mockCheckPredicates).not.toHaveBeenCalled();
+      expect(mockQueryData).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('censusQueryData — declared input and contract text', () => {
+  const properties = () =>
+    (
+      censusQueryData.input.toJSONSchema() as {
+        properties: Record<string, { description?: string }>;
+      }
+    ).properties;
+
+  it('says blank geography_fips codes are ignored (#130)', () => {
+    expect(properties().geography_fips?.description).toContain(
+      'Blank codes — the empty one a stray comma leaves, or one of spaces — are ignored',
+    );
+  });
+
+  it('says a blank geography_level is treated as omitted', () => {
+    expect(properties().geography_level?.description).toContain(
+      'A blank value, empty or spaces only, is treated as omitted.',
+    );
+  });
+
+  /** Only "" is the literal alternative to each scope's pattern; spaces fail the pattern. */
+  it.each(['parent_fips', 'county_fips', 'tract_fips'])(
+    'says %s treats an empty string, not any blank, as omitted',
+    (name) => {
+      const description = properties()[name]?.description ?? '';
+
+      expect(description).toContain('An empty string is treated as omitted.');
+      expect(description).not.toContain('Blank is treated as omitted.');
+      const input = { variables: ['B01003_001E'], geography_level: 'block group' };
+      expect(censusQueryData.input.safeParse({ ...input, [name]: '' }).success).toBe(true);
+      expect(censusQueryData.input.safeParse({ ...input, [name]: ' ' }).success).toBe(false);
+    },
+  );
+
+  it('declares variables_unavailable for every way the variables.json fetch fails', () => {
+    const entry = censusQueryData.errors?.find((e) => e.reason === 'variables_unavailable');
+
+    expect(entry?.when).toContain('variables.json');
+    expect(entry?.when).toContain('HTML');
+    expect(entry?.when).toContain('network error, timeout, or unreadable body');
+    expect(entry?.when).toContain('the shared 50-second upstream budget');
+  });
+
+  it('declares which upstream_error failures are not retryable', () => {
+    const entry = censusQueryData.errors?.find((e) => e.reason === 'upstream_error');
+
+    expect(entry?.when).toContain(
+      'A request the Census API refused outright, rather than failing transiently, is marked not retryable, as is a ucgid response whose row echo cannot be read as a collection identifier.',
+    );
   });
 });

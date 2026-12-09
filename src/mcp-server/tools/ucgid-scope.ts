@@ -23,7 +23,7 @@ export const ucgidScopeErrors = [
   {
     reason: 'ucgid_scope_conflict',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'ucgid is combined with a standard geography scope input.',
+    when: 'ucgid is combined with a nonblank standard geography scope input.',
     recovery:
       'Pass ucgid by itself as the geography scope, or remove it and use the standard geography inputs.',
     thrownBy: 'service',

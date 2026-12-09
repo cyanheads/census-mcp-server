@@ -17,13 +17,14 @@ import {
   type GeoidMember,
   type GeoidReading,
   geoidLayout,
+  listedGeographyFips,
   readGeoids,
   shortGeoidWidth,
   type Vintage,
 } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
-import { describePlaceholderRows } from '@/mcp-server/tools/placeholder-geographies.js';
 import { queryPredicateSchema } from '@/mcp-server/tools/query-predicate-schema.js';
+import { describeRemainderRows } from '@/mcp-server/tools/remainder-rows.js';
 import { explainTerritoryMisses, statesNamedBy } from '@/mcp-server/tools/territory-coverage.js';
 import {
   emptyUcgidHint,
@@ -269,6 +270,8 @@ function describeGeoidDisagreements(
  * Name the codes of a comma-separated `geography_fips` that no row came back for. The Census API
  * drops a code it publishes nothing for — a wrong width ("6" for "06"), an unknown code, or a group
  * held in a sibling table — and answers with the rest, so without this the result reads as complete.
+ * A list is the reading's distinct members, blank ones already dropped, so one code beside a stray
+ * comma is no list and a blank one is never named or counted.
  * Judged against every row the query matched, not the page: each member is matched as it was sent
  * (a GEOID as its level code) and quoted as the caller wrote it, trimmed as the API trims it. A
  * GEOID sent as written because it names another parent is named with the code and parent to send.
@@ -282,14 +285,13 @@ function describeGeoidDisagreements(
  * as the more specific cause, and the width guidance follows it.
  */
 function describeUnmatchedCodes(
-  geographyFips: string,
   level: string,
   reading: GeoidReading,
   rows: CensusDataRow[],
   vintage: Vintage,
   causeOf: (unmatched: readonly string[]) => string | undefined,
 ): { text: string; explained: boolean } | undefined {
-  if (!geographyFips.includes(',')) return;
+  if (reading.members.length < 2) return;
   const returned = new Set(rows.map((row) => row.geographyFips));
   const unmatched = reading.members.filter((member) => !returned.has(member.sent));
   if (unmatched.length === 0) return;
@@ -339,13 +341,13 @@ export const censusQueryData = tool('census_query_data', {
       .string()
       .optional()
       .describe(
-        'Level of the target geography (e.g., "county", "tract", "state", "zip code tabulation area"). Required with geography_fips for standard scopes; omit for ucgid. Use census_list_geographies to see valid values for the dataset.',
+        'Level of the target geography (e.g., "county", "tract", "state", "zip code tabulation area"). Required with geography_fips for standard scopes; omit for ucgid. A blank value, empty or spaces only, is treated as omitted. Use census_list_geographies to see valid values for the dataset.',
       ),
     geography_fips: z
       .string()
       .optional()
       .describe(
-        `FIPS code for the target geography (e.g., "033" for a county, "*" for every geography at the level within the parent, returned up to limit rows per call and paged with offset). Use census_resolve_geography to obtain this value — it is returned as fips_summary. The Census API matches this literally and its width follows geography_level, so it is passed through unpadded: a county is 3 digits ("051", not "51") and a tract is 6, except that dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on dec/pl 2000 such a 6-digit code is sent in that form and the notice says so. parent_fips and county_fips are zero-padded for you; this one is not. A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (${LIST.format(GEOID_LEVELS)}): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen. On dec/pl 2000, legacy GEOIDs carrying a 4-digit tract still work. The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row. Several codes at the same level can be joined with commas — "06,53" for two states, or "033,061" with parent_fips "53" for two counties — each at the level's width, none of them "*", and with the parents a single code needs. Spaces around a code are ignored and a repeated code returns one row. Rows come back in GEOID order, not list order, paged by limit and offset with totalCount, and the notice names each code no row came back for. On dec/ddhca and dec/ddhcb tables that split the population groups between them, a code whose group is published in a sibling table there has no row, and the notice names the tables to look in.`,
+        `FIPS code for the target geography (e.g., "033" for a county, "*" for every geography at the level within the parent, returned up to limit rows per call and paged with offset). Use census_resolve_geography to obtain this value — it is returned as fips_summary. The Census API matches this literally and its width follows geography_level, so it is passed through unpadded: a county is 3 digits ("051", not "51") and a tract is 6, except that dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on dec/pl 2000 such a 6-digit code is sent in that form and the notice says so. parent_fips and county_fips are zero-padded for you; this one is not. A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (${LIST.format(GEOID_LEVELS)}): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen. On dec/pl 2000, legacy GEOIDs carrying a 4-digit tract still work. The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row. Several codes at the same level can be joined with commas — "06,53" for two states, or "033,061" with parent_fips "53" for two counties — each at the level's width, none of them "*", and with the parents a single code needs. Spaces around a code are ignored and a repeated code returns one row. Blank codes — the empty one a stray comma leaves, or one of spaces — are ignored, so a value holding no code at all counts as omitted. Rows come back in GEOID order, not list order, paged by limit and offset with totalCount, and the notice names each code no row came back for. On dec/ddhca and dec/ddhcb tables that split the population groups between them, a code whose group is published in a sibling table there has no row, and the notice names the tables to look in.`,
       ),
     parent_fips: z
       .union([
@@ -360,7 +362,7 @@ export const censusQueryData = tool('census_query_data', {
       ])
       .optional()
       .describe(
-        'State FIPS code when querying sub-state levels (e.g., "53" for Washington). Required for county, tract, and block-group queries, unless every geography_fips code is a full GEOID naming the same state. census_resolve_geography returns this as state_fips. With geography_fips "*", pass "*" to span every state on levels such as county and place; tract, block group, and county subdivision need one state. Blank is treated as omitted.',
+        'State FIPS code when querying sub-state levels (e.g., "53" for Washington). Required for county, tract, and block-group queries, unless every geography_fips code is a full GEOID naming the same state. census_resolve_geography returns this as state_fips. With geography_fips "*", pass "*" to span every state on levels such as county and place; tract, block group, and county subdivision need one state. An empty string is treated as omitted.',
       ),
     county_fips: z
       .union([
@@ -372,7 +374,7 @@ export const censusQueryData = tool('census_query_data', {
       ])
       .optional()
       .describe(
-        'County FIPS code when querying tracts or block groups within a specific county (e.g., "033" for King County within WA). Required for tract and block-group queries scoped to a county — use alongside parent_fips (state) — unless every geography_fips code is a full GEOID naming the same county. census_resolve_geography returns this as county_fips. With geography_fips "*", pass "*" to span every county in the state; "*" works on the levels whose hierarchy lets it stand in for the county, such as tract and block group, and never under a tract_fips. Blank is treated as omitted.',
+        'County FIPS code when querying tracts or block groups within a specific county (e.g., "033" for King County within WA). Required for tract and block-group queries scoped to a county — use alongside parent_fips (state) — unless every geography_fips code is a full GEOID naming the same county. census_resolve_geography returns this as county_fips. With geography_fips "*", pass "*" to span every county in the state; "*" works on the levels whose hierarchy lets it stand in for the county, such as tract and block group, and never under a tract_fips. An empty string is treated as omitted.',
       ),
     tract_fips: z
       .union([
@@ -404,7 +406,7 @@ export const censusQueryData = tool('census_query_data', {
       .optional()
       .meta({
         get description() {
-          return `Census tract code scoping the query to one tract (e.g., "007101" for Census Tract 71.01), for the levels that sit within a tract — block group on acs/acs5, block group and block on dec/pl. census_resolve_geography returns it as tract_fips, and for a street address also returns the block_group_fips to pass as geography_fips. A tract code is unique only within its county, so it needs parent_fips and a concrete county_fips. ${tractFipsDescription()} dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits, so there such a code is sent in that form ("007100" as "0071") and the notice says so. A full block group or block GEOID in geography_fips carries its tract, so it can stand in for this. A level that does not sit within a tract rejects it. Blank is treated as omitted.`;
+          return `Census tract code scoping the query to one tract (e.g., "007101" for Census Tract 71.01), for the levels that sit within a tract — block group on acs/acs5, block group and block on dec/pl. census_resolve_geography returns it as tract_fips, and for a street address also returns the block_group_fips to pass as geography_fips. A tract code is unique only within its county, so it needs parent_fips and a concrete county_fips. ${tractFipsDescription()} dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits, so there such a code is sent in that form ("007100" as "0071") and the notice says so. A full block group or block GEOID in geography_fips carries its tract, so it can stand in for this. A level that does not sit within a tract rejects it. An empty string is treated as omitted.`;
         },
       }),
     predicates: queryPredicateSchema(
@@ -513,7 +515,7 @@ export const censusQueryData = tool('census_query_data', {
       .string()
       .optional()
       .describe(
-        'Warning that the dataset declares filter dimensions the query left unset, naming each one alongside the label of the default the Census API applied to it. That default is an all-categories total on some dimensions and one ordinary category on others, so the label is what says which. Also carries the warning that a geography came back on more than one row, naming the column that separates the records and the values it took; each 6-digit tract code, alone or inside a GEOID, sent as its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way; the codes of a comma-separated geography_fips that no row came back for, quoted as written and, for a GEOID naming a parent other than the one given, with the code and parent to send instead, with applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes, and, for a list of states, a code the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp) named with the datasets that publish values for it in place of the width and ACS coverage guidance, which stay for any other code; each listed predicate value no row of the whole result came back for, with the NAICS sector range it sits in or a check that the value exists and is published at the level and alongside the other predicates; how many rows are placeholders (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), each the part of a county or state outside every geography at the level; a requested code or table in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, that reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it; a limit above 500 served at 500, and the range of rows returned when offset or limit left some out, with the offset of the next page; the sibling tables a missing group, geography, or value may sit in, on dec/ddhca and dec/ddhcb tables that split the population groups between them; and any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0.',
+        'Warning that the dataset declares filter dimensions the query left unset, naming each one alongside the label of the default the Census API applied to it. That default is an all-categories total on some dimensions and one ordinary category on others, so the label is what says which. Also carries the warning that a geography came back on more than one row, naming the column that separates the records and the values it took; each 6-digit tract code, alone or inside a GEOID, sent as its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way; the codes of a comma-separated geography_fips that no row came back for, quoted as written and, for a GEOID naming a parent other than the one given, with the code and parent to send instead, with applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes, and, for a list of states, a code the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp) named with the datasets that publish values for it in place of the width and ACS coverage guidance, which stay for any other code; each listed predicate value no row of the whole result came back for, with the NAICS sector range it sits in or a check that the value exists and is published at the level and alongside the other predicates; how many rows are remainder rows, each the part of a parent outside every geography at the level, with the codes they carry: placeholders, which stand for no geography of the level (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), or residual rows, whose people count toward the parent ("99999" at each school district level and "99997" and "99998" at school district (unified), the part of a state; "999" at tribal subdivision/remainder or american indian tribal subdivision (that level\'s name on most 2010–2019 ACS 5-year vintages), the part of an American Indian area; a voting district named "Voting Districts not defined", whatever its code, the part of a county, which the notice names in place of a code; and on ecnbasic an economic place, or a 2017 or 2012 place, whose place code is "98" plus its county\'s code, the county\'s balance, whose establishments count toward the county); a requested code or table in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, that reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it; a limit above 500 served at 500, and the range of rows returned when offset or limit left some out, with the offset of the next page; the sibling tables a missing group, geography, or value may sit in, on dec/ddhca and dec/ddhcb tables that split the population groups between them; and any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0.',
       ),
   },
   // The notice quotes geography_fips codes and the labels of applied defaults.
@@ -561,7 +563,7 @@ export const censusQueryData = tool('census_query_data', {
     {
       reason: 'variables_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The variable metadata endpoint returned an unparseable response for this dataset and year.',
+      when: "The dataset's variables.json for this year, which the query is checked against, came back as HTML or could not be parsed, still failed in transport (a network error, timeout, or unreadable body) once its retries were spent, or could not be fetched within what was left of the shared 50-second upstream budget.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -632,7 +634,7 @@ export const censusQueryData = tool('census_query_data', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "Census API returned an error, was unreachable, or exceeded the shared 50-second upstream budget or the data request's 40-second ceiling within it.",
+      when: "Census API returned an error, was unreachable, or exceeded the shared 50-second upstream budget or the data request's 40-second ceiling within it. A request the Census API refused outright, rather than failing transiently, is marked not retryable, as is a ucgid response whose row echo cannot be read as a collection identifier.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -697,9 +699,16 @@ export const censusQueryData = tool('census_query_data', {
     // The Census API matches a level name regardless of case and surrounding space, so every check
     // and request below works on the name as geography.json writes it.
     const { ucgid } = input;
+    // A blank geography_fips member names no geography and is dropped, so a value holding no code
+    // is no scope at all: missing on its own, and no competing scope beside ucgid. A blank
+    // geography_level names no level the same way; resolveUcgidLevel already reads it as omitted.
+    const geographyFipsInput =
+      input.geography_fips !== undefined && listedGeographyFips(input.geography_fips).length > 0
+        ? input.geography_fips
+        : undefined;
     if (
       ucgid === undefined &&
-      (input.geography_level === undefined || input.geography_fips === undefined)
+      (!input.geography_level?.trim() || geographyFipsInput === undefined)
     ) {
       throw ctx.fail('geography_scope_required', 'The request is missing its geography scope.');
     }
@@ -717,7 +726,7 @@ export const censusQueryData = tool('census_query_data', {
             ucgid,
             {
               geography_level: input.geography_level,
-              geography_fips: input.geography_fips,
+              geography_fips: geographyFipsInput,
               parent_fips: input.parent_fips,
               county_fips: input.county_fips,
               tract_fips: input.tract_fips,
@@ -744,7 +753,7 @@ export const censusQueryData = tool('census_query_data', {
     // tract code goes out in the form the vintage lists it, which on dec/pl 2000 can be 4 digits.
     const reading = readGeoids(
       level,
-      input.geography_fips ?? '*',
+      geographyFipsInput ?? '*',
       {
         // Both parents have a fixed width, so padding is unambiguous; census_resolve_geography
         // already pads the codes it hands back. `*` is a scope rather than a code and passes
@@ -1161,7 +1170,6 @@ export const censusQueryData = tool('census_query_data', {
     // A list code the Census publishes nothing for is dropped from the rows without an error. Named
     // ahead of the table guidance, which says where such a code's group may sit instead.
     const unmatchedCodes = describeUnmatchedCodes(
-      input.geography_fips ?? '*',
       level,
       reading,
       rows,
@@ -1189,8 +1197,8 @@ export const censusQueryData = tool('census_query_data', {
       const unmatchedValues = describeUnmatchedPredicateValues(predicates, observed, dataset, year);
       if (unmatchedValues) notices.push(unmatchedValues);
     }
-    const placeholders = describePlaceholderRows(level, rows);
-    if (placeholders) notices.push(placeholders);
+    const remainderRows = describeRemainderRows({ dataset, level }, rows);
+    if (remainderRows) notices.push(remainderRows);
     // A table can publish some of the requested geographies or POPGROUP groups and omit the rest.
     // Codes from several tables can also read null, with nothing in the rows to say so.
     const popgroups = predicates.POPGROUP;

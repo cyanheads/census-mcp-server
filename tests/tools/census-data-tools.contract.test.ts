@@ -1744,6 +1744,61 @@ describe('an unknown variable code is variable_not_found, and case is normalized
   });
 });
 
+/** A plain-text upstream answer at a status, as the Census API sends its one-line rejections. */
+const plainStatus = (status: number, body: string) =>
+  new Response(body, { status, headers: { 'content-type': 'text/plain' } });
+
+/**
+ * #128: the contracts declare upstream_error retryable, so a refusal that set no verdict of its own
+ * reached the caller as retryable under a hint saying not to retry. The status table lives at the
+ * translation's own seam (tests/services/census-api/errors.test.ts); this pins one status on each
+ * side through a tool's wire. The 400 names a column the server added rather than one the caller
+ * sent, so it stays upstream_error rather than variable_not_found.
+ */
+describe('an upstream_error says whether a retry can succeed, on both surfaces (#128)', () => {
+  it.each([
+    [
+      "a 400 naming a column the caller did not send (error: unknown variable 'NAME')",
+      () => plainStatus(400, "error: unknown variable 'NAME'"),
+      false,
+      'Change the query — the Census API rejected it rather than failing transiently, so retrying it unchanged returns the same status.',
+      1,
+    ],
+    [
+      'a 503 that persists',
+      () => plainStatus(503, 'Service Unavailable'),
+      true,
+      'Retry the request; if it persists, the Census API is temporarily unavailable for this dataset and year.',
+      4,
+    ],
+  ])('census_query_data: %s', async (_label, respond, retryable, hint, requests) => {
+    serveMetadata('acs/acs5', 2024, acsVariables);
+    serveData('acs/acs5', 2024, respond);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const pending = runToolContract(censusQueryData, {
+        variables: ['B19013_001E'],
+        geography_level: 'state',
+        geography_fips: '53',
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const result = await pending;
+
+      const error = errorOf(result);
+      expect(error.data).toMatchObject({ reason: 'upstream_error', retryable, recovery: { hint } });
+      const text = textOf(result);
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text).toContain(
+        `(reason upstream_error · ${retryable ? 'retryable' : 'not retryable'})`,
+      );
+      expect(dataCalls('acs/acs5', 2024)).toHaveLength(requests);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // #59 — the comparison profiles' mixed-case significance columns
 // ---------------------------------------------------------------------------------------------
@@ -5044,7 +5099,11 @@ describe('census_list_geographies and the data tools give one level count per da
     },
   );
 
-  it('census_list_geographies names the years a dataset serves when geography.json 404s for one it does not', async () => {
+  /**
+   * #129: the year is checked against the catalog before the request, as every other dataset+year
+   * tool checks it. The 404 stays routed so a request that did go out would be answered and seen.
+   */
+  it('census_list_geographies names the years a dataset serves without requesting geography.json for one it does not', async () => {
     routes.push({
       match: (u) => u.pathname === '/data/1999/acs/acs5/geography.json',
       respond: () => new Response('Not Found', { status: 404 }),
@@ -5068,6 +5127,7 @@ describe('census_list_geographies and the data tools give one level count per da
     const text = textOf(result);
     expect(text).toContain('Error: acs/acs5 cannot be queried for 1999.');
     expect(text).toContain('Recovery: Retry with a year this dataset serves: 2009-2024.');
+    expect(calls.filter((u) => u.pathname.endsWith('/geography.json'))).toEqual([]);
   });
 });
 
@@ -6128,6 +6188,16 @@ describe('no error repeats itself between its message and its recovery hint (#62
     },
     {
       tool: tool('census_get_variable'),
+      reason: 'variables_unavailable',
+      label: 'an attribute record the Census API refuses',
+      input: { variables: ['B19013_001EA'] },
+      serve: () => {
+        override('/data/2024/acs/acs5/variables/B19013_001EA.json', () => plain(404, 'Not Found'));
+        serveAcs();
+      },
+    },
+    {
+      tool: tool('census_get_variable'),
       reason: 'upstream_error',
       label: 'variables.json failing with a 503',
       input: { variables: ['B19013_001E'] },
@@ -6154,7 +6224,6 @@ describe('no error repeats itself between its message and its recovery hint (#62
       reason: 'year_not_available',
       label: 'a year acs/acs5 does not serve',
       input: { dataset: 'acs/acs5', year: 1999 },
-      serve: () => override('/data/1999/acs/acs5/geography.json', () => plain(404, 'Not Found')),
     },
     {
       tool: tool('census_list_geographies'),
@@ -6256,6 +6325,16 @@ describe('no error repeats itself between its message and its recovery hint (#62
         serveData('cbp', 2023, () => HANG);
       },
       backoff: true,
+    },
+    {
+      tool: tool('census_list_predicate_values'),
+      reason: 'upstream_error',
+      label: 'an explicit level on a listed year whose geography.json answers 404',
+      input: { dataset: 'cbp', predicate: 'EMPSZES', geography_level: 'county' },
+      serve: () => {
+        override('/data/2023/cbp/geography.json', () => plain(404, 'Not Found'));
+        serveCbp();
+      },
     },
     {
       tool: tool('census_list_predicate_values'),

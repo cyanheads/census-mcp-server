@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 12:46:00
+Generated on: 2026-12-09 13:03:27
 
 ```text
 census-mcp-server/
@@ -172,8 +172,8 @@ census-mcp-server/
 │   │       ├── count-limit.ts
 │   │       ├── geoid-layout.ts
 │   │       ├── notice-trailer.ts
-│   │       ├── placeholder-geographies.ts
 │   │       ├── query-predicate-schema.ts
+│   │       ├── remainder-rows.ts
 │   │       ├── territory-coverage.ts
 │   │       ├── ucgid-scope.ts
 │   │       └── variable-entry.ts
@@ -205,7 +205,8 @@ census-mcp-server/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
 │   │   ├── census-api/
-│   │   │   └── census-api-service.test.ts
+│   │   │   ├── census-api-service.test.ts
+│   │   │   └── errors.test.ts
 │   │   ├── geography/
 │   │   │   └── geography-service.test.ts
 │   │   └── variable-cache/
@@ -225,8 +226,8 @@ census-mcp-server/
 │   │   ├── count-limit.test.ts
 │   │   ├── geoid-layout.test.ts
 │   │   ├── notice-trailer.test.ts
-│   │   ├── placeholder-geographies.test.ts
 │   │   ├── query-predicate-schema.test.ts
+│   │   ├── remainder-rows.test.ts
 │   │   ├── territory-coverage.test.ts
 │   │   ├── tool-input-contract.test.ts
 │   │   └── variable-entry.test.ts

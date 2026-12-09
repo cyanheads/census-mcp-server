@@ -4,7 +4,7 @@ description: "Census Bureau data through the census_* tools: choose the dataset 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
@@ -49,7 +49,7 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 
 **Puerto Rico has its own tables.** An ACS table ID ending in PR (B05012PR) covers Puerto Rico only and reads null everywhere else; its national twin, the same ID without PR, reads null in Puerto Rico. The notice states which and names the twin. Take the twin's code only when the notice names it, since the labels must be identical; line numbers do not always match. Otherwise run the census_search_variables call the notice gives, with its dataset, year, and limit, and pick the counterpart by label. A null on a row the table does cover (a national table on a Washington row) is filtered or unpublished there, not the wrong table, and gets no such notice.
 
-**Placeholder rows rank last, but stay out of totals.** Some levels carry a row for the part of a parent outside every geography at the level: county subdivision 00000, congressional district ZZ, state legislative district ZZZ. census_compare_geographies ranks them after every other row in either direction, and both data tools' notices count them, so do not drop them by hand to rank; leave them out of any sum or average over the rows. They share no name and do not all hold 0 people: Menominee County, Michigan's county subdivision placeholder holds 3 people on dec/pl 2020, and Michigan's hold Great Lakes water on geoinfo. The tools do not mark placeholders at voting district or school district levels; check those listings by name.
+**Remainder rows rank last; count them toward a parent's total, not per-geography statistics.** Some levels carry a row for the part of a parent outside every geography at the level. Placeholders stand for no geography of the level: county subdivision 00000, congressional district ZZ, state legislative district ZZZ. Residual rows hold real counts: school district 99999 (and 99997 or 99998 at school district (unified)), tribal subdivision 999 (at geography_level tribal subdivision/remainder, or american indian tribal subdivision on most 2010–2019 ACS 5-year vintages), any voting district named "Voting Districts not defined" whatever its code, and on ecnbasic a county's balance, whose place code is 98 plus the county's code. census_compare_geographies ranks remainder rows after every other row in either direction, keeping their values, and both data tools' notices count them, so do not drop them by hand to rank. Leave placeholders out of any sum or average over the rows; count residual rows toward a state, county, or American Indian area total, but not toward per-district statistics. Placeholders share no name and do not all hold 0 people: Menominee County, Michigan's county subdivision placeholder holds 3 people on dec/pl 2020, and Michigan's hold Great Lakes water on geoinfo.
 
 ## Workflows
 
@@ -69,7 +69,7 @@ A street address already returns its districts, ZCTA, and metro/micro area from 
 2. Call census_query_data at that level with geography_fips `"*"`, requesting `GEO_ID`, and supply the parents the level still requires. With `"*"` some levels need fewer parents than a single code does: on the 2020 decennial files county subdivision needs only the state, and the national American Indian area/Alaska Native area/Hawaiian home land level needs none. When following up with a concrete code, replace wildcard parents with the row's concrete parent codes.
 3. Pick the row by its geography name, then carry its code and the same parents into the real query, or pass its GEOID (geography_geoid) to census_compare_geographies. census_query_data reads GEOIDs for congressional districts, all three school district levels, and both state legislative chambers, a district code with letters included ("0200B", "50A-1").
 
-Towns in the states above are county subdivisions ("Brookline town, Norfolk County, Massachusetts"), not places. To rank every town in a state, call census_compare_geographies at county subdivision within the state; its placeholder rows rank last.
+Towns in the states above are county subdivisions ("Brookline town, Norfolk County, Massachusetts"), not places. To rank every town in a state, call census_compare_geographies at county subdivision within the state; its remainder rows rank last.
 
 ### Intersecting geographies
 

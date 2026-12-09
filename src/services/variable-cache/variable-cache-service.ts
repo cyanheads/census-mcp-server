@@ -7,7 +7,11 @@
  */
 
 import { McpError, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
+import {
+  defaultIsTransient,
+  fetchWithTimeout,
+  type RequestContext,
+} from '@cyanheads/mcp-ts-core/utils';
 import { getDiscoveryConfig } from '@/config/server-config.js';
 import { geoidLayout } from '@/mcp-server/tools/geoid-layout.js';
 import type { WildcardColumn } from '@/services/census-api/census-api-service.js';
@@ -207,7 +211,27 @@ function publishesMarginsOfError(dataset: string): boolean {
  * component and defaults to the whole geography, and every Census dataset declares it — listing
  * it beside real filter dimensions like `NAICS2017` would bury the ones that change the answer.
  */
-export const NON_FILTERING_PREDICATES = new Set(['GEOCOMP']);
+const NON_FILTERING_PREDICATES = new Set(['GEOCOMP']);
+
+/**
+ * A filter dimension: a variable the dataset marks required — the Census API applies its own
+ * default to it when a query omits it — other than one that carries no subject-matter choice.
+ */
+export function isFilterDimension(variable: CensusVariable): boolean {
+  return variable.required === true && !NON_FILTERING_PREDICATES.has(variable.code);
+}
+
+/**
+ * A record dimension: a variable the dataset does not mark required that carries its own label
+ * column (see `RecordDimension`). The one rule `getRecordDimensions` and
+ * census_list_predicate_values both read, so the codes the tool enumerates are the ones the data
+ * tools name as separating records.
+ */
+export function isRecordDimension(
+  variable: CensusVariable,
+): variable is CensusVariable & { labelAttribute: string } {
+  return variable.required !== true && variable.labelAttribute !== undefined;
+}
 
 /** Filter dimensions carrying an industry classification, under any NAICS revision's name. */
 export const NAICS_DIMENSION = /^NAICS\d{4}$/;
@@ -1389,7 +1413,7 @@ export class VariableCacheService {
     const filterDimensions: string[] = [];
     const unset: UnsetPredicate[] = [];
     for (const variable of variables.values()) {
-      if (!variable.required || NON_FILTERING_PREDICATES.has(variable.code)) continue;
+      if (!isFilterDimension(variable)) continue;
       filterDimensions.push(variable.code);
       if (!supplied.has(variable.code)) {
         unset.push({
@@ -1449,7 +1473,7 @@ export class VariableCacheService {
   ): Promise<CensusVariable[]> {
     const variables = await this.getVariables(dataset, year, ctx);
     return [...variables.values()]
-      .filter((v) => v.required && !NON_FILTERING_PREDICATES.has(v.code))
+      .filter(isFilterDimension)
       .sort((a, b) => a.code.localeCompare(b.code));
   }
 
@@ -1465,8 +1489,8 @@ export class VariableCacheService {
   ): Promise<RecordDimension[]> {
     const variables = await this.getVariables(dataset, year, ctx);
     return [...variables.values()]
-      .filter((v) => !v.required && v.labelAttribute)
-      .map((v) => ({ code: v.code, label: v.label, labelAttribute: v.labelAttribute as string }))
+      .filter(isRecordDimension)
+      .map((v) => ({ code: v.code, label: v.label, labelAttribute: v.labelAttribute }))
       .sort((a, b) => a.code.localeCompare(b.code));
   }
 
@@ -1512,8 +1536,11 @@ export class VariableCacheService {
 
   /**
    * Validate that a dataset serves the requested vintage, before a query spends a round trip on
-   * a path the Census API answers with a 404 and an HTML error page. Every data and discovery
-   * path runs through the variable cache, so this is the one place the check has to sit.
+   * a path the Census API answers with a 404 and an HTML error page, or on a vintage it publishes
+   * that no query here can read. Every lookup through the variable cache runs it first; the data
+   * tools also run it ahead of their geography check, and census_list_geographies ahead of the
+   * geography.json it reads without the variable cache, so every dataset+year tool refuses the
+   * same years.
    */
   validateYear(dataset: string, year: number): void {
     const years = DATASET_AVAILABLE_YEARS[dataset];
@@ -1600,7 +1627,13 @@ export class VariableCacheService {
     );
   }
 
-  /** The attribute record a failed per-variable fetch leaves the lookup without. */
+  /**
+   * The attribute record a failed per-variable fetch leaves the lookup without. `data.retryable`
+   * is the retry loop's own verdict on the failure it stopped at (`defaultIsTransient`), written
+   * explicitly because every contract declares `variables_unavailable` retryable and fills any
+   * failure that carries no verdict. A refusal names the step that works; an outage leaves the
+   * contract's retry step to fill the hint.
+   */
   private metadataUnavailable(
     what: string,
     scope: { dataset: string; year: number },
@@ -1608,13 +1641,20 @@ export class VariableCacheService {
   ): McpError {
     const status =
       cause instanceof McpError ? (cause.data?.status as number | undefined) : undefined;
+    const retryable = defaultIsTransient(cause);
     return serviceUnavailable(
       `Census ${what} could not be fetched for ${scope.dataset} (${scope.year})${status ? `: HTTP ${status}` : ''}.`,
       {
         reason: 'variables_unavailable',
+        retryable,
         dataset: scope.dataset,
         year: scope.year,
         ...(status !== undefined && { status }),
+        ...(!retryable && {
+          recovery: {
+            hint: "The Census API refused this column's metadata record rather than failing transiently, so retrying returns the same answer. Look up any other codes without it.",
+          },
+        }),
       },
       { cause },
     );

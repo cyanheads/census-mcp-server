@@ -6,9 +6,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCensusApiService } from '@/services/census-api/census-api-service.js';
-import { yearNotAvailable } from '@/services/census-api/errors.js';
 import {
-  DATASET_AVAILABLE_YEARS,
+  getVariableCacheService,
   latestYearOf,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
@@ -89,13 +88,13 @@ export const censusListGeographies = tool('census_list_geographies', {
     {
       reason: 'year_not_available',
       code: JsonRpcErrorCode.ValidationError,
-      when: "Dataset exists but the Census API publishes no geography list for the requested year. For a year outside the dataset's available_years, the error names the years it serves.",
+      when: "The requested year is outside the dataset's available_years, checked before any request as the data tools check it, and the error names the years the dataset serves. Also raised without a year list when a listed year's geography list answers 404.",
       recovery: 'Check available_years in census_list_datasets for valid years for this dataset.',
     },
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Census API answered the dataset's geography.json with an HTTP error other than a 404, or with HTML or an unparseable body.",
+      when: "The Census API answered the dataset's geography.json with an HTTP error other than a 404, or with HTML or an unparseable body. A request the Census API refused outright, rather than failing transiently, is marked not retryable.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -107,16 +106,18 @@ export const censusListGeographies = tool('census_list_geographies', {
     const dataset = resolveDataset(input.dataset);
     const year = input.year ?? latestYearOf(dataset);
 
+    // The vintage table every other dataset+year tool checks, so this tool never lists levels for a
+    // year they refuse — some of those still publish a geography.json.
+    getVariableCacheService().validateYear(dataset, year);
+
     ctx.log.info('Listing geography levels', { dataset, year });
 
     const service = getCensusApiService();
     const levels = await service.fetchGeographyLevels(dataset, year, ctx);
 
     if (levels.length === 0) {
-      const availableYears = DATASET_AVAILABLE_YEARS[dataset];
       // A listed year that 404s means the catalog drifted from the API: naming it as available
-      // beside "cannot be queried" would contradict itself.
-      if (!availableYears?.includes(year)) throw yearNotAvailable(dataset, year, availableYears);
+      // beside "cannot be queried" would contradict itself, so no year list rides along.
       throw ctx.fail('year_not_available', `No geography data found for ${dataset} (${year}).`, {
         dataset,
         year,

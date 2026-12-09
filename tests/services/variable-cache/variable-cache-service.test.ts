@@ -10,10 +10,9 @@ import {
   McpError as McpErrorClass,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { httpStatusToErrorCode } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusCallContext } from '@/services/census-api/census-request.js';
-import { censusHttpError } from '@/services/census-api/errors.js';
+import type { CensusVariable } from '@/services/variable-cache/types.js';
 import {
   DATASET_AVAILABLE_YEARS,
   DATASET_LATEST_YEARS,
@@ -27,6 +26,8 @@ import {
   getVariableCacheService,
   initVariableCacheService,
   isAcsDataset,
+  isFilterDimension,
+  isRecordDimension,
   KNOWN_DATASETS,
   knownAppliedFilterDefaults,
   latestYearOf,
@@ -902,6 +903,100 @@ describe('VariableCacheService.getRecordDimensions', () => {
 
     expect(dimensions).toEqual([]);
   });
+});
+
+/**
+ * #131: the one rule each kind of dimension is recognized by. `getFilterDimensions`,
+ * `getRecordDimensions`, and census_list_predicate_values all read these, so the tool accepts
+ * exactly the codes the data tools name as filter or record dimensions.
+ */
+describe('isFilterDimension and isRecordDimension (#131)', () => {
+  it.each([
+    {
+      dataset: 'pep/charv',
+      year: 2023,
+      json: charvRecordVariablesJson,
+      code: 'MONTH',
+      filter: false,
+      record: true,
+    },
+    {
+      dataset: 'pep/charv',
+      year: 2023,
+      json: charvRecordVariablesJson,
+      code: 'UNIVERSE',
+      filter: false,
+      record: true,
+    },
+    {
+      dataset: 'pep/charv',
+      year: 2023,
+      json: charvRecordVariablesJson,
+      code: 'YEAR',
+      filter: true,
+      record: false,
+    },
+    {
+      dataset: 'pep/charv',
+      year: 2023,
+      json: charvRecordVariablesJson,
+      code: 'POPGROUP',
+      filter: true,
+      record: false,
+    },
+    {
+      dataset: 'pep/charv',
+      year: 2023,
+      json: charvRecordVariablesJson,
+      code: 'POP',
+      filter: false,
+      record: false,
+    },
+    {
+      dataset: 'cbp',
+      year: 2023,
+      json: cbpVariablesJson,
+      code: 'GEOCOMP',
+      filter: false,
+      record: false,
+    },
+    {
+      dataset: 'cbp',
+      year: 2023,
+      json: cbpVariablesJson,
+      code: 'ESTAB',
+      filter: false,
+      record: false,
+    },
+    // A _TTL attribute labels a required dimension only, so it never makes a record dimension.
+    {
+      dataset: 'acs/acs1/spp',
+      year: 2012,
+      json: sppTtlVariablesJson,
+      code: 'ITERATION',
+      filter: false,
+      record: false,
+    },
+    {
+      dataset: 'acs/acs1/spp',
+      year: 2012,
+      json: sppTtlVariablesJson,
+      code: 'POPGROUP',
+      filter: true,
+      record: false,
+    },
+  ])(
+    '$dataset $code: filter $filter, record $record',
+    async ({ dataset, year, json, code, filter, record }) => {
+      queue(json);
+
+      const variable = await service.findVariable(code, dataset, year, createMockContext());
+
+      expect(variable).toBeDefined();
+      expect(isFilterDimension(variable as CensusVariable)).toBe(filter);
+      expect(isRecordDimension(variable as CensusVariable)).toBe(record);
+    },
+  );
 });
 
 describe('VariableCacheService.findPublicationProbes', () => {
@@ -2166,51 +2261,6 @@ describe('VariableCacheService — a vintage the dataset does not serve', () => 
     expect(data.recovery.hint).toBe(
       'Change the query — the Census API rejected it rather than failing transiently, so retrying it unchanged returns the same status.',
     );
-  });
-});
-
-/** Exercised directly: the retry path's own backoff makes a 5xx too slow to stage as a fetch. */
-describe('censusHttpError', () => {
-  const fetchFailure = (status: number, body: string) =>
-    new McpErrorClass(
-      httpStatusToErrorCode(status) ?? JsonRpcErrorCode.InternalError,
-      `Fetch failed. Status: ${status}`,
-      { status, statusCode: status, body, responseBody: body, errorSource: 'FetchHttpError' },
-    );
-
-  it('tells a caller to retry a status that is transient', () => {
-    const error = censusHttpError(fetchFailure(503, 'upstream unavailable'), {
-      dataset: 'acs/acs5',
-      year: 2024,
-      availableYears: DATASET_AVAILABLE_YEARS['acs/acs5'],
-    }) as McpError;
-
-    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect((error.data as { recovery: { hint: string } }).recovery.hint).toBe(
-      'Retry the request; if it persists, the Census API is temporarily unavailable for this dataset and year.',
-    );
-    expect(error.message).toBe(
-      'Census API returned HTTP 503 for acs/acs5 (2024). Upstream: upstream unavailable',
-    );
-  });
-
-  it('leaves a timeout or network failure for its own handling', () => {
-    const aborted = new McpErrorClass(JsonRpcErrorCode.Timeout, 'timed out', {
-      errorSource: 'FetchTimeout',
-    });
-
-    expect(censusHttpError(aborted, { dataset: 'acs/acs5', year: 2024 })).toBe(aborted);
-  });
-
-  it('answers a year outside the catalog with year_not_available', () => {
-    const error = censusHttpError(fetchFailure(404, TOMCAT_404), {
-      dataset: 'pep/charv',
-      year: 2021,
-      availableYears: DATASET_AVAILABLE_YEARS['pep/charv'],
-    }) as McpError;
-
-    expect(error.data).toMatchObject({ reason: 'year_not_available', year: 2021 });
-    expect(JSON.stringify(error.data)).not.toContain('HTTP Status 404');
   });
 });
 
@@ -3540,6 +3590,46 @@ describe('VariableCacheService — annotation and flag columns (#48)', () => {
     expect(error?.data).toMatchObject({ reason: 'variables_unavailable' });
     expect(JSON.stringify(error?.data)).not.toContain('HTTP Status 404');
   });
+
+  /**
+   * #128: whether a retry can succeed is the retry loop's own verdict on the failure it stopped at —
+   * a refusal fails on the first request and says so, an outage is retried and stays retryable.
+   * Without a verdict of its own the error took every tool contract's `retryable: true`, a 404
+   * included. A retryable one carries no hint, so the contract's retry step reaches the caller.
+   */
+  it.each([
+    [404, false, 1],
+    [400, false, 1],
+    [503, true, 4],
+  ])(
+    'marks a per-variable fetch that failed with HTTP %i retryable: %s',
+    async (status, retryable, requests) => {
+      serve({
+        ...acsRoutes,
+        '/data/2024/acs/acs5/variables/B19013_001EA.json': new Response('refused', { status }),
+      });
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const pending = lookup(['B19013_001EA']).then(
+          () => undefined,
+          (err: McpError) => err,
+        );
+        await vi.advanceTimersByTimeAsync(300_000);
+        const error = await pending;
+
+        expect(error?.data).toMatchObject({ reason: 'variables_unavailable', status, retryable });
+        expect((error?.data as { recovery?: { hint: string } } | undefined)?.recovery?.hint).toBe(
+          retryable
+            ? undefined
+            : "The Census API refused this column's metadata record rather than failing transiently, so retrying returns the same answer. Look up any other codes without it.",
+        );
+        expect(requestsTo('/variables/B19013_001EA.json')).toHaveLength(requests);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('rethrows a caller cancellation during the per-variable fetch, not variables_unavailable', async () => {
     const controller = new AbortController();

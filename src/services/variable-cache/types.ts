@@ -111,6 +111,7 @@ export interface UnsetPredicate {
  * Recognized from variables.json rather than a per-dataset list: a variable the dataset does not
  * mark required, that carries its own `_LABEL` or `_DESC` attribute, is a labelled category the
  * rows vary over. Requesting it echoes each row's own value without changing which rows come back.
+ * `isRecordDimension` is that rule, read by the data tools and census_list_predicate_values alike.
  */
 export interface RecordDimension {
   code: string;

@@ -1,5 +1,6 @@
 /**
- * @fileoverview Tool to list the codes a Census filter dimension accepts, from the dataset's
+ * @fileoverview Tool to list the codes a Census filter dimension accepts — or a dimension that
+ * separates several records for one geography, such as pep/charv MONTH — from the dataset's
  * published value map when it has one and from a wildcard group-by query when it does not.
  * A published value map is a classification, not a record of what the dataset serves, so the
  * codes read from one are checked against the dataset's own published rows before being returned.
@@ -18,12 +19,15 @@ import {
 } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusPredicateValue } from '@/services/census-api/types.js';
+import type { CensusVariable } from '@/services/variable-cache/types.js';
 import {
   describeNaicsSectorRange,
   getVariableCacheService,
+  isFilterDimension,
+  isRecordDimension,
+  knownAppliedFilterDefaults,
   latestYearOf,
   NAICS_DIMENSION,
-  NON_FILTERING_PREDICATES,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -44,6 +48,39 @@ const n = (value: number) => value.toLocaleString('en-US');
 
 /** How many withheld codes a notice names before it stops listing them. */
 const WITHHELD_SAMPLE_SIZE = 3;
+
+const inProse = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });
+
+/**
+ * The defaults a dimension that separates records was enumerated under, or `''` when the call
+ * left no filter dimension unset. Its codes depend on them: on pep/charv, MONTH takes 4 and 7
+ * under the YEAR 2020 default and 7 alone under YEAR 2021 through 2023. A default is named the way
+ * the data tools' unset-dimension notice names one, and only where the server knows it without an
+ * upstream label (`knownAppliedFilterDefaults`); the enumeration requests no other label column, so
+ * the rest are said to be unseen rather than guessed. The check it suggests sets the dimensions
+ * whose default it named, or the first unset one when it named none.
+ */
+function describeRecordDefaults(
+  predicate: string,
+  unset: readonly CensusVariable[],
+  known: Readonly<Record<string, string>>,
+): string {
+  const [first] = unset;
+  if (!first) return '';
+  const named = unset.filter((d) => Object.hasOwn(known, d.code));
+  const unseen = unset.filter((d) => !Object.hasOwn(known, d.code));
+  const parts = [
+    ...named.map((d) => `${d.code} (${d.label}) — the API applied "${known[d.code]}"`),
+    ...(unseen.length > 0
+      ? [
+          `${inProse.format(unseen.map((d) => `${d.code} (${d.label})`))} — which ${unseen.length === 1 ? 'value' : 'values'} the API applied this enumeration does not show`,
+        ]
+      : []),
+  ];
+  const checked = (named.length > 0 ? named : [first]).map((d) => d.code);
+  const example = [`"${predicate}": "*"`, ...checked.map((code) => `"${code}": "<value>"`)];
+  return `As a dimension that separates records, ${predicate} takes the codes listed under the defaults the Census API applies to the filter dimensions this call leaves unset: ${parts.join('; ')}. Another value of ${unset.length === 1 ? 'that dimension' : 'one of those dimensions'} can publish fewer codes, so confirm a code with census_query_data, setting predicates {${example.join(', ')}} with the ${inProse.format(checked)} you need.`;
+}
 
 /**
  * Time each publication probe gets, every attempt and backoff included — half the 40 s a data
@@ -131,13 +168,13 @@ async function fetchPublishedCodes(
 export const censusListPredicateValues = tool('census_list_predicate_values', {
   title: 'List Census Predicate Values',
   description:
-    "List the codes a Census filter dimension accepts, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset. Which route a dimension takes depends on the vintage: NAICS and POPGROUP always publish a value list in the dataset dictionary, and on the current vintages EMPSZES, LFO, RCPSZES, TAXSTAT, and TYPOP publish none and are enumerated here against the live data endpoint instead, which needs the server's Census API key. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset's own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension's value in predicates.",
+    "List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. Which route a dimension takes depends on the vintage: NAICS and POPGROUP always publish a value list in the dataset dictionary, while on the current vintages EMPSZES, LFO, RCPSZES, TAXSTAT, and TYPOP publish none, nor do MONTH and UNIVERSE; those are enumerated here against the live data endpoint instead, which needs the server's Census API key. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset's own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension's value in predicates.",
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     predicate: z
       .string()
       .describe(
-        'Filter dimension code to enumerate (e.g., "EMPSZES", "LFO", "POPGROUP", "NAICS2017"). Trimmed and uppercased, and the response echoes that spelling. The response notice of census_query_data names the dimensions a dataset declares, and census_search_variables finds them by keyword.',
+        'Dimension code to enumerate: a filter dimension (e.g., "EMPSZES", "LFO", "POPGROUP", "NAICS2017"), or one that separates several records for one geography (e.g., "MONTH" on pep/charv). Trimmed and uppercased, and the response echoes that spelling. The response notice of census_query_data names the dimensions a dataset declares, and census_search_variables finds them by keyword.',
       ),
     dataset: z
       .string()
@@ -180,7 +217,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       ])
       .optional()
       .describe(
-        'Industry code to scope the enumeration by, for dimensions the Census publishes per industry. On ecnbasic, TAXSTAT and TYPOP return only the all-establishments row until a NAICS sector is named — pass a sector code such as "62" (Health Care) or "42" (Wholesale Trade) and the result is complete for that industry alone. cbp, ecnbasic, and nonemp publish three sectors only as ranges — "31-33" manufacturing, "44-45" retail trade, and "48-49" transportation and warehousing — so a two-digit code inside one, such as "31", returns nothing. Ignored for dimensions with a published value list. Get sector codes by calling this tool on the dataset\'s own NAICS dimension. Blank is treated as omitted.',
+        'Industry code to scope the enumeration by, for dimensions the Census publishes per industry. On ecnbasic, TAXSTAT and TYPOP return only the all-establishments row until a NAICS sector is named — pass a sector code such as "62" (Health Care) or "42" (Wholesale Trade) and the result is complete for that industry alone. cbp, ecnbasic, and nonemp publish three sectors only as ranges — "31-33" manufacturing, "44-45" retail trade, and "48-49" transportation and warehousing — so a two-digit code inside one, such as "31", returns nothing. Ignored for dimensions with a published value list. Get sector codes by calling this tool on the dataset\'s own NAICS dimension. An empty string is treated as omitted.',
       ),
     limit: LIMIT.schema,
   }),
@@ -205,7 +242,11 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
           .describe('One accepted code for the dimension, with its label.'),
       )
       .describe('Codes the dimension accepts, sorted by code.'),
-    predicate: z.string().describe('Filter dimension enumerated.'),
+    predicate: z
+      .string()
+      .describe(
+        'Dimension enumerated — a filter dimension, or one that separates several records for one geography.',
+      ),
     predicate_label: z
       .string()
       .describe('Label of the dimension itself (e.g., "Employment size of establishments code").'),
@@ -235,7 +276,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       .string()
       .optional()
       .describe(
-        'Guidance when the list was truncated or a limit above 10,000 was served at 10,000, when query matched no published code, when codes from the dataset dictionary could not be checked against its published rows, or when the codes returned are complete only for a named industry rather than for the dimension as a whole.',
+        'Guidance when the list was truncated or a limit above 10,000 was served at 10,000, when query matched no published code, when codes from the dataset dictionary could not be checked against its published rows, or when the codes returned are complete only for a named industry rather than for the dimension as a whole. For a dimension that separates records, it names the filter-dimension defaults its codes were listed under, since another filter value can publish fewer of them.',
       ),
   },
   // The notice quotes the query and the labels of withheld codes.
@@ -289,9 +330,9 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'not_a_filter_dimension',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The code is not one of the dimensions the dataset filters on, so it takes no value list.',
+      when: 'The code is neither a dimension the dataset filters on nor one that separates several records for one geography (such as pep/charv MONTH), so it takes no value list.',
       recovery:
-        'Pass a dimension the dataset filters on. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.',
+        'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.',
     },
     {
       reason: 'no_values',
@@ -303,7 +344,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Census API returned an error, was unreachable, explicit geography metadata was unavailable, or upstream work exceeded the shared 50-second call budget or the enumeration local 40-second ceiling across retries.',
+      when: 'Census API returned an error, was unreachable, explicit geography metadata was unavailable, or upstream work exceeded the shared 50-second call budget or the enumeration local 40-second ceiling across retries. A request the Census API refused outright, rather than failing transiently, is marked not retryable.',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -312,7 +353,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'variables_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The dataset's variables.json came back as HTML or unparseable, so the predicate cannot be checked against it.",
+      when: "The dataset's variables.json for this year, which the predicate is checked against, came back as HTML or could not be parsed, still failed in transport (a network error, timeout, or unreadable body) once its retries were spent, or could not be fetched within what was left of the shared 50-second upstream budget.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -343,13 +384,14 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       );
     }
 
-    // GEOCOMP is marked required on every dataset but selects a geography component rather than
-    // a subject-matter category, so the data tools leave it out of the dimensions they report.
-    // Enumerating it here would advertise a dimension nothing else on this server treats as one.
-    if (!variable.required || NON_FILTERING_PREDICATES.has(predicate)) {
+    // The two kinds of dimension the data tools report, by the rules they report them by. GEOCOMP
+    // is marked required on every dataset but selects a geography component rather than a
+    // subject-matter category, so it is neither, and enumerating it would advertise a dimension
+    // nothing else on this server treats as one.
+    if (!isFilterDimension(variable) && !isRecordDimension(variable)) {
       throw ctx.fail(
         'not_a_filter_dimension',
-        `"${predicate}" is not one of the dimensions ${dataset} (${year}) filters on.`,
+        `"${predicate}" is not a dimension ${dataset} (${year}) filters on, nor one that separates several records for one geography.`,
         { dataset, year, predicate },
       );
     }
@@ -424,11 +466,19 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
             },
           );
         }
+        // A listed year whose geography.json answers 404 — the catalog has drifted from the API,
+        // which a retry does not change. The national default needs no geography metadata.
         if (check.acceptedParents === undefined) {
           throw ctx.fail(
             'upstream_error',
             `Geography metadata is unavailable for ${dataset} (${year}), so geography_level "${geographyLevel}" could not be validated.`,
-            { geographyLevel },
+            {
+              geographyLevel,
+              retryable: false,
+              recovery: {
+                hint: 'Omit geography_level to enumerate the codes nationally, which needs no geography metadata.',
+              },
+            },
           );
         }
       }
@@ -488,8 +538,18 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
 
     const notices: string[] = [];
     if (source === 'live_query') {
+      const recordDefaults = isRecordDimension(variable)
+        ? describeRecordDefaults(
+            predicate,
+            dimensions.filter((d) => d.code !== naicsScope?.code),
+            knownAppliedFilterDefaults(dataset, year, [variable.labelAttribute], {
+              [predicate]: '*',
+              ...(naicsScope && { [naicsScope.code]: naicsScope.value }),
+            }),
+          )
+        : '';
       notices.push(
-        `These codes cover geography level "${geographyLevel}"; codes can vary by geography level, industry and individual geography. Keep geography_level unchanged when following nextOffset.`,
+        `These codes cover geography level "${geographyLevel}"; codes can vary by geography level, industry and individual geography.${recordDefaults ? ` ${recordDefaults}` : ''} Keep geography_level unchanged when following nextOffset.`,
       );
     } else if (input.geography_level?.trim()) {
       notices.push(

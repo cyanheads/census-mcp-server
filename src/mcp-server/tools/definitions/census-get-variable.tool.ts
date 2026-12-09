@@ -144,7 +144,7 @@ export const censusGetVariable = tool('census_get_variable', {
     {
       reason: 'variables_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The dataset's variables.json came back as HTML or unparseable, or an attribute column's own entry could not be fetched or parsed.",
+      when: "The dataset's variables.json for this year came back as HTML or could not be parsed, or still failed in transport (a network error, timeout, or unreadable body) once its retries were spent; or the per-variable record of a requested attribute column (a code variables.json lists only under another variable, such as an annotation or flag column) could not be fetched or read, for any of those reasons or an HTTP error. A record the Census API refused outright, rather than failing transiently, is marked not retryable.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -153,7 +153,7 @@ export const censusGetVariable = tool('census_get_variable', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Census API answered the dataset's variables.json with an HTTP error, after any retries a transient status earns.",
+      when: "The Census API answered the dataset's variables.json with an HTTP error, after any retries a transient status earns. A request the Census API refused outright, rather than failing transiently, is marked not retryable.",
       retryable: true,
       thrownBy: 'service',
       recovery:

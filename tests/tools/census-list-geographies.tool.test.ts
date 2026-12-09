@@ -7,6 +7,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusListGeographies } from '@/mcp-server/tools/definitions/census-list-geographies.tool.js';
+import { initVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
 
 vi.mock('@/services/census-api/census-api-service.js', () => ({
   getCensusApiService: vi.fn(),
@@ -20,6 +21,8 @@ const mockFetchGeographyLevels = vi.fn();
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  // The vintage check reads the catalog alone, so the real service runs it without a request.
+  initVariableCacheService();
   const { getCensusApiService } = await import('@/services/census-api/census-api-service.js');
   vi.mocked(getCensusApiService).mockReturnValue({
     fetchGeographyLevels: mockFetchGeographyLevels,
@@ -112,20 +115,17 @@ describe('censusListGeographies', () => {
     });
   });
 
-  it('throws year_not_available when API returns empty levels', async () => {
-    mockFetchGeographyLevels.mockResolvedValue([]);
-
+  it('refuses a year outside the dataset catalog before requesting geography.json (#129)', async () => {
     const ctx = createMockContext({ errors: censusListGeographies.errors });
     const input = censusListGeographies.input.parse({ dataset: 'acs/acs5', year: 1900 });
     await expect(censusListGeographies.handler(input, ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'year_not_available' },
     });
+    expect(mockFetchGeographyLevels).not.toHaveBeenCalled();
   });
 
   it('names the years the dataset serves, in the hint alone, for a year outside them', async () => {
-    mockFetchGeographyLevels.mockResolvedValue([]);
-
     const ctx = createMockContext({ errors: censusListGeographies.errors });
     const input = censusListGeographies.input.parse({ dataset: 'dec/pl', year: 2015 });
     await expect(censusListGeographies.handler(input, ctx)).rejects.toMatchObject({
@@ -136,7 +136,46 @@ describe('censusListGeographies', () => {
         recovery: { hint: 'Retry with a year this dataset serves: 2000, 2010, 2020.' },
       },
     });
+    expect(mockFetchGeographyLevels).not.toHaveBeenCalled();
   });
+
+  /**
+   * #129: these vintages publish a geography.json, so the tool listed levels for them that every
+   * data tool refuses — cbp before 2012 and nonemp 2008-2011 reject the NAME column every query
+   * sends, and acs/acs1/spp 2010 answers HTTP 500. acs/acs1 2020 has no vintage at all. Each is
+   * refused the way the data tools refuse it, before the request.
+   */
+  it.each([
+    ['cbp', 2011, 'Retry with a year this dataset serves: 2012-2023.'],
+    ['nonemp', 2010, 'Retry with a year this dataset serves: 1997-2007, 2012-2024.'],
+    ['acs/acs1/spp', 2010, 'Retry with a year this dataset serves: 2009, 2011-2019, 2021-2025.'],
+    ['acs/acs1', 2020, 'Retry with a year this dataset serves: 2005-2019, 2021-2025.'],
+  ])(
+    'refuses %s %i as the data tools do, before any request (#129)',
+    async (dataset, year, hint) => {
+      mockFetchGeographyLevels.mockResolvedValue([
+        { name: 'state', geoLevelDisplay: '040', requires: [] },
+      ]);
+
+      const ctx = createMockContext({ errors: censusListGeographies.errors });
+      const error = await Promise.resolve(
+        censusListGeographies.handler(censusListGeographies.input.parse({ dataset, year }), ctx),
+      ).catch((e: unknown) => e);
+
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `${dataset} cannot be queried for ${year}.`,
+        data: {
+          reason: 'year_not_available',
+          dataset,
+          year,
+          availableYears: expect.not.arrayContaining([year]),
+          recovery: { hint },
+        },
+      });
+      expect(mockFetchGeographyLevels).not.toHaveBeenCalled();
+    },
+  );
 
   it('names no year list when a year the dataset serves has no geography list', async () => {
     mockFetchGeographyLevels.mockResolvedValue([]);

@@ -603,3 +603,16 @@ describe('censusSearchVariables', () => {
     );
   });
 });
+
+describe('censusSearchVariables — declared contract text', () => {
+  /** A search reads variables.json alone; a failed sibling probe only leaves the notice silent. */
+  it('declares variables_unavailable for the ways the variables.json fetch fails', () => {
+    const entry = censusSearchVariables.errors?.find((e) => e.reason === 'variables_unavailable');
+
+    expect(entry?.when).toContain('variables.json');
+    expect(entry?.when).toContain('HTML');
+    expect(entry?.when).toContain('network error, timeout, or unreadable body');
+    // No shared call budget runs on this tool's path.
+    expect(entry?.when).not.toContain('50-second');
+  });
+});

@@ -1195,6 +1195,45 @@ describe('census_get_variable when groups.json fails (#60)', () => {
     expect(result.isError).toBe(true);
     expect(structured(result).error?.data).toMatchObject({ reason: 'variables_unavailable' });
   });
+
+  /**
+   * #128: the attribute record is fetched through the retry loop, so the failure carries the
+   * loop's own verdict: an outage stays retryable under the contract's retry step, and a refusal is
+   * not retryable and names the step that works. The service seam tables more statuses.
+   */
+  it.each([
+    [
+      503,
+      true,
+      'Retry the request; if persistent, the dataset and year combination may not be available.',
+    ],
+    [
+      404,
+      false,
+      "The Census API refused this column's metadata record rather than failing transiently, so retrying returns the same answer. Look up any other codes without it.",
+    ],
+  ])(
+    'reports an attribute record failing with HTTP %i as retryable: %s, on both surfaces (#128)',
+    async (status, retryable, hint) => {
+      serveAcs();
+      routes['/data/2024/acs/acs5/variables/B19013_001EA.json'] = new Response('refused', {
+        status,
+      });
+
+      const result = await runWithTimers({ variables: ['B19013_001EA', 'B19013_001E'] });
+
+      expect(structured(result).error?.data).toMatchObject({
+        reason: 'variables_unavailable',
+        retryable,
+        recovery: { hint },
+      });
+      const text = textOf(result);
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text).toContain(
+        `(reason variables_unavailable · ${retryable ? 'retryable' : 'not retryable'})`,
+      );
+    },
+  );
 });
 
 describe('census_get_variable spells attribute_type in upper-snake on every vintage (#61)', () => {
@@ -1975,6 +2014,85 @@ const invalidKeyPage = () =>
     '<!DOCTYPE html><html><body><p>Invalid Key</p><a href="key_signup.html">Request a key</a></body></html>',
     { status: 200, headers: { 'content-type': 'text/html' } },
   );
+
+/**
+ * #131: pep/charv publishes an April estimates base and a July estimate for one geography, told
+ * apart by MONTH, which the dataset does not mark required and labels with MONTH_DESC. The tool
+ * enumerates it as it does a filter dimension with no value list: a wildcard group-by on the data
+ * endpoint, labelled by that column. The variables.json shape is the live 2023 one, trimmed.
+ */
+describe('census_list_predicate_values enumerates a dimension that separates records (#131)', () => {
+  const DATA = '/data/2023/pep/charv';
+
+  beforeEach(() => {
+    routes[`${DATA}/variables.json`] = {
+      variables: {
+        POP: { label: 'Population Estimate', predicateType: 'int', group: 'PEP_ALLDATA' },
+        MONTH: {
+          label: 'Vintage Month',
+          predicateType: 'string',
+          group: 'PEP_ALLDATA',
+          attributes: 'MONTH_DESC',
+        },
+        YEAR: {
+          label: 'Vintage Year',
+          required: 'default displayed',
+          predicateType: 'string',
+          group: 'PEP_ALLDATA',
+        },
+        GEO_ID: { label: 'Geography', predicateType: 'string', group: 'N/A', attributes: 'NAME' },
+        GEOCOMP: {
+          label: 'GEO_ID Component',
+          required: 'default displayed',
+          predicateType: 'string',
+          group: 'N/A',
+        },
+      },
+    };
+    routes[DATA] = [
+      ['MONTH_DESC', 'MONTH', 'us'],
+      ['April', '4', '1'],
+      ['July', '7', '1'],
+    ];
+  });
+
+  it('lists MONTH with its labels from one wildcard request, on both surfaces', async () => {
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'MONTH',
+      dataset: 'pep/charv',
+    });
+
+    expect(predicateValuesOut(result)).toMatchObject({
+      values: [
+        { code: '4', label: 'April' },
+        { code: '7', label: 'July' },
+      ],
+      source: 'live_query',
+    });
+    expect(textOf(result)).toContain('- **`4`** — April');
+    expect(textOf(result)).toContain('- **`7`** — July');
+    const [request, ...more] = dataRequests(DATA);
+    expect(more).toEqual([]);
+    expect(request?.searchParams.get('get')).toBe('MONTH_DESC');
+    expect(request?.searchParams.get('MONTH')).toBe('*');
+    expect(request?.searchParams.get('for')).toBe('us:1');
+  });
+
+  it.each(['POP', 'GEO_ID', 'GEOCOMP'])(
+    'still refuses %s as not_a_filter_dimension before any data request',
+    async (predicate) => {
+      const result = await runToolContract(censusListPredicateValues, {
+        predicate,
+        dataset: 'pep/charv',
+      });
+
+      expect(predicateValuesOut(result).error?.data).toMatchObject({
+        reason: 'not_a_filter_dimension',
+      });
+      expect(dataRequests(DATA)).toEqual([]);
+    },
+  );
+});
 
 describe('census_list_predicate_values checks dec/ddhcb POPGROUP against both tenure tables (#54)', () => {
   const DATA = '/data/2020/dec/ddhcb';

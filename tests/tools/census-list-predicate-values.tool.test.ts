@@ -8,6 +8,7 @@ import { JsonRpcErrorCode, unauthorized } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusListPredicateValues } from '@/mcp-server/tools/definitions/census-list-predicate-values.tool.js';
+import { readNotice } from '../helpers/markdown-readback.js';
 
 vi.mock('@/services/census-api/census-api-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/census-api/census-api-service.js')>()),
@@ -153,6 +154,33 @@ describe('censusListPredicateValues — dimensions with no published value list'
     expect(result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n')).toContain(
       'census_list_geographies',
     );
+    expect(mockFetchPredicateValues).not.toHaveBeenCalled();
+  });
+
+  /**
+   * checkGeography answers `ok` with no accepted parents when a listed year's geography.json
+   * answers 404 — the catalog has drifted from the API, which a retry does not change. Without a
+   * verdict of its own the failure took the contract's `retryable: true`. The national default
+   * needs no geography metadata, so it is the step that works.
+   */
+  it('refuses an explicit level it cannot validate as not retryable (#128)', async () => {
+    mockFindVariable.mockResolvedValue(empszes);
+    mockCheckGeography.mockResolvedValue({ status: 'ok' });
+
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'EMPSZES',
+      dataset: 'cbp',
+      geography_level: 'county',
+    });
+
+    const hint =
+      'Omit geography_level to enumerate the codes nationally, which needs no geography metadata.';
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_error', retryable: false, recovery: { hint } } },
+    });
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain(`Recovery: ${hint}`);
+    expect(text).toContain('(reason upstream_error · not retryable)');
     expect(mockFetchPredicateValues).not.toHaveBeenCalled();
   });
 
@@ -466,6 +494,24 @@ describe('censusListPredicateValues — dimensions with no published value list'
       const description = schema.properties.within_naics?.description ?? '';
 
       for (const range of ['31-33', '44-45', '48-49']) expect(description).toContain(range);
+    });
+
+    /** Only "" is the literal alternative to the code pattern; spaces fail the pattern. */
+    it('says within_naics treats an empty string, not any blank, as omitted', () => {
+      const schema = censusListPredicateValues.input.toJSONSchema() as {
+        properties: Record<string, { description?: string }>;
+      };
+      const description = schema.properties.within_naics?.description ?? '';
+
+      expect(description).toContain('An empty string is treated as omitted.');
+      expect(description).not.toContain('Blank is treated as omitted.');
+      const input = { predicate: 'TAXSTAT', dataset: 'ecnbasic' };
+      expect(
+        censusListPredicateValues.input.safeParse({ ...input, within_naics: '' }).success,
+      ).toBe(true);
+      expect(
+        censusListPredicateValues.input.safeParse({ ...input, within_naics: ' ' }).success,
+      ).toBe(false);
     });
 
     /** #101: ecnbasic publishes manufacturing only as 31-33, so "31" scopes to no industry. */
@@ -782,6 +828,180 @@ describe('censusListPredicateValues — dimensions with a published value list',
   });
 });
 
+/**
+ * #131: pep/charv publishes two records for one geography, told apart by MONTH, and the data tools
+ * send callers here for the code that pins one. A dimension that separates records publishes no
+ * value list, so it takes the live route, labelled by its own _DESC column.
+ */
+describe('censusListPredicateValues — dimensions that separate records (#131)', () => {
+  const month = {
+    code: 'MONTH',
+    label: 'Vintage Month',
+    predicateType: 'string',
+    group: 'PEP_ALLDATA',
+    labelAttribute: 'MONTH_DESC',
+  };
+  const universe = {
+    code: 'UNIVERSE',
+    label: 'Universe',
+    predicateType: 'string',
+    group: 'PEP_ALLDATA',
+    labelAttribute: 'UNIVERSE_DESC',
+  };
+
+  it.each([
+    [
+      'MONTH',
+      month,
+      [
+        { code: '4', label: 'April' },
+        { code: '7', label: 'July' },
+      ],
+    ],
+    ['UNIVERSE', universe, [{ code: 'R', label: 'Resident Population' }]],
+  ])('enumerates %s with its labels on both surfaces', async (_code, variable, codes) => {
+    mockFindVariable.mockResolvedValue(variable);
+    mockFetchPredicateValues.mockResolvedValue(codes);
+
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: variable.code.toLowerCase(),
+      dataset: 'charv',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      predicate: variable.code,
+      predicate_label: variable.label,
+      dataset: 'pep/charv',
+      year: 2023,
+      values: codes,
+      source: 'live_query',
+      geography_level: 'us',
+    });
+    expect(mockFetchPredicateValues).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dataset: 'pep/charv',
+        year: 2023,
+        code: variable.code,
+        geographyLevel: 'us',
+        labelAttribute: variable.labelAttribute,
+      }),
+      expect.anything(),
+    );
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain(`## ${variable.code} — ${variable.label}`);
+    for (const { code, label } of codes) expect(text).toContain(`- **\`${code}\`** — ${label}`);
+  });
+
+  /**
+   * The codes a dimension that separates records takes depend on the filter values the Census API
+   * defaults when the call sets none: on pep/charv, MONTH takes 4 and 7 under the YEAR 2020 default
+   * and 7 alone under YEAR 2021 through 2023. The live notice says which defaults the list stands
+   * under, naming a value only where the server knows it, and how to check another.
+   */
+  describe('names the defaults the codes were listed under', () => {
+    const LIVE =
+      'These codes cover geography level "us"; codes can vary by geography level, industry and individual geography.';
+    const KEEP = 'Keep geography_level unchanged when following nextOffset.';
+    const dimension = (code: string, label: string) => ({
+      code,
+      label,
+      predicateType: 'string',
+      required: true,
+    });
+    const charvFilters = [
+      dimension('AGE', 'Age Group Code'),
+      dimension('SEX', 'Sex Code'),
+      dimension('YEAR', 'Vintage Year'),
+    ];
+
+    const run = async (predicate: string, dataset: string) => {
+      const result = await runToolContract(censusListPredicateValues, { predicate, dataset });
+      expect(result.isError).toBeFalsy();
+      return result;
+    };
+
+    it('on pep/charv, the YEAR default it knows and the ones it cannot see, on both surfaces', async () => {
+      mockFindVariable.mockResolvedValue(month);
+      mockGetFilterDimensions.mockResolvedValue(charvFilters);
+      mockFetchPredicateValues.mockResolvedValue([
+        { code: '4', label: 'April' },
+        { code: '7', label: 'July' },
+      ]);
+
+      const result = await run('MONTH', 'pep/charv');
+
+      const notice = `${LIVE} As a dimension that separates records, MONTH takes the codes listed under the defaults the Census API applies to the filter dimensions this call leaves unset: YEAR (Vintage Year) — the API applied "2020"; AGE (Age Group Code) and SEX (Sex Code) — which values the API applied this enumeration does not show. Another value of one of those dimensions can publish fewer codes, so confirm a code with census_query_data, setting predicates {"MONTH": "*", "YEAR": "<value>"} with the YEAR you need. ${KEEP}`;
+      expect(result.structuredContent).toMatchObject({ notice });
+      expect(readNotice(result)).toBe(notice);
+    });
+
+    it('says a default is not shown, and builds the check from it, where it knows none', async () => {
+      mockFindVariable.mockResolvedValue(month);
+      mockGetFilterDimensions.mockResolvedValue([dimension('LFO', 'Legal form of organization')]);
+      mockFetchPredicateValues.mockResolvedValue([
+        { code: '4', label: 'April' },
+        { code: '7', label: 'July' },
+      ]);
+
+      const result = await run('MONTH', 'cbp');
+
+      const notice = `${LIVE} As a dimension that separates records, MONTH takes the codes listed under the defaults the Census API applies to the filter dimensions this call leaves unset: LFO (Legal form of organization) — which value the API applied this enumeration does not show. Another value of that dimension can publish fewer codes, so confirm a code with census_query_data, setting predicates {"MONTH": "*", "LFO": "<value>"} with the LFO you need. ${KEEP}`;
+      expect(result.structuredContent).toMatchObject({ notice });
+      expect(readNotice(result)).toBe(notice);
+    });
+
+    /** Characterization: neither path below names a default, before the change or after. */
+    it.each([
+      ['a filter dimension (EMPSZES), whose codes are not record-scoped', empszes, charvFilters],
+      ['a dimension that separates records on a dataset with no filter dimensions', month, []],
+    ])('adds nothing for %s', async (_label, variable, filters) => {
+      mockFindVariable.mockResolvedValue(variable);
+      mockGetFilterDimensions.mockResolvedValue(filters);
+      mockFetchPredicateValues.mockResolvedValue([
+        { code: '001', label: 'All establishments' },
+        { code: '210', label: 'Establishments with less than 5 employees' },
+      ]);
+
+      const result = await run(variable.code, 'pep/charv');
+
+      const notice = `${LIVE} ${KEEP}`;
+      expect(result.structuredContent).toMatchObject({ notice });
+      expect(readNotice(result)).toBe(notice);
+    });
+  });
+
+  /** The refusal names both kinds of dimension the tool takes, on both surfaces. */
+  it.each([
+    ['POP', { code: 'POP', label: 'Population Estimate', predicateType: 'int' }],
+    // GEO_ID carries NAME, not a label column of its own, so it separates nothing.
+    ['GEO_ID', { code: 'GEO_ID', label: 'Geography', predicateType: 'string' }],
+  ])('refuses %s, which neither filters nor separates records', async (code, variable) => {
+    mockFindVariable.mockResolvedValue(variable);
+
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: code,
+      dataset: 'pep/charv',
+    });
+
+    const message = `"${code}" is not a dimension pep/charv (2023) filters on, nor one that separates several records for one geography.`;
+    const hint =
+      'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.';
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message,
+        data: { reason: 'not_a_filter_dimension', recovery: { hint } },
+      },
+    });
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain(`Error: ${message}`);
+    expect(text).toContain(`Recovery: ${hint}`);
+    expect(mockFetchPredicateValues).not.toHaveBeenCalled();
+  });
+});
+
 describe('censusListPredicateValues — input rejection', () => {
   it('throws dataset_not_found for an unregistered dataset', async () => {
     const ctx = createMockContext({ errors: censusListPredicateValues.errors });
@@ -872,5 +1092,27 @@ describe('censusListPredicateValues — format', () => {
     expect(text).toContain('`210`');
     expect(text).toContain('Establishments with less than 5 employees');
     expect(text).toContain('cbp (2023)');
+  });
+});
+
+describe('censusListPredicateValues — declared contract text', () => {
+  /** The predicate is checked against variables.json inside the call's shared upstream budget. */
+  it('declares variables_unavailable for every way the variables.json fetch fails', () => {
+    const entry = censusListPredicateValues.errors?.find(
+      (e) => e.reason === 'variables_unavailable',
+    );
+
+    expect(entry?.when).toContain('variables.json');
+    expect(entry?.when).toContain('HTML');
+    expect(entry?.when).toContain('network error, timeout, or unreadable body');
+    expect(entry?.when).toContain('the shared 50-second upstream budget');
+  });
+
+  it('declares that a refused upstream_error request is not retryable', () => {
+    const entry = censusListPredicateValues.errors?.find((e) => e.reason === 'upstream_error');
+
+    expect(entry?.when).toContain(
+      'A request the Census API refused outright, rather than failing transiently, is marked not retryable.',
+    );
   });
 });

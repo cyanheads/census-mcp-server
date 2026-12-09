@@ -301,3 +301,21 @@ describe('censusGetVariable', () => {
     expect(result.variables[0]?.label).toContain('—Mexican');
   });
 });
+
+describe('censusGetVariable — declared contract text', () => {
+  /**
+   * The lookup reads variables.json, then a requested attribute column's own record; any failure
+   * of that record is variables_unavailable, retryable false when the Census API refused it.
+   */
+  it('declares variables_unavailable for both metadata fetches the lookup makes', () => {
+    const entry = censusGetVariable.errors?.find((e) => e.reason === 'variables_unavailable');
+
+    expect(entry?.when).toContain('variables.json');
+    expect(entry?.when).toContain('HTML');
+    expect(entry?.when).toContain('network error, timeout, or unreadable body');
+    expect(entry?.when).toContain('attribute column');
+    expect(entry?.when).toContain('marked not retryable');
+    // No shared call budget runs on this tool's path.
+    expect(entry?.when).not.toContain('50-second');
+  });
+});

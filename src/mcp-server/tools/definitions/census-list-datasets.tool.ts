@@ -169,7 +169,7 @@ export const censusListDatasets = tool('census_list_datasets', {
             available_years: z
               .array(z.number())
               .describe(
-                'Vintage years this dataset can be queried for. Passing any other year to census_query_data, census_compare_geographies, or census_search_variables fails with year_not_available rather than returning data — the list is exhaustive, not a sample. It is narrower than what the Census API hosts: pep/charv publishes its 2020-2022 estimates inside the 2023 vintage under the YEAR filter, the cbp and nonemp vintages left out reject the NAME column every query here sends, and the Census API answers the acs/acs1/spp 2008 and 2010 vintages with server errors.',
+                'Vintage years this dataset can be queried for. Passing any other year to a tool that takes a dataset and year (census_list_geographies, census_search_variables, census_get_variable, census_list_predicate_values, census_query_data, census_compare_geographies) fails with year_not_available rather than returning data — the list is exhaustive, not a sample. It is narrower than what the Census API hosts: pep/charv publishes its 2020-2022 estimates inside the 2023 vintage under the YEAR filter, the cbp and nonemp vintages left out reject the NAME column every query here sends, and the Census API answers the acs/acs1/spp 2008 and 2010 vintages with server errors.',
               ),
           })
           .describe('A single Census dataset entry.'),

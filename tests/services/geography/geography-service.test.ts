@@ -1207,6 +1207,81 @@ describe('GeographyService.resolveGeography — county scoping', () => {
     expect(requestedUrls).toHaveLength(0);
   });
 
+  /** #132: the explicit level is the subject, even for a name that starts with a number. */
+  it('names an explicit level outside a county for a name that starts with a number, before any request', async () => {
+    const err = await resolve('15025 UT, MN', 'place', '061').catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'county_scope_unsupported', geographyType: 'place' },
+    });
+    expect((err as { message: string }).message).toBe(
+      'county_fips does not apply to the place level — only county, county subdivision, and tract sit within a county.',
+    );
+    expect(requestedUrls).toHaveLength(0);
+  });
+
+  /**
+   * #132: a street address at an explicit county level is looked up there by name, in the county;
+   * a miss would be a street address, which takes no county scope, so the geocoder is never asked.
+   */
+  it('rejects a street address its explicit county level has no row for in the county, with no geocoder request', async () => {
+    const err = await resolve('400 Broad St, Seattle, WA 98109', 'county', '033').catch(
+      (e: unknown) => e,
+    );
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'county_scope_unsupported',
+        geographyType: 'county',
+        attemptedTypes: ['county'],
+        countyFips: '033',
+        recovery: {
+          hint: 'Check the name and county_fips, or drop county_fips to resolve it as a street address.',
+        },
+      },
+    });
+    expect((err as { message: string }).message).toBe(
+      'No county named "400 Broad St, Seattle, WA 98109" has code 033, and county_fips does not apply to a street address, which already resolves to one county on its own.',
+    );
+    expect(requestedUrls).toHaveLength(1);
+    expect(requestedUrls[0]).toContain('TIGERweb/State_County/MapServer/1/query');
+    expect(whereClauses()).toEqual([
+      "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE, WA 98109%' AND COUNTY='033'",
+    ]);
+  });
+
+  /** Every tract is named "Census Tract <number>", so a name that starts with a number is no tract's. */
+  it('rejects a street address at an explicit tract level in a county before any request', async () => {
+    const err = await resolve('400 Broad St, Seattle, WA 98109', 'tract', '033').catch(
+      (e: unknown) => e,
+    );
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'county_scope_unsupported',
+        geographyType: 'tract',
+        countyFips: '033',
+        recovery: { hint: 'Drop county_fips to resolve it as a street address.' },
+      },
+    });
+    expect((err as { data: object }).data).not.toHaveProperty('attemptedTypes');
+    expect((err as { message: string }).message).toBe(
+      'Every tract is named "Census Tract <number>", so "400 Broad St, Seattle, WA 98109" reads as a street address, and county_fips does not apply to a street address, which already resolves to one county on its own.',
+    );
+    expect(requestedUrls).toHaveLength(0);
+  });
+
+  it('places a scoped miss of a numbered name in the state its suffix names', async () => {
+    const err = await resolve('99999 UT, MN', 'county subdivision', '061').catch((e: unknown) => e);
+
+    expect((err as { message: string }).message).toBe(
+      'No county subdivision named "99999 UT" in MN lies in county 061, and county_fips does not apply to a street address, which already resolves to one county on its own.',
+    );
+  });
+
   it('names the county scope in the no_match hint so it is not re-run unchanged', async () => {
     queue({ features: [] });
 
@@ -1678,6 +1753,262 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
     // #121: a name from the state-name table is searched by its postal code, with no suffix scope.
     expect(whereClauses()).toEqual(["STUSAB='GA'"]);
   });
+
+  /**
+   * #126: a suffix shaped like a list of postal codes scopes the lookup by its first member that is
+   * a state or territory code. One with no such member scopes nothing, so it stays in the name,
+   * searched whole in every state, and the miss names it — the lookup never drops it and answers
+   * from whichever state has the rest of the name.
+   */
+  describe('a suffix that names no state or territory', () => {
+    const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+    const PLACE_LEVEL_OTHERS =
+      'state, county subdivision, tract, metropolitan statistical area/micropolitan statistical area, combined statistical area, consolidated city, zip code tabulation area, economic place';
+    const OUTSIDE =
+      'Census geographies cover only the 50 states, DC, and the five territories (AS, GU, MP, PR, VI), so a place outside them has none.';
+
+    /** The names with their suffix dropped, answered as a lookup that dropped the suffix would get them. */
+    const serveStripped = () => {
+      route(INCORPORATED, "UPPER(NAME) LIKE '%VANCOUVER%'", {
+        features: [
+          feature({ NAME: 'Vancouver city', BASENAME: 'Vancouver', STATE: '53', PLACE: '74060' }),
+        ],
+      });
+      route(INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%'", {
+        features: [
+          feature({ NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53', PLACE: '63000' }),
+        ],
+      });
+      route(INCORPORATED, "UPPER(NAME) LIKE '%PORTLAND%'", {
+        features: [
+          feature({ NAME: 'Portland city', BASENAME: 'Portland', STATE: '41', PLACE: '59000' }),
+          feature({ NAME: 'Portland city', BASENAME: 'Portland', STATE: '23', PLACE: '60545' }),
+        ],
+      });
+      route(INCORPORATED, "UPPER(NAME) LIKE '%TORONTO%'", {
+        features: [
+          feature({ NAME: 'Toronto city', BASENAME: 'Toronto', STATE: '39', PLACE: '77112' }),
+        ],
+      });
+    };
+
+    it.each([
+      ['Vancouver, BC', 'BC'],
+      ['Vancouver, bc', 'bc'],
+      ['Seattle, XX', 'XX'],
+      ['Seattle XX', 'XX'],
+      ['Portland, UK', 'UK'],
+      ['Toronto ON', 'ON'],
+      ['Seattle, XX-YY', 'XX-YY'],
+      ['Seattle, xx-yy-zz', 'xx-yy-zz'],
+      ['Toronto ON-QC', 'ON-QC'],
+    ])('misses "%s" in every state, naming the suffix %s as given', async (name, suffix) => {
+      serveStripped();
+
+      const err = await resolve(name).catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'no_match', attemptedTypes: ['place', 'county'] },
+      });
+      expect((err as { message: string }).message).toBe(
+        `No place or county matched "${name}": "${suffix}" is not the postal code of a US state, DC, or territory.`,
+      );
+      expect(hintOf(err)).toBe(
+        `${OUTSIDE} For a US geography, replace the suffix with its state's postal code (e.g., "Portland, OR"), set geography_type to search a different level (${PLACE_LEVEL_OTHERS}), or pass a full street address.`,
+      );
+      expect(hintOf(err)).not.toContain('Add the state abbreviation');
+      // The whole name, suffix included, is what every level searched — in no one state.
+      expect(whereClauses()[0]).toBe(`UPPER(NAME) LIKE '%${name.toUpperCase()}%'`);
+      for (const where of whereClauses()) expect(where).not.toContain('STATE=');
+    });
+
+    it('names the county scope beside the suffix, and says to drop it', async () => {
+      const err = await resolve('Springfield, XX', undefined, '001').catch((e: unknown) => e);
+
+      expect((err as { message: string }).message).toBe(
+        'No county matched "Springfield, XX" with code 001: "XX" is not the postal code of a US state, DC, or territory.',
+      );
+      expect(hintOf(err)).toContain('(e.g., "Portland, OR"), drop county_fips, set geography_type');
+    });
+
+    it.each([
+      [CBSA, 'Seattle-Tacoma, XX', 'XX', 'SEATTLE'],
+      ['combined statistical area', 'Seattle-Tacoma, XX', 'XX', 'SEATTLE'],
+      [CBSA, 'Omaha-Council Bluffs, XX-YY', 'XX-YY', 'OMAHA'],
+    ] as const)(
+      'misses a %s named "%s" with no leading-city query',
+      async (level, name, suffix, leading) => {
+        const err = await resolve(name, level).catch((e: unknown) => e);
+
+        expect(err).toMatchObject({ data: { reason: 'no_match', attemptedTypes: [level] } });
+        expect((err as { message: string }).message).toBe(
+          `No ${level} matched "${name}": "${suffix}" is not the postal code of a US state, DC, or territory.`,
+        );
+        expect(hintOf(err)).toBe(
+          `${OUTSIDE} For a US area, replace the suffix with the postal code of a state it spans (e.g., "Seattle-Tacoma, WA"), or name the area by a single city it contains.`,
+        );
+        expect(whereClauses()[0]).toBe(`UPPER(NAME) LIKE '%${name.toUpperCase()}%'`);
+        expect(whereClauses()).not.toContain(`UPPER(NAME) LIKE '%${leading}%'`);
+      },
+    );
+
+    it.each([
+      ['Seattle, WA-XX'],
+      ['Seattle, XX-WA'],
+      ['Seattle, XX-YY-WA'],
+      ['seattle, xx-wa'],
+      ['Seattle XX-WA'],
+    ])('scopes "%s" by its first member that names a state', async (name) => {
+      route(INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
+        features: [
+          feature({ NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53', PLACE: '63000' }),
+        ],
+      });
+
+      await expect(resolve(name)).resolves.toMatchObject({ stateFips: '53', placeFips: '63000' });
+      expect(whereClauses()[0]).toMatch(/^UPPER\(NAME\) LIKE '%SEATTLE%' AND STATE='53'$/i);
+    });
+
+    it.each([
+      ['Omaha-Council Bluffs, NE-XX'],
+      ['Omaha-Council Bluffs, XX-NE'],
+      ['Omaha-Council Bluffs, NE-IA'],
+    ])('scopes the CBSA "%s" through the state it names', async (name) => {
+      route('CBSA/MapServer/3', "UPPER(NAME) LIKE '%OMAHA-COUNCIL BLUFFS%'", {
+        features: [
+          feature({
+            NAME: 'Omaha-Council Bluffs, NE-IA Metro Area',
+            BASENAME: 'Omaha-Council Bluffs, NE-IA',
+            GEOID: '36540',
+          }),
+        ],
+      });
+
+      await expect(resolve(name, CBSA)).resolves.toMatchObject({ fipsSummary: '36540' });
+      expect(whereClauses()).toHaveLength(2);
+    });
+
+    it.each(['Saipan, CM', 'Saipan, cm', 'Saipan CM', 'Saipan, MP'])(
+      'reads "%s" in the Northern Mariana Islands, CM being its postal code before MP',
+      async (name) => {
+        route('State_County/MapServer/1', "UPPER(NAME) LIKE '%SAIPAN%' AND STATE='69'", {
+          features: [
+            feature({
+              NAME: 'Saipan Municipality',
+              BASENAME: 'Saipan',
+              STATE: '69',
+              COUNTY: '110',
+            }),
+          ],
+        });
+
+        await expect(resolve(name)).resolves.toMatchObject({
+          geographyType: 'county',
+          stateFips: '69',
+          countyFips: '110',
+        });
+      },
+    );
+
+    it('reads a bare "CM" as the Northern Mariana Islands at the state level', async () => {
+      route('State_County/MapServer/0', "STUSAB='MP'", {
+        features: [
+          feature({
+            NAME: 'Commonwealth of the Northern Mariana Islands',
+            BASENAME: 'Commonwealth of the Northern Mariana Islands',
+            STATE: '69',
+            STUSAB: 'MP',
+          }),
+        ],
+      });
+
+      await expect(resolve('CM')).resolves.toMatchObject({
+        geographyType: 'state',
+        stateFips: '69',
+      });
+      expect(whereClauses()).toEqual(["STUSAB='MP'"]);
+    });
+
+    /**
+     * Every postal code TIGERweb's state layer holds (all 56 rows, checked 2026-12-09), plus CM,
+     * with the FIPS code its lookup is scoped by.
+     */
+    const POSTAL_CODES = (
+      'AL01 AK02 AZ04 AR05 CA06 CO08 CT09 DE10 DC11 FL12 GA13 HI15 ID16 IL17 IN18 IA19 KS20 KY21 ' +
+      'LA22 ME23 MD24 MA25 MI26 MN27 MS28 MO29 MT30 NE31 NV32 NH33 NJ34 NM35 NY36 NC37 ND38 OH39 ' +
+      'OK40 OR41 PA42 RI44 SC45 SD46 TN47 TX48 UT49 VT50 VA51 WA53 WV54 WI55 WY56 AS60 GU66 MP69 ' +
+      'PR72 VI78 CM69'
+    )
+      .split(' ')
+      .map((code) => [code.slice(0, 2), code.slice(2)] as const);
+
+    it.each(POSTAL_CODES)(
+      'scopes by %s (state %s) after a comma in either case and bare, alone or in a list',
+      async (abbr, fips) => {
+        for (const form of [
+          `Somewhere, ${abbr}`,
+          `Somewhere, ${abbr.toLowerCase()}`,
+          `Somewhere ${abbr}`,
+          `Somewhere, XX-${abbr}`,
+          `Somewhere, ${abbr.toLowerCase()}-xx`,
+          `Somewhere XX-YY-${abbr}`,
+        ]) {
+          requestedUrls = [];
+          await resolve(form, 'place').catch(() => undefined);
+          expect(whereClauses()[0], form).toBe(
+            `UPPER(NAME) LIKE '%SOMEWHERE%' AND STATE='${fips}'`,
+          );
+        }
+      },
+    );
+  });
+});
+
+/**
+ * Resolving a name takes thread CPU time linear in its length: from 5,000 to 320,000 characters,
+ * a call's time grows by no more than four times the growth in length, and no call takes 100 ms.
+ */
+describe('GeographyService.resolveGeography — time linear in the length of the name', () => {
+  const BASE_CHARS = 5_000;
+  const MAX_CALL_MS = 100;
+
+  /** Thread CPU time of one resolution, in ms. A ZCTA is looked up by code, so this sends no request. */
+  const cpuMs = async (name: string) => {
+    const started = process.threadCpuUsage();
+    await resolve(name, 'zip code tabulation area').catch(() => undefined);
+    const { user, system } = process.threadCpuUsage(started);
+    return (user + system) / 1000;
+  };
+
+  it.each([
+    ['a single line', (chars: number) => `a${' '.repeat(chars)}x`],
+    ['breaks throughout', (chars: number) => `a${'  \r\n'.repeat(chars / 4)}x`],
+    ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+  ])(
+    'grows linearly on %s, doubling from 5,000 to 320,000 characters',
+    async (_shape, build) => {
+      const base = build(BASE_CHARS);
+      for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
+        const large = build(chars);
+        /**
+         * The baseline is timed again beside each run at this size, and the least of the runs is
+         * kept: a pause or a slower core only ever adds time.
+         */
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        let leastMs = Number.POSITIVE_INFINITY;
+        for (let run = 0; run < 5; run++) {
+          const baseMs = await cpuMs(base);
+          const largeMs = await cpuMs(large);
+          leastMs = Math.min(leastMs, largeMs);
+          leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
+        }
+        expect(leastMs, `${chars} characters`).toBeLessThan(MAX_CALL_MS);
+        expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
+      }
+    },
+    0,
+  );
 });
 
 describe('GeographyService.resolveGeography — case-insensitive matching', () => {
@@ -2258,6 +2589,59 @@ describe('GeographyService.resolveGeography — addresses', () => {
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toContain('layers=all');
   });
+
+  /**
+   * #132: at an explicit level the name is looked up there first, as given and never respelled —
+   * the place level would otherwise retry it with its accent-bearing letters wildcarded — and only
+   * a level with no row for it sends it to the geocoder.
+   */
+  it.each([
+    [
+      'place',
+      ['Places_CouSub_ConCity_SubMCD/MapServer/4', 'Places_CouSub_ConCity_SubMCD/MapServer/5'],
+    ],
+    ['county', ['State_County/MapServer/1']],
+  ] as const)(
+    'looks a street address up once by name at an explicit %s level, then resolves it through the geocoder',
+    async (level, layers) => {
+      // The geocoder's URL carries no layer path or WHERE clause.
+      route('', '', broadSt(true));
+
+      const result = await resolve('400 Broad St, Seattle, WA 98109', level);
+
+      expect(result).toMatchObject({
+        geographyType: 'tract',
+        tractFips: '007101',
+        fipsSummary: '007101',
+      });
+      // TIGERweb answered, so there is no fallback to disclose.
+      expect(result).not.toHaveProperty('nameLookupUnavailable');
+      const tigerweb = requestedUrls.slice(0, -1);
+      expect(tigerweb.map((url) => url.match(/TIGERweb\/([^?]+)\/query/)?.[1])).toEqual(layers);
+      expect(whereClauses().slice(0, -1)).toEqual(
+        layers.map(() => "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE, WA 98109%'"),
+      );
+      expect(requestedUrls.at(-1)).toContain('geocoding.geo.census.gov');
+    },
+  );
+
+  /**
+   * A tract is named "Census Tract <number>" and a ZCTA "ZCTA5 <code>", so no name on either level
+   * starts with a number: a street address there goes straight to the geocoder, as auto-detected.
+   */
+  it.each(['tract', 'zip code tabulation area'] as const)(
+    'sends a street address at an explicit %s level straight to the geocoder, with no TIGERweb request',
+    async (level) => {
+      route('', '', broadSt(true));
+
+      const result = await resolve('400 Broad St, Seattle, WA 98109', level);
+
+      expect(result).toMatchObject({ geographyType: 'tract', tractFips: '007101' });
+      expect(result).not.toHaveProperty('nameLookupUnavailable');
+      expect(requestedUrls).toHaveLength(1);
+      expect(requestedUrls[0]).toContain('geocoding.geo.census.gov');
+    },
+  );
 
   it.each([
     [
@@ -4014,6 +4398,65 @@ describe('GeographyService.resolveGeography — county subdivisions', () => {
     });
   });
 
+  /** #126: "II" is no state, so it stays in the name — the subdivision is "District II". */
+  it('searches "District II" whole and lists both West Virginia subdivisions of that name', async () => {
+    route(SUBDIVISION_LAYER, subdivisionClause('DISTRICT II'), {
+      features: [
+        subdivisionRow('District II', 'II', '54', '087', '90918', 'S'),
+        subdivisionRow('District II', 'II', '54', '055', '90912', 'S'),
+        subdivisionRow('District III', 'III', '54', '087', '90930', 'S'),
+      ],
+    });
+    // What a lookup that dropped "II" would find.
+    route(SUBDIVISION_LAYER, subdivisionClause('DISTRICT'), {
+      features: [subdivisionRow('District township', 'District', '42', '011', '19312', 'A')],
+    });
+
+    const err = await resolve('District II', 'county subdivision').catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      data: {
+        reason: 'ambiguous_name',
+        candidates: [
+          { stateFips: '54', countyFips: '087', fipsSummary: '90918' },
+          { stateFips: '54', countyFips: '055', fipsSummary: '90912' },
+        ],
+      },
+    });
+    expect(whereClauses()).toEqual([subdivisionClause('DISTRICT II')]);
+  });
+
+  /**
+   * #132: a name that starts with a number is a street address only to auto-detection. At an
+   * explicit level it is that level's name first — Minnesota's unorganized territories "15025 UT"
+   * and "14925 UT" in Itasca County are county subdivisions.
+   */
+  it.each([
+    ['15025 UT, MN', undefined, '15025 UT', '00097'],
+    ['15025 UT, MN', '061', '15025 UT', '00097'],
+    ['14925 UT, MN', undefined, '14925 UT', '00095'],
+  ])(
+    'resolves "%s" (county_fips %s) at an explicit level from one TIGERweb request, with no geocoder request',
+    async (name, county, term, code) => {
+      route(SUBDIVISION_LAYER, subdivisionClause(term, '27', county), {
+        features: [subdivisionRow(term, term.split(' ')[0] ?? '', '27', '061', code, 'F')],
+      });
+
+      const result = await resolve(name, 'county subdivision', county);
+
+      expect(result).toEqual({
+        name: term,
+        geographyType: 'county subdivision',
+        stateFips: '27',
+        countyFips: '061',
+        countySubdivisionFips: code,
+        fipsSummary: code,
+      });
+      expect(requestedLayers()).toEqual([SUBDIVISION_LAYER]);
+      expect(whereClauses()).toEqual([subdivisionClause(term, '27', county)]);
+    },
+  );
+
   it('names county subdivision among the levels county_fips applies to', async () => {
     const err = await resolve('Seattle, WA', 'place', '033').catch((e: unknown) => e);
     const { message, data } = err as { message: string; data: { recovery: { hint: string } } };
@@ -4661,6 +5104,55 @@ describe('census_resolve_geography over the real GeographyService — subdivisio
     );
   });
 
+  /** #132 */
+  it('returns a county subdivision named with a leading number on both surfaces', async () => {
+    route(SUBDIVISION_LAYER, subdivisionClause('15025 UT', '27'), {
+      features: [subdivisionRow('15025 UT', '15025', '27', '061', '00097', 'F')],
+    });
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '15025 UT, MN',
+      geography_type: 'county subdivision',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({
+      name: '15025 UT',
+      geography_type: 'county subdivision',
+      state_fips: '27',
+      county_fips: '061',
+      county_subdivision_fips: '00097',
+      fips_summary: '00097',
+    });
+    const text = textOf(result);
+    expect(text).toContain('## Resolved: 15025 UT');
+    expect(text).toContain('**County subdivision FIPS:** `00097`');
+  });
+
+  /** #126 */
+  it('returns the miss of a suffix that names no state, with its hint, on both surfaces', async () => {
+    const result = await runToolContract(censusResolveGeography, { name: 'Vancouver, BC' });
+
+    const message =
+      'No place or county matched "Vancouver, BC": "BC" is not the postal code of a US state, DC, or territory.';
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message,
+        data: {
+          reason: 'no_match',
+          recovery: { hint: expect.stringContaining('replace the suffix') },
+        },
+      },
+    });
+    const { hint } = (
+      result.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery;
+    expect(textOf(result)).toContain(message);
+    expect(textOf(result)).toContain(hint);
+  });
+
   it('names the town beside a county answer, as a notice on both surfaces', async () => {
     servePlymouth();
 
@@ -4940,6 +5432,170 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     },
   );
 
+  /** A street address the geocoder locates, and the geocoder's answer for it. */
+  const ADDRESS = '400 Broad St, Seattle, WA 98109';
+  const ADDRESS_LOCATED = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: '400 BROAD ST, SEATTLE, WA, 98109',
+          geographies: { 'Census Tracts': [{ STATE: '53', COUNTY: '033', TRACT: '007101' }] },
+        },
+      ],
+    },
+  };
+
+  /**
+   * #132: the lookup by name an explicit level adds for a name that starts with a number is one
+   * attempt, and its failure leaves a street address to the geocoder — the answer the call gave
+   * before the lookup existed.
+   */
+  describe('the lookup by name an explicit level adds before the geocoder', () => {
+    /** A refusal (a 4xx other than 408, 425, and 429) answers a retry the same way. */
+    it.each([
+      ['500', true],
+      ['503', true],
+      ['404', false],
+      ['403', false],
+      ['network error', true],
+      ['timeout', true],
+      ['an HTML page', true],
+      ['a body that is not JSON', true],
+    ] as const)(
+      'falls through to the geocoder after one attempt when TIGERweb fails with a %s, and says whether a retry can check the name',
+      async (failure, retryable) => {
+        route('', '', ADDRESS_LOCATED);
+        failHost(TIGERWEB_HOST, failure);
+
+        const outcome = await settle(resolve(ADDRESS, 'county'));
+
+        expect(outcome).toMatchObject({
+          value: {
+            geographyType: 'tract',
+            tractFips: '007101',
+            nameLookupUnavailable: { level: 'county', retryable },
+          },
+        });
+        expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+        expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
+      },
+    );
+
+    it('keeps the TIGERweb failure when the geocoder matches no address either', async () => {
+      route('', '', { result: { addressMatches: [] } });
+      failHost(TIGERWEB_HOST, '503');
+
+      const outcome = await settle(resolve('15025 UT, MN', 'county subdivision'));
+
+      expect(outcome).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: 'TIGERweb answered HTTP 503.',
+          data: {
+            reason: 'resolution_unavailable',
+            status: 503,
+            retryable: true,
+            recovery: { hint: expect.stringMatching(/^Retry the request/) },
+          },
+        },
+      });
+      expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
+    });
+
+    it('keeps every retry when county_fips leaves no geocoder to fall through to', async () => {
+      failHost(TIGERWEB_HOST, '503');
+
+      const outcome = await settle(resolve('15025 UT, MN', 'county subdivision', '061'));
+
+      expect(outcome).toMatchObject({
+        error: { data: { reason: 'resolution_unavailable', retryAttempts: 4 } },
+      });
+      expect(attemptsAt(TIGERWEB_HOST)).toEqual([4]);
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([]);
+    });
+
+    it('keeps a cancellation during the lookup a cancellation, with no geocoder request', async () => {
+      const controller = new AbortController();
+      const fetchStub = vi.mocked(globalThis.fetch);
+      const answer = fetchStub.getMockImplementation();
+      fetchStub.mockImplementation((url, init) => {
+        if (new URL(String(url)).hostname !== TIGERWEB_HOST) return answer!(url, init);
+        requestedUrls.push(String(url));
+        controller.abort();
+        return hang(init);
+      });
+
+      const outcome = await settle(
+        getGeographyService().resolveGeography(
+          { name: ADDRESS, geographyType: 'county' },
+          createMockContext({ signal: controller.signal }),
+        ),
+      );
+
+      expect(outcome).toMatchObject({ error: { code: JsonRpcErrorCode.RequestCancelled } });
+      expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([]);
+    });
+
+    /**
+     * 6.4: the fallback is disclosed on both client surfaces, ahead of the result's other notes.
+     * Only a transient failure promises that a retry checks the name; a refusal would answer the
+     * retry the same way.
+     */
+    it.each([
+      [
+        '503',
+        "The county lookup of the name as given could not reach TIGERweb, so this is the Census Geocoder's match of the name read as a street address; retrying checks the name at the county level.",
+      ],
+      [
+        '404',
+        "TIGERweb refused the county lookup of the name as given, so this is the Census Geocoder's match of the name read as a street address; the name was not checked at the county level.",
+      ],
+    ] as const)(
+      'discloses the fallback after a TIGERweb %s as a notice on both surfaces',
+      async (failure, fallback) => {
+        route('', '', ADDRESS_LOCATED);
+        failHost(TIGERWEB_HOST, failure);
+
+        const outcome = await settle(
+          runToolContract(censusResolveGeography, { name: ADDRESS, geography_type: 'county' }),
+        );
+
+        const result = (
+          outcome as {
+            value: {
+              isError?: boolean;
+              structuredContent: { notice?: string };
+              content: Array<{ text?: string }>;
+            };
+          }
+        ).value;
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ tract_fips: '007101' });
+        expect(result.structuredContent.notice?.startsWith(`${fallback} Tract 007101`)).toBe(true);
+        expect(result.content.map((c) => c.text ?? '').join('\n')).toContain(fallback);
+      },
+    );
+
+    it('adds no fallback notice when TIGERweb answers the lookup and the geocoder resolves the address', async () => {
+      route('', '', ADDRESS_LOCATED);
+
+      const outcome = await settle(
+        runToolContract(censusResolveGeography, { name: ADDRESS, geography_type: 'county' }),
+      );
+
+      const result = (
+        outcome as {
+          value: { structuredContent: { notice?: string }; content: Array<{ text?: string }> };
+        }
+      ).value;
+      expect(result.structuredContent).toMatchObject({ tract_fips: '007101' });
+      expect(result.structuredContent.notice).toMatch(/^Tract 007101 is a 2020 census tract/);
+      expect(result.content.map((c) => c.text ?? '').join('\n')).not.toContain('TIGERweb');
+    });
+  });
+
   it('names the upstream status as a field, never the upstream body', async () => {
     failHost(TIGERWEB_HOST, '503');
 
@@ -5017,6 +5673,207 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     expect(attemptsAt(TIGERWEB_HOST)).toEqual([4]);
   });
 
+  /** Answer every request to `host` with `status` and a Retry-After of `wait`, and `body`. */
+  const answerWithWait = (host: string, status: number, wait: string, body: string) => {
+    const fetchStub = vi.mocked(globalThis.fetch);
+    const answer = fetchStub.getMockImplementation();
+    fetchStub.mockImplementation((url, init) => {
+      if (new URL(String(url)).hostname !== host) return answer!(url, init);
+      requestedUrls.push(String(url));
+      return Promise.resolve(
+        new Response(body, {
+          status,
+          headers: { 'content-type': 'text/html', 'retry-after': wait },
+        }),
+      );
+    });
+  };
+
+  /**
+   * The wait an upstream asks for in its Retry-After reaches the caller as `data.retryAfter` and the
+   * `retry after` term, whether the retry loop failed fast on a wait past its cap or honored a short
+   * one on every attempt.
+   */
+  it.each([
+    ['TIGERweb', 429, '120', TIGERWEB_HOST, 'Seattle, WA', 'TIGERweb answered HTTP 429.', 1],
+    [
+      'TIGERweb',
+      503,
+      '2',
+      TIGERWEB_HOST,
+      'Seattle, WA',
+      'TIGERweb answered HTTP 503 on all 4 attempts.',
+      4,
+    ],
+    [
+      'the Census Geocoder',
+      503,
+      '120',
+      GEOCODER_HOST,
+      '400 Broad St, Seattle, WA 98109',
+      'The Census Geocoder answered HTTP 503.',
+      1,
+    ],
+  ] as const)(
+    '%s answering HTTP %i with Retry-After %s carries the wait to both surfaces',
+    async (_source, status, wait, host, name, message, attempts) => {
+      answerWithWait(host, status, wait, '<html><body>Upstream failure</body></html>');
+
+      const outcome = await settle(runToolContract(censusResolveGeography, { name }));
+      const result = (
+        outcome as {
+          value: {
+            isError?: boolean;
+            structuredContent?: unknown;
+            content: Array<{ text?: string }>;
+          };
+        }
+      ).value;
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message,
+          data: { reason: 'resolution_unavailable', status, retryable: true, retryAfter: wait },
+        },
+      });
+      const text = result.content.map((c) => c.text ?? '').join('\n');
+      expect(text).toContain(
+        `(reason resolution_unavailable · retryable · retry after \`${wait}\``,
+      );
+      expect(attemptsAt(host)).toEqual([attempts]);
+    },
+  );
+
+  /** The geocoder's 400 is its own path, and carries a Retry-After the same way when it has one. */
+  it.each([
+    [
+      'Address cannot be empty and cannot exceed 100 characters',
+      JsonRpcErrorCode.ValidationError,
+      '(reason address_rejected · retry after `120`',
+    ],
+    [
+      'Invalid vintage in request',
+      JsonRpcErrorCode.ServiceUnavailable,
+      '(reason resolution_unavailable · not retryable · retry after `120`',
+    ],
+  ] as const)(
+    'carries the Retry-After of a geocoder 400 stating "%s" to both surfaces',
+    async (stated, code, terms) => {
+      answerWithWait(
+        GEOCODER_HOST,
+        400,
+        '120',
+        JSON.stringify({ errors: [stated], status: '400' }),
+      );
+
+      const outcome = await settle(
+        runToolContract(censusResolveGeography, { name: '400 Broad St, Seattle, WA 98109' }),
+      );
+      const result = (
+        outcome as {
+          value: {
+            isError?: boolean;
+            structuredContent?: unknown;
+            content: Array<{ text?: string }>;
+          };
+        }
+      ).value;
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code, data: { status: 400, upstreamMessage: stated, retryAfter: '120' } },
+      });
+      expect(result.content.map((c) => c.text ?? '').join('\n')).toContain(terms);
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
+    },
+  );
+
+  /**
+   * Every status the fetch layer turns into an error, by the code it maps to: retryable exactly when
+   * the retry loop retried it — Timeout (408, 425, 504), RateLimited (429), and ServiceUnavailable
+   * (5xx) but 501, which declares the method absent — and every other status a refusal, sent once.
+   */
+  it.each([
+    [300, false],
+    [302, false],
+    [304, false],
+    [400, false],
+    [401, false],
+    [402, false],
+    [403, false],
+    [404, false],
+    [405, false],
+    [406, false],
+    [407, false],
+    [408, true],
+    [409, false],
+    [410, false],
+    [411, false],
+    [412, false],
+    [413, false],
+    [414, false],
+    [415, false],
+    [416, false],
+    [417, false],
+    [418, false],
+    [421, false],
+    [422, false],
+    [423, false],
+    [424, false],
+    [425, true],
+    [426, false],
+    [428, false],
+    [429, true],
+    [431, false],
+    [451, false],
+    [499, false],
+    [500, true],
+    [501, false],
+    [502, true],
+    [503, true],
+    [504, true],
+    [505, true],
+    [507, true],
+    [511, true],
+    [599, true],
+  ] as const)(
+    'reads a TIGERweb HTTP %i as retryable %s, exactly as the retry loop treated it',
+    async (status, retryable) => {
+      const fetchStub = vi.mocked(globalThis.fetch);
+      fetchStub.mockImplementation((url) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(
+          new Response(status === 304 ? null : '<html><body>Upstream failure</body></html>', {
+            status,
+            headers: { 'content-type': 'text/html' },
+          }),
+        );
+      });
+
+      const outcome = await settle(resolve('Seattle, WA'));
+
+      expect(outcome).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: `TIGERweb answered HTTP ${status}${retryable ? ' on all 4 attempts' : ''}.`,
+          data: {
+            reason: 'resolution_unavailable',
+            status,
+            retryable,
+            recovery: {
+              hint: retryable
+                ? 'Retry the request; if it keeps failing, TIGERweb is temporarily unavailable.'
+                : 'The request was refused rather than failing transiently, so retrying it unchanged gets the same status. Resolve the geography by another name or level, or pass FIPS codes already in hand straight to the data tools.',
+            },
+          },
+        },
+      });
+      expect(attemptsAt(TIGERWEB_HOST)).toEqual([retryable ? 4 : 1]);
+    },
+  );
+
   it.each([
     [
       'TIGERweb',
@@ -5088,6 +5945,110 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     const text = result.content.map((c) => c.text ?? '').join('\n');
     expect(text).toContain(error.message);
     expect(text).toContain(`Recovery: ${error.data.recovery.hint}`);
+  });
+
+  /**
+   * A row TIGERweb answers with but the answer cannot be built from is the state of its data, which
+   * a retry reads again unchanged: each is not retryable, and its hint names another way in.
+   */
+  describe('a TIGERweb row the answer cannot be built from', () => {
+    const ECON_INCORPORATED = 'Econ/EconPlaces/MapServer/2';
+    const PLACES_2022 = 'tigerWMS_ACS2022/MapServer/24';
+    const COUNTIES_2022 = 'tigerWMS_ACS2022/MapServer/78';
+    const seattlePolygon = {
+      spatialReference: { wkid: 102100 },
+      features: [
+        {
+          attributes: { PLACE: '63000' },
+          geometry: {
+            rings: [
+              [
+                [0, 0],
+                [0, 1],
+                [1, 0],
+                [0, 0],
+              ],
+            ],
+          },
+        },
+      ],
+    };
+
+    it.each([
+      {
+        row: 'a place row without its place code',
+        args: { name: 'Seattle, WA' },
+        routes: () => {
+          route(INCORPORATED_LAYER, likeClause('SEATTLE', '53'), {
+            features: [feature({ NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53' })],
+          });
+        },
+        message: 'TIGERweb returned a place row without its PLACE code.',
+        shown: 'TIGERweb returned a place row without its PLACE code.',
+        hint: 'Resolve the name spelled another way or at another geography_type, or pass FIPS codes already in hand straight to the data tools.',
+      },
+      {
+        row: 'an economic place row without its state code',
+        args: { name: 'Springfield', geography_type: 'economic place' as const },
+        routes: () => {
+          route(ECON_INCORPORATED, likeClause('SPRINGFIELD'), {
+            features: [
+              feature({ NAME: 'Springfield city', BASENAME: 'Springfield', PLACE: '72000' }),
+            ],
+          });
+        },
+        message:
+          'TIGERweb returned an economic place row (place code 72000) without its STATE code.',
+        shown: 'TIGERweb returned an economic place row (place code 72000) without its STATE code.',
+        hint: 'Query ecnbasic 2022 at geography_level "economic place" with geography_fips "*", parent_fips set to the state it lies in, and an industry predicate, and take the row whose code ends in the place code.',
+      },
+      {
+        row: 'an economic place the county test places in no county',
+        args: { name: 'Seattle, WA', geography_type: 'economic place' as const },
+        routes: () => {
+          route(ECON_INCORPORATED, likeClause('SEATTLE', '53'), {
+            features: [
+              feature({ NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53', PLACE: '63000' }),
+            ],
+          });
+          route(PLACES_2022, "STATE='53' AND PLACE='63000'", seattlePolygon);
+          route(COUNTIES_2022, "STATE='53'", { features: [] });
+        },
+        message: 'TIGERweb placed place 63000 of state 53 in no county.',
+        // The state code is one of the values the hint sends back, so it renders as a code span.
+        shown: 'TIGERweb placed place 63000 of state `53` in no county.',
+        hint: 'Query ecnbasic 2022 at geography_level "economic place" with geography_fips "*", parent_fips "53", and an industry predicate, and take the row whose code ends in the place code.',
+      },
+    ])(
+      'answers $row as not retryable, on both surfaces, after one request each',
+      async ({ args, routes: answer, message, shown, hint }) => {
+        answer();
+
+        const outcome = await settle(runToolContract(censusResolveGeography, args));
+        const result = (
+          outcome as {
+            value: {
+              isError?: boolean;
+              structuredContent?: unknown;
+              content: Array<{ text?: string }>;
+            };
+          }
+        ).value;
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message,
+            data: { reason: 'resolution_unavailable', retryable: false, recovery: { hint } },
+          },
+        });
+        const text = result.content.map((c) => c.text ?? '').join('\n');
+        expect(text).toContain(`Error: ${shown}\n\nRecovery: `);
+        expect(text).toContain('(reason resolution_unavailable · not retryable');
+        expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+      },
+    );
   });
 
   it('keeps a caller cancellation a cancellation, not an unavailable upstream', async () => {
@@ -5460,6 +6421,46 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       expect(text).toContain(error.message);
       expect(text).toContain(`Recovery: ${error.data.recovery.hint}`);
       // Three 15-second attempts and their backoffs fit; a fourth could not finish inside it.
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([3]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    /** #132: the lookup is one attempt, so a hung TIGERweb costs it 10 s of the budget, not 47. */
+    it('spends one 10-second attempt of a hung TIGERweb on the lookup an explicit level adds, and the geocoder still answers', async () => {
+      route('', '', ADDRESS_LOCATED);
+      failHost(TIGERWEB_HOST, 'timeout');
+      const startedAt = Date.now();
+      let settledAt = Number.NaN;
+
+      const outcome = await within(
+        BUDGET_MS,
+        resolve(ADDRESS, 'county').finally(() => {
+          settledAt = Date.now();
+        }),
+      );
+
+      expect(outcome).toMatchObject({ value: { geographyType: 'tract', tractFips: '007101' } });
+      expect(settledAt - startedAt).toBeLessThanOrEqual(10_000);
+      expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('settles inside the budget when TIGERweb and the geocoder both hang', async () => {
+      failHost(TIGERWEB_HOST, 'timeout');
+      failHost(GEOCODER_HOST, 'timeout');
+
+      const outcome = await within(BUDGET_MS, resolve(ADDRESS, 'county'));
+
+      expect(outcome).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message:
+            "The Census Geocoder did not finish answering within the call's 50 s upstream budget.",
+          data: { reason: 'resolution_unavailable', callDeadlineExceeded: true },
+        },
+      });
+      expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+      // The 40 s TIGERweb left fit two 15-second attempts and their backoff, and part of a third.
       expect(attemptsAt(GEOCODER_HOST)).toEqual([3]);
       expect(vi.getTimerCount()).toBe(0);
     });

@@ -407,6 +407,19 @@ describe('censusResolveGeography', () => {
     expect(level).toContain('000');
   });
 
+  /** #132 */
+  it('describes an explicit level as searched first for a name that starts with a number', () => {
+    const level = censusResolveGeography.input.shape.geography_type.description ?? '';
+    expect(level).toContain(
+      'an explicit level is searched first for a name that starts with a number, which auto-detection reads as a street address: "15025 UT, MN" at "county subdivision"',
+    );
+    expect(level).toContain(
+      'Tract and zip code tabulation area names are generated from their codes ("Census Tract 71.01"), so at those levels such a name goes straight to the geocoder.',
+    );
+    const notice = censusResolveGeography.enrichment?.notice.description ?? '';
+    expect(notice).toContain('could not reach TIGERweb');
+  });
+
   it('hands over an address block group and place, ready for a block-group query', async () => {
     mockResolveGeography.mockResolvedValue({
       name: '400 BROAD ST, SEATTLE, WA, 98109',
@@ -498,7 +511,7 @@ describe('censusResolveGeography', () => {
       '**Congressional district FIPS:** `07` (119th Congress) — use as `geography_fips` at `geography_level` "congressional district" with `state_fips` as `parent_fips`',
       '**State legislative district (upper chamber) FIPS:** `036` — use as `geography_fips` at `geography_level` "state legislative district (upper chamber)" with `state_fips` as `parent_fips`',
       '**State legislative district (lower chamber) FIPS:** `036` — use as `geography_fips` at `geography_level` "state legislative district (lower chamber)" with `state_fips` as `parent_fips`',
-      '**Legislative district year:** `2024` — the state legislative district plan both chamber codes come from',
+      '**Legislative district year:** `2024` — the plan year of the state legislative district codes above',
       '**School district (unified) FIPS:** `07710` — use as `geography_fips` at `geography_level` "school district (unified)" with `state_fips` as `parent_fips`',
       '**School district (elementary) FIPS:** `06300` — use as `geography_fips` at `geography_level` "school district (elementary)" with `state_fips` as `parent_fips`',
       '**School district (secondary) FIPS:** `06330` — use as `geography_fips` at `geography_level` "school district (secondary)" with `state_fips` as `parent_fips`',
@@ -508,6 +521,42 @@ describe('censusResolveGeography', () => {
     ]) {
       expect(text).toContain(line);
     }
+  });
+
+  /** #125: a plan year can come with one chamber's code alone — Nebraska has a single chamber. */
+  it('ties the plan year to whichever chamber codes the result carries, on both surfaces', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: '1445 K ST, LINCOLN, NE, 68508',
+      geographyType: 'tract',
+      stateFips: '31',
+      countyFips: '109',
+      tractFips: '000700',
+      fipsSummary: '000700',
+      stateLegislativeDistrictUpperFips: '028',
+      legislativeDistrictYear: 2024,
+    });
+
+    const result = await runToolContract(censusResolveGeography, {
+      name: '1445 K St, Lincoln, NE 68508',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      state_legislative_district_upper_fips: '028',
+      legislative_district_year: 2024,
+    });
+    expect(result.structuredContent).not.toHaveProperty('state_legislative_district_lower_fips');
+    const text = result.content.map((c) => (c as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain(
+      '**State legislative district (upper chamber) FIPS:** `028` — use as `geography_fips` at `geography_level` "state legislative district (upper chamber)" with `state_fips` as `parent_fips`',
+    );
+    expect(text).toContain(
+      '**Legislative district year:** `2024` — the plan year of the state legislative district codes above',
+    );
+    expect(text).not.toContain('lower chamber');
+    expect(text).not.toContain('both chamber codes');
+    expect(censusResolveGeography.output.shape.legislative_district_year.description).toBe(
+      `The year of the state legislative district plan the chamber codes this result carries come from — upper, lower, or both: the one acs/acs5 ${latestYearOf('acs/acs5')} tabulates.`,
+    );
   });
 
   it('renders none of the address lines for a result that carries none of their fields', () => {
@@ -754,6 +803,45 @@ describe('censusResolveGeography', () => {
 
   const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
     result.content.map((c) => c.text ?? '').join('\n');
+
+  /**
+   * #132: a street address the level's lookup by name could not check. Only a transient TIGERweb
+   * failure promises that a retry checks the name; a refusal answers the retry the same way.
+   */
+  it.each([
+    [
+      true,
+      "The place lookup of the name as given could not reach TIGERweb, so this is the Census Geocoder's match of the name read as a street address; retrying checks the name at the place level.",
+    ],
+    [
+      false,
+      "TIGERweb refused the place lookup of the name as given, so this is the Census Geocoder's match of the name read as a street address; the name was not checked at the place level.",
+    ],
+  ] as const)(
+    'words the street-address fallback from whether the lookup failure was retryable (%s)',
+    async (retryable, fallback) => {
+      mockResolveGeography.mockResolvedValue({
+        name: '400 BROAD ST, SEATTLE, WA, 98109',
+        geographyType: 'tract',
+        stateFips: '53',
+        countyFips: '033',
+        tractFips: '007101',
+        fipsSummary: '007101',
+        nameLookupUnavailable: { level: 'place', retryable },
+      });
+
+      const result = await runToolContract(censusResolveGeography, {
+        name: '400 Broad St, Seattle, WA 98109',
+        geography_type: 'place',
+      });
+
+      const { notice } = result.structuredContent as { notice: string };
+      expect(notice.startsWith(`${fallback} Tract 007101 is a 2020 census tract`)).toBe(true);
+      expect(readNotice(result)).toBe(notice);
+      expect(textOf(result)).toContain(fallback);
+      expect(result.structuredContent).not.toHaveProperty('name_lookup_unavailable');
+    },
+  );
 
   it('returns a county subdivision with its own code and the county_fips it is queried under', async () => {
     mockResolveGeography.mockResolvedValue({
@@ -1134,6 +1222,9 @@ describe('censusResolveGeography — a resolved tract is a 2020 tract (#94)', ()
     expect(entry?.when).toContain('HTTP error');
     expect(entry?.when).toContain('did not answer in time');
     expect(entry?.when).toContain("the call's 50-second upstream budget");
+    expect(entry?.when).toContain(
+      'A request either service refused outright, rather than failing transiently, is marked not retryable, as is a row missing its code.',
+    );
     expect(entry?.recovery).toBe(
       'Retry the request; if it keeps failing, the Census geography service is temporarily unavailable.',
     );

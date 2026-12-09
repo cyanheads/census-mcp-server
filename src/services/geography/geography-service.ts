@@ -12,7 +12,12 @@ import {
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout, type RequestContext, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  defaultIsTransient,
+  fetchWithTimeout,
+  type RequestContext,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 import {
   type CensusRequestContext as Context,
   censusCallContext,
@@ -55,23 +60,25 @@ const subjectOf = (upstream: GeographyUpstream) =>
 const retryHint = (upstream: GeographyUpstream) =>
   `Retry the request; if it keeps failing, ${upstream} is temporarily unavailable.`;
 
-/** Codes `withRetry` retries — the failures a later attempt can outlast. */
-const TRANSIENT_CODES: ReadonlySet<number> = new Set([
-  JsonRpcErrorCode.ServiceUnavailable,
-  JsonRpcErrorCode.Timeout,
-  JsonRpcErrorCode.RateLimited,
-]);
-
 /** The body the Census Geocoder answers a request it rejects with. */
 const GeocoderRejectionSchema = z.object({ errors: z.array(z.string()).min(1) });
+
+/**
+ * The wait an HTTP failure's Retry-After asked for, as the fetch layer captured it, ready to spread
+ * into the error rebuilt from it — the caller sees it as `data.retryAfter` and a `retry after` term.
+ */
+const upstreamWait = (error: McpError) =>
+  error.data?.retryAfter === undefined ? undefined : { retryAfter: error.data.retryAfter };
 
 /**
  * Label a transport failure of TIGERweb or the Census Geocoder — an HTTP error status, a network
  * error, or a per-attempt timeout, after the retries `withRetry` gave it — with the
  * `resolution_unavailable` reason census_resolve_geography declares, under the ServiceUnavailable
- * code it declares that reason with, and the step that follows. A status a retry can outlast (5xx,
- * 429) is retryable; any other 4xx refuses the request as sent and is not. The upstream's body never
- * reaches the error: the status is the diagnosis. The resolution's upstream budget running out
+ * code it declares that reason with, and the step that follows. A status is retryable exactly when
+ * `defaultIsTransient`, the predicate `withRetry` retries on, calls it transient — 408, 425, 429,
+ * and every 5xx but 501, which declares the method absent; any other status refuses the request as
+ * sent and is not. The upstream's body never reaches the error: the status is the diagnosis, beside
+ * the wait its Retry-After asked for when it sent one. The resolution's upstream budget running out
  * partway through a request's attempts and backoffs is {@link budgetSpent}. A caller cancellation,
  * and every failure this service already classified (an HTML page, an unparseable body, an ArcGIS
  * error), pass through unchanged.
@@ -92,7 +99,7 @@ function upstreamFailure(error: unknown, upstream: GeographyUpstream, ctx: Conte
 
   if (source === 'FetchHttpError') {
     const status = error.data?.status;
-    const retryable = TRANSIENT_CODES.has(error.code) && error.data?.retryable !== false;
+    const retryable = defaultIsTransient(error);
     return new McpError(
       JsonRpcErrorCode.ServiceUnavailable,
       `${subject} answered HTTP ${String(status)}${tries}.`,
@@ -100,6 +107,7 @@ function upstreamFailure(error: unknown, upstream: GeographyUpstream, ctx: Conte
         ...labelled,
         status,
         retryable,
+        ...upstreamWait(error),
         recovery: {
           hint: retryable
             ? retryHint(upstream)
@@ -161,6 +169,14 @@ function budgetLeftMs(ctx: Context, upstream: GeographyUpstream): number {
 }
 
 /**
+ * A request TIGERweb or the Census Geocoder could not answer — any failure labelled
+ * `resolution_unavailable`, a refusal and a spent budget included — for a lookup the resolution
+ * can do without.
+ */
+const upstreamUnavailable = (error: unknown): error is McpError =>
+  error instanceof McpError && error.data?.reason === 'resolution_unavailable';
+
+/**
  * The whole statement the Census Geocoder answers with when it refuses a request parameter this
  * server sets — "Invalid vintage in request", "Invalid benchmark in request". Matched whole, since a
  * statement about the address can quote words of it ("1 Vintage Ave").
@@ -200,6 +216,7 @@ function geocoderFailure(error: unknown, ctx: Context): unknown {
         status: 400,
         retryable: false,
         upstreamMessage: stated,
+        ...upstreamWait(error),
         recovery: {
           hint: 'Every street address fails this way until the server asks for a vintage and benchmark the geocoder serves; resolve the city or county by name instead (e.g., "Seattle, WA"), or pass FIPS codes already in hand straight to the data tools.',
         },
@@ -213,6 +230,7 @@ function geocoderFailure(error: unknown, ctx: Context): unknown {
       reason: 'address_rejected',
       status: 400,
       ...(stated && { upstreamMessage: stated }),
+      ...upstreamWait(error),
       recovery: {
         hint: 'Send a shorter or corrected address — house number, street, city, state, and ZIP code are enough — or resolve the city or county by name instead (e.g., "Seattle, WA").',
       },
@@ -237,6 +255,14 @@ const BOUNDARIES_2022 = {
 
 const ECONOMIC_PLACE = 'economic place' satisfies GeographyType;
 const COUNTY_SUBDIVISION = 'county subdivision' satisfies GeographyType;
+
+/**
+ * The step after an economic place's 8-digit code could not be completed from TIGERweb: read it off
+ * the state's own ecnbasic 2022 rows, by the place code the error's message states. `parentFips` is
+ * the `parent_fips` clause — the state's code, quoted, or how to choose one.
+ */
+const economicPlaceListing = (parentFips: string) =>
+  `Query ecnbasic 2022 at geography_level "economic place" with geography_fips "*", parent_fips ${parentFips}, and an industry predicate, and take the row whose code ends in the place code.`;
 
 /**
  * The twelve states whose county subdivisions — towns and townships — are general-purpose local
@@ -293,6 +319,11 @@ interface TigerwebLayerSpec {
   countyScoped: boolean;
   /** Layer IDs making up this level — queried together, since a level can span two of them. */
   layers: number[];
+  /**
+   * The form every name on this level takes, when the Census generates it from the level's code
+   * rather than a name anyone gave it — no such name starts with a number.
+   */
+  namedByCode?: string;
   outFields: string;
   /** MapServer service, relative to the TIGERweb services root (`TIGERweb/…` or `Econ/…`). */
   service: string;
@@ -367,6 +398,7 @@ const TIGERWEB_LAYERS = {
   tract: {
     service: 'TIGERweb/Tracts_Blocks',
     layers: [0],
+    namedByCode: '"Census Tract <number>"',
     outFields: 'NAME,BASENAME,STATE,COUNTY,TRACT',
     codeField: 'TRACT',
     codeLength: 6,
@@ -415,6 +447,7 @@ const TIGERWEB_LAYERS = {
   'zip code tabulation area': {
     service: 'TIGERweb/PUMA_TAD_TAZ_UGA_ZCTA',
     layers: [1],
+    namedByCode: '"ZCTA5 <code>"',
     outFields: 'NAME,BASENAME,GEOID,ZCTA5',
     codeField: 'GEOID',
     codeLength: 5,
@@ -548,6 +581,15 @@ const STATE_ABBR_TO_FIPS: Record<string, string> = Object.fromEntries(
   US_STATES.map((s) => [s.abbr, s.fips]),
 );
 
+/**
+ * Retired postal codes still read as the state they named: CM, the Northern Mariana Islands' code
+ * until MP replaced it.
+ */
+const POSTAL_CODE_ALIASES: ReadonlyMap<string, string> = new Map([['CM', 'MP']]);
+
+/** The current postal code an uppercase two-letter code reads as — itself, or the code it was retired for. */
+const currentPostalCode = (code: string) => POSTAL_CODE_ALIASES.get(code) ?? code;
+
 /** 2-digit state FIPS → postal abbreviation, for naming the state on layers without `STUSAB`. */
 const STATE_FIPS_TO_ABBR: Record<string, string> = Object.fromEntries(
   US_STATES.map((s) => [s.fips, s.abbr]),
@@ -569,7 +611,9 @@ const STATE_NAME_TO_ABBR = new Map<string, string>([
  * state layer is then searched by.
  */
 const statePostalCode = (trimmed: string): string | undefined =>
-  /^[A-Z]{2}$/.test(trimmed) ? trimmed : STATE_NAME_TO_ABBR.get(trimmed.toLowerCase());
+  /^[A-Z]{2}$/.test(trimmed)
+    ? currentPostalCode(trimmed)
+    : STATE_NAME_TO_ABBR.get(trimmed.toLowerCase());
 
 /** Candidates listed in an `ambiguous_name` error. */
 const MAX_CANDIDATES = 10;
@@ -585,14 +629,43 @@ const NAME_STATE_LIST = /,\s*([A-Z]{2}(?:-[A-Z]{2})*)\b/;
 /** A state suffix spelled as two-letter abbreviations, one or a hyphenated list, either case. */
 const STATE_LIST_SUFFIX = /^[A-Za-z]{2}(?:-[A-Za-z]{2})*$/;
 
-/** A name with its trailing state split off. */
-interface SplitName {
-  placeName: string;
-  /** First state the suffix names — the one a query is scoped by. */
-  stateAbbr?: string;
+/**
+ * The uppercase two-letter list that ends a name with no comma — "Washington DC", "Seattle XX-WA" —
+ * matched in time linear in the name's length.
+ */
+const BARE_STATE_LIST = /(?<=\S)\s+([A-Z]{2}(?:-[A-Z]{2})*)\s*$/;
+
+/** The state a name's suffix scopes its lookup by. */
+interface SuffixState {
+  /** Postal code of the first state or territory the suffix names. */
+  abbr: string;
+  fips: string;
   /** The suffix as the caller's hint should echo it — "GA", or a list such as "NE-IA". */
-  stateLabel?: string;
+  label: string;
 }
+
+/**
+ * A name with its trailing state split off — or, when the suffix is shaped like a list of postal
+ * codes but names no state or territory ("Vancouver, BC"), the whole name with that suffix noted,
+ * since nothing it names can scope the lookup.
+ */
+type SplitName =
+  | { placeName: string; state: SuffixState; unrecognizedSuffix?: never }
+  | { placeName: string; state?: never; unrecognizedSuffix?: string };
+
+/**
+ * The state a two-letter list scopes by: its first member that is a state or territory postal code,
+ * a retired one included — "XX-WA" is Washington. `undefined` when no member is one.
+ */
+const listState = (list: string): SuffixState | undefined => {
+  const label = list.toUpperCase();
+  for (const member of label.split('-')) {
+    const abbr = currentPostalCode(member);
+    const fips = STATE_ABBR_TO_FIPS[abbr];
+    if (fips) return { abbr, fips, label };
+  }
+  return undefined;
+};
 
 const ZCTA = 'zip code tabulation area' satisfies GeographyType;
 
@@ -691,8 +764,8 @@ const fold = (value: string) => stripMarks(value).toLowerCase().trim();
  * The New York City borough a name gives, when its state suffix is New York — "Brooklyn", "The
  * Bronx", or the Census's own "Queens borough" form.
  */
-const nycBorough = ({ placeName, stateAbbr }: SplitName) =>
-  stateAbbr === 'NY'
+const nycBorough = ({ placeName, state }: SplitName) =>
+  state?.abbr === 'NY'
     ? NYC_BOROUGHS.get(
         fold(placeName)
           .replace(/\s+/g, ' ')
@@ -707,11 +780,8 @@ const nycBorough = ({ placeName, stateAbbr }: SplitName) =>
  * county level of an auto-detected chain is left to the current geographies — Fairfield town —
  * since this table would otherwise end the chain on county 001 before the subdivision level.
  */
-const connecticutCountyBefore2022 = (
-  { placeName, stateAbbr }: SplitName,
-  countyRequested: boolean,
-) => {
-  if (stateAbbr !== 'CT') return;
+const connecticutCountyBefore2022 = ({ placeName, state }: SplitName, countyRequested: boolean) => {
+  if (state?.abbr !== 'CT') return;
   const folded = fold(placeName).replace(/\s+/g, ' ');
   const saysCounty = folded.endsWith(' county');
   if (!saysCounty && !countyRequested) return;
@@ -784,10 +854,12 @@ export class GeographyService {
 
     const isAddress = this.looksLikeAddress(trimmed);
     const split = this.splitStateSuffix(trimmed);
-    const detected = isAddress
-      ? []
-      : geographyType
-        ? [geographyType]
+    // A name that starts with a number is a street address only to auto-detection: an explicit
+    // level is searched for it by name first (see resolveNumberedName).
+    const detected = geographyType
+      ? [geographyType]
+      : isAddress
+        ? []
         : this.detectGeographyTypes(trimmed, split);
 
     // A level with no COUNTY field answers exactly as it would have with no county named, so
@@ -802,9 +874,8 @@ export class GeographyService {
       throw this.countyScopeUnsupported(geographyType, isAddress, detected);
     }
 
-    if (isAddress) return this.resolveAddress(name, ctx);
-
     const lookup: NameLookup = { name, split, countyFips, ctx, requestedType: geographyType };
+    if (isAddress) return this.resolveNumberedName(trimmed, lookup);
 
     // A level's respellings are tried in order and its first hit stands for the level.
     const match =
@@ -813,7 +884,7 @@ export class GeographyService {
       )) ??
       (await this.preferredLevel(
         types.map((type) => async () => {
-          for (const term of this.retryTerms(split.placeName, type)) {
+          for (const term of this.retryTerms(split, type)) {
             const respelled = await this.resolveTerm(type, term, lookup);
             if (respelled) return respelled;
           }
@@ -821,8 +892,98 @@ export class GeographyService {
         }),
       ));
     if (!match) throw this.noMatch(name, split, types, countyFips);
+    return this.answer(match, types, lookup);
+  }
 
-    const result = await this.settle(match, ctx);
+  /**
+   * Resolve a name that starts with a number. Auto-detection reads it as a street address, for the
+   * Census Geocoder. At an explicit level it is that level's name first: a few geographies carry a
+   * leading number ("15025 UT, MN" is a Minnesota unorganized territory, a county subdivision), so
+   * the level is searched for the name as given — never respelled, since no respelling suits a
+   * house number and street — and only a level with no row for it sends it on to the geocoder. A
+   * county scope ends the lookup there instead, since a street address takes none.
+   *
+   * When the geocoder follows, the lookup is one attempt, and a TIGERweb failure falls through to
+   * the geocoder rather than failing the call: such a name is nearly always a street address, which
+   * keeps most of the call's upstream budget and the answer it had before the lookup ran; the answer
+   * records the level and whether the failure was transient, which is what a retry needs to check
+   * the name there. Only when the geocoder matches no address either does the TIGERweb failure
+   * stand, since the name was then never checked at the level asked for. A cancelled call still
+   * fails as cancelled.
+   */
+  private async resolveNumberedName(
+    trimmed: string,
+    lookup: NameLookup,
+  ): Promise<ResolvedGeography> {
+    const { countyFips, ctx, name, requestedType } = lookup;
+    if (!requestedType) return this.resolveAddress(name, ctx);
+
+    // A level named by code has no name that starts with a number, so there is none to look up.
+    const { namedByCode }: TigerwebLayerSpec = TIGERWEB_LAYERS[requestedType];
+    if (namedByCode) {
+      if (countyFips) {
+        throw validationError(
+          `Every ${requestedType} is named ${namedByCode}, so "${name}" reads as a street address, and county_fips does not apply to a street address, which already resolves to one county on its own.`,
+          {
+            reason: 'county_scope_unsupported',
+            geographyType: requestedType,
+            countyFips,
+            recovery: { hint: 'Drop county_fips to resolve it as a street address.' },
+          },
+        );
+      }
+      return this.resolveAddress(name, ctx);
+    }
+
+    if (countyFips) {
+      const match = await this.resolvePrimary(trimmed, requestedType, lookup);
+      if (!match) throw this.streetAddressInCounty(lookup.split, requestedType, countyFips);
+      return this.answer(match, [requestedType], lookup);
+    }
+
+    let match: LevelMatch | null = null;
+    let unchecked: McpError | undefined;
+    try {
+      match = await this.resolvePrimary(trimmed, requestedType, {
+        ...lookup,
+        singleAttempt: true,
+      });
+    } catch (err) {
+      if (ctx.signal.aborted || !upstreamUnavailable(err)) throw err;
+      ctx.log.warning('TIGERweb did not answer the lookup by name; resolving as a street address', {
+        name,
+        geographyType: requestedType,
+      });
+      unchecked = err;
+    }
+    if (match) return this.answer(match, [requestedType], lookup);
+
+    try {
+      const address = await this.resolveAddress(name, ctx);
+      if (unchecked) {
+        // Only a refusal sets retryable false; every other failure here is transient.
+        address.nameLookupUnavailable = {
+          level: requestedType,
+          retryable: unchecked.data?.retryable !== false,
+        };
+      }
+      return address;
+    } catch (err) {
+      if (unchecked && err instanceof McpError && err.data?.reason === 'no_match') throw unchecked;
+      throw err;
+    }
+  }
+
+  /**
+   * The geography a level's match resolves to, with the check for a governing county subdivision
+   * of the same name where {@link GeographyService.checksNamesakes} calls for it.
+   */
+  private async answer(
+    match: LevelMatch,
+    types: GeographyType[],
+    lookup: NameLookup,
+  ): Promise<ResolvedGeography> {
+    const result = await this.settle(match, lookup.ctx);
     if (this.checksNamesakes(match, result, types, lookup)) {
       const namesakes = await this.namesakeSubdivisions(match.term, lookup);
       if (namesakes) result.namesakes = namesakes;
@@ -850,7 +1011,7 @@ export class GeographyService {
     return (
       requestedType === 'place' &&
       result.censusDesignatedPlace === true &&
-      GOVERNMENT_SUBDIVISION_STATES.has(split.stateAbbr ?? '')
+      GOVERNMENT_SUBDIVISION_STATES.has(split.state?.abbr ?? '')
     );
   }
 
@@ -869,8 +1030,7 @@ export class GeographyService {
     try {
       match = await this.resolveTerm(COUNTY_SUBDIVISION, term, { ...lookup, singleAttempt: true });
     } catch (err) {
-      const upstreamDown = err instanceof McpError && err.data?.reason === 'resolution_unavailable';
-      if (lookup.ctx.signal.aborted || !upstreamDown) throw err;
+      if (lookup.ctx.signal.aborted || !upstreamUnavailable(err)) throw err;
       return { kind: 'unavailable' };
     }
     if (!match?.exact) return;
@@ -906,17 +1066,19 @@ export class GeographyService {
   /**
    * Build the `county_scope_unsupported` error for a `county_fips` no level reached by this
    * call can apply — only `county`, `county subdivision`, and `tract` sit inside a county, and a
-   * street address resolves to a single point rather than a set a county could narrow.
+   * street address resolves to a single point rather than a set a county could narrow. An explicit
+   * level is the subject even for a name that starts with a number, which that level would have
+   * been searched for.
    */
   private countyScopeUnsupported(
     geographyType: GeographyType | undefined,
     isAddress: boolean,
     detected: GeographyType[],
   ) {
-    const subject = isAddress
-      ? 'a street address, which already resolves to one county on its own'
-      : geographyType
-        ? `the ${geographyType} level`
+    const subject = geographyType
+      ? `the ${geographyType} level`
+      : isAddress
+        ? 'a street address, which already resolves to one county on its own'
         : `the ${LEVEL_LIST.format(detected)} level${detected.length > 1 ? 's' : ''} this name auto-detects to`;
 
     return validationError(
@@ -927,6 +1089,32 @@ export class GeographyService {
         ...(detected.length > 0 && { attemptedTypes: detected }),
         recovery: {
           hint: 'Drop county_fips, or set geography_type to "county", "county subdivision", or "tract" to use it.',
+        },
+      },
+    );
+  }
+
+  /**
+   * Build the `county_scope_unsupported` error for a name that starts with a number and that its
+   * explicit level has no row for in the county asked for: the geocoder would read it as a street
+   * address, which resolves to one point a county scope cannot narrow, so the miss ends here.
+   */
+  private streetAddressInCounty(
+    { placeName, state }: SplitName,
+    geographyType: GeographyType,
+    countyFips: string,
+  ) {
+    const inState = state ? ` in ${state.label}` : '';
+    const inCounty = geographyType === 'county' ? 'has code' : 'lies in county';
+    return validationError(
+      `No ${geographyType} named "${placeName}"${inState} ${inCounty} ${countyFips}, and county_fips does not apply to a street address, which already resolves to one county on its own.`,
+      {
+        reason: 'county_scope_unsupported',
+        geographyType,
+        attemptedTypes: [geographyType],
+        countyFips,
+        recovery: {
+          hint: 'Check the name and county_fips, or drop county_fips to resolve it as a street address.',
         },
       },
     );
@@ -1032,9 +1220,14 @@ export class GeographyService {
    * OMB renames a CBSA or CSA by its trailing cities ("Denver-Aurora-Lakewood" became
    * "Denver-Aurora-Centennial"), and every CBSA renamed between the 2020 and 2023 delineations
    * kept its leading city, so the text before the first hyphen still finds the area. A merged
-   * CSA is found the same way, through the area that now contains the city.
+   * CSA is found the same way, through the area that now contains the city. A name still carrying
+   * a suffix that names no state ("Seattle-Tacoma, XX") gets no leading city, which would drop
+   * the suffix and answer with an area in any state.
    */
-  private retryTerms(placeName: string, geographyType: GeographyType): SearchTerm[] {
+  private retryTerms(
+    { placeName, unrecognizedSuffix }: SplitName,
+    geographyType: GeographyType,
+  ): SearchTerm[] {
     const spec = TIGERWEB_LAYERS[geographyType];
     if (!spec.variantRetries) return [];
 
@@ -1049,7 +1242,7 @@ export class GeographyService {
     }
 
     const leadingCity = placeName.split('-')[0]?.trim();
-    if (spec.stateInName && leadingCity && leadingCity !== placeName) {
+    if (spec.stateInName && !unrecognizedSuffix && leadingCity && leadingCity !== placeName) {
       terms.push({ pattern: leadingCity.toUpperCase(), exactTerm: leadingCity });
     }
 
@@ -1073,7 +1266,7 @@ export class GeographyService {
     lookup: NameLookup,
   ): Promise<LevelMatch | null> {
     const spec = TIGERWEB_LAYERS[geographyType];
-    const { stateAbbr } = lookup.split;
+    const { state } = lookup.split;
 
     const nameLike = (pattern: string) => `UPPER(NAME) LIKE '%${pattern.replace(/'/g, "''")}%'`;
     let whereClause = nameLike(term.pattern);
@@ -1087,13 +1280,9 @@ export class GeographyService {
 
     // A statistical area spans whatever states it spans, so its layer carries no STATE to
     // filter on — scoping it would be an ArcGIS error, not a narrower answer.
-    if (stateAbbr && spec.stateScoped) {
-      if (geographyType === 'state') {
-        whereClause += ` AND STUSAB='${stateAbbr}'`;
-      } else {
-        const stateFips = STATE_ABBR_TO_FIPS[stateAbbr];
-        if (stateFips) whereClause += ` AND STATE='${stateFips}'`;
-      }
+    if (state && spec.stateScoped) {
+      whereClause +=
+        geographyType === 'state' ? ` AND STUSAB='${state.abbr}'` : ` AND STATE='${state.fips}'`;
     }
 
     if (lookup.countyFips && spec.countyScoped) {
@@ -1114,7 +1303,7 @@ export class GeographyService {
       // The statistical-area layers have no STATE to filter on, so the state the caller named
       // is matched against the row names instead — dropping it would answer "Aberdeen, WA"
       // with the South Dakota micro area alongside the Washington one.
-      ...(stateAbbr && spec.stateInName && { nameStateAbbr: stateAbbr }),
+      ...(state && spec.stateInName && { nameStateAbbr: state.abbr }),
     });
 
     const placeLevel = geographyType === 'place' || geographyType === ECONOMIC_PLACE;
@@ -1200,7 +1389,13 @@ export class GeographyService {
     if (!fipsSummary) {
       throw serviceUnavailable(
         `TIGERweb returned a ${geographyType} row without its ${spec.codeField} code.`,
-        { reason: 'resolution_unavailable' },
+        {
+          reason: 'resolution_unavailable',
+          retryable: false,
+          recovery: {
+            hint: 'Resolve the name spelled another way or at another geography_type, or pass FIPS codes already in hand straight to the data tools.',
+          },
+        },
       );
     }
 
@@ -1223,10 +1418,13 @@ export class GeographyService {
     if (geographyType === ECONOMIC_PLACE) {
       if (!stateFips) {
         throw serviceUnavailable(
-          'TIGERweb returned an economic place row without its STATE code.',
+          `TIGERweb returned an economic place row (place code ${fipsSummary}) without its STATE code.`,
           {
             reason: 'resolution_unavailable',
+            retryable: false,
+            recovery: { hint: economicPlaceListing('set to the state it lies in') },
           },
+          { literals: ['*'] },
         );
       }
       const county = await this.economicPlaceCounty(stateFips, fipsSummary, cdp, ctx);
@@ -1291,7 +1489,12 @@ export class GeographyService {
       if (codes.length === 0) {
         throw serviceUnavailable(
           `TIGERweb placed place ${placeFips} of state ${stateFips} in no county.`,
-          { reason: 'resolution_unavailable' },
+          {
+            reason: 'resolution_unavailable',
+            retryable: false,
+            recovery: { hint: economicPlaceListing(`"${stateFips}"`) },
+          },
+          { literals: ['*', stateFips] },
         );
       }
       return codes.length === 1 ? codes[0] : '000';
@@ -1319,9 +1522,7 @@ export class GeographyService {
         reason: 'no_match',
         name,
         attemptedTypes: [ECONOMIC_PLACE],
-        recovery: {
-          hint: `Query ecnbasic 2022 at geography_level "economic place" with geography_fips "*", parent_fips "${stateFips}", and an industry predicate, and take the row whose code ends in the place code.`,
-        },
+        recovery: { hint: economicPlaceListing(`"${stateFips}"`) },
       },
       { literals: ['*', stateFips] },
     );
@@ -1595,10 +1796,18 @@ export class GeographyService {
     types: GeographyType[],
     countyFips: string | undefined,
   ): { message: string; hint: string } {
-    const { placeName, stateLabel } = split;
+    const { placeName, unrecognizedSuffix } = split;
+    const stateLabel = split.state?.label;
     const attempted = LEVEL_LIST.format(types);
     // The levels a caller could switch to — the ones just tried are the miss, not an option.
     const otherLevels = GEOGRAPHY_TYPES.filter((type) => !types.includes(type)).join(', ');
+    const statisticalArea = types.every((type) => TIGERWEB_LAYERS[type].stateInName);
+    // county_fips narrows the chain to the levels that sit in a county, so it is part of why
+    // nothing matched — a caller told only to check the spelling would re-run the same miss. On a
+    // county search it is the county's own code, not a place the county sits in.
+    const countyCode = countyFips !== undefined && types.every((type) => type === 'county');
+    const inCounty = countyFips ? ` ${countyCode ? 'with code' : 'in county'} ${countyFips}` : '';
+    const dropScope = countyFips ? ' drop county_fips,' : '';
 
     // A ZCTA is not a ZIP: ZIPs that serve only PO boxes or a single address have none, yet
     // cbp publishes data for them under the ZIP itself, so a miss here says nothing about cbp.
@@ -1615,9 +1824,22 @@ export class GeographyService {
           };
     }
 
+    // A suffix that names no state or territory stayed in the name, which no row carried, so the
+    // suffix is the miss — never a reason to add a state the caller already tried to give. The
+    // Census draws no geography outside the states, DC, and the five territories.
+    if (unrecognizedSuffix) {
+      const replace = statisticalArea
+        ? 'replace the suffix with the postal code of a state it spans (e.g., "Seattle-Tacoma, WA"), or name the area by a single city it contains'
+        : `replace the suffix with its state's postal code (e.g., "Portland, OR"),${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address`;
+      return {
+        message: `No ${attempted} matched "${name}"${inCounty}: "${unrecognizedSuffix}" is not the postal code of a US state, DC, or territory.`,
+        hint: `Census geographies cover only the 50 states, DC, and the five territories (AS, GU, MP, PR, VI), so a place outside them has none. For a US ${statisticalArea ? 'area' : 'geography'}, ${replace}.`,
+      };
+    }
+
     // A statistical area was asked for by level, so another level or a street address would
     // not answer the call — a single city the area contains would.
-    if (types.every((type) => TIGERWEB_LAYERS[type].stateInName)) {
+    if (statisticalArea) {
       const leadingCity = placeName.split('-')[0]?.trim() ?? '';
       const inState = stateLabel ? ` covers ${stateLabel}` : '';
       const leading =
@@ -1628,10 +1850,6 @@ export class GeographyService {
       };
     }
 
-    // county_fips narrows the chain to the levels that sit in a county, so it is part of why
-    // nothing matched — a caller told only to check the spelling would re-run the same miss. On a
-    // county search it is the county's own code, not a place the county sits in.
-    const countyCode = countyFips !== undefined && types.every((type) => type === 'county');
     const where =
       stateLabel &&
       (countyFips && !countyCode ? `county ${countyFips} of ${stateLabel}` : stateLabel);
@@ -1690,14 +1908,13 @@ export class GeographyService {
           };
     }
 
-    const dropScope = countyFips ? ' drop county_fips,' : '';
     return where
       ? {
           message: named,
           hint: `Check the spelling,${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`,
         }
       : {
-          message: `No ${attempted} matched "${name}"${countyFips ? ` ${countyCode ? 'with code' : 'in county'} ${countyFips}` : ''}.`,
+          message: `No ${attempted} matched "${name}"${inCounty}.`,
           hint: `Add the state abbreviation (e.g., "Springfield, IL"),${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`,
         };
   }
@@ -1710,8 +1927,13 @@ export class GeographyService {
    * matched exactly and case-insensitively, or two-letter abbreviations in either case,
    * hyphenated into a list. Matching the whole segment keeps "McDowell County, West Virginia"
    * from reading as Virginia. Without a comma only an uppercase abbreviation splits, since a
-   * trailing state word cannot be told apart from a place name ending in one. A list scopes by
-   * its first state, the one the area is named for.
+   * trailing state word cannot be told apart from a place name ending in one.
+   *
+   * A list splits only when one of its members is a state or territory postal code, and scopes by
+   * the first that is — the state the area is named for, past any member that names none
+   * ("Seattle, XX-WA" is Washington). A list with no such member scopes nothing, so it stays in the
+   * name, searched whole: "District II" is a West Virginia county subdivision, not "District" in a
+   * state "II", and "Vancouver, BC" is no Vancouver in any state.
    */
   private splitStateSuffix(name: string): SplitName {
     const comma = name.lastIndexOf(',');
@@ -1719,22 +1941,21 @@ export class GeographyService {
     const suffix = comma === -1 ? '' : name.slice(comma + 1).trim();
 
     if (placeName) {
-      const byName = STATE_NAME_TO_ABBR.get(suffix.toLowerCase());
-      if (byName) return { placeName, stateAbbr: byName, stateLabel: byName };
-      if (STATE_LIST_SUFFIX.test(suffix)) {
-        const stateLabel = suffix.toUpperCase();
-        return { placeName, stateAbbr: stateLabel.slice(0, 2), stateLabel };
-      }
-      return { placeName: name };
+      // A state's name reads as its postal code, a one-member list.
+      const list =
+        STATE_NAME_TO_ABBR.get(suffix.toLowerCase()) ??
+        (STATE_LIST_SUFFIX.test(suffix) ? suffix : undefined);
+      if (!list) return { placeName: name };
+      const state = listState(list);
+      return state ? { placeName, state } : { placeName: name, unrecognizedSuffix: suffix };
     }
 
-    const bare = /\s+([A-Z]{2}(?:-[A-Z]{2})*)\s*$/.exec(name);
+    const bare = BARE_STATE_LIST.exec(name);
     if (!bare?.[1]) return { placeName: name };
-    return {
-      placeName: name.slice(0, bare.index).trim(),
-      stateAbbr: bare[1].slice(0, 2),
-      stateLabel: bare[1],
-    };
+    const state = listState(bare[1]);
+    return state
+      ? { placeName: name.slice(0, bare.index).trim(), state }
+      : { placeName: name, unrecognizedSuffix: bare[1] };
   }
 
   /**
@@ -2021,7 +2242,7 @@ export class GeographyService {
    * contains the name or a CDP named exactly it ("Greenwich, CT" is Greenwich town), while an
    * exact county still answers first ("Plymouth, MA" is Plymouth County).
    */
-  private detectGeographyTypes(name: string, { stateAbbr }: SplitName): GeographyType[] {
+  private detectGeographyTypes(name: string, { state }: SplitName): GeographyType[] {
     const trimmed = name.trim();
     const lower = trimmed.toLowerCase();
 
@@ -2030,7 +2251,7 @@ export class GeographyService {
     if (/\b(?:county|parish)\b/.test(lower)) return ['county'];
     if (/\bborough\b/.test(lower)) return ['county', 'place'];
     if (/\btract\b/.test(lower)) return ['tract'];
-    return GOVERNMENT_SUBDIVISION_STATES.has(stateAbbr ?? '')
+    return GOVERNMENT_SUBDIVISION_STATES.has(state?.abbr ?? '')
       ? ['place', 'county', COUNTY_SUBDIVISION]
       : ['place', 'county'];
   }

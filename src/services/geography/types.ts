@@ -132,6 +132,13 @@ export interface ResolvedGeography {
   /** Canonical name of the resolved geography. */
   name: string;
   /**
+   * The explicit level a name starting with a number was to be looked up at by name, when that
+   * lookup failed at TIGERweb and the Census Geocoder answered the name as a street address, and
+   * whether the failure was transient — a refusal answers a retry the same way, so only a transient
+   * one means retrying checks the name at that level. Absent otherwise.
+   */
+  nameLookupUnavailable?: { level: GeographyType; retryable: boolean };
+  /**
    * Governing county subdivisions named exactly the input, checked beside a county answer
    * auto-detected in one of the twelve states where they are governments, or a CDP answer at the
    * place level there. Absent when the check did not run or found none.

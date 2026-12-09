@@ -103,6 +103,15 @@ function tractNotice({ tractFips, stateFips, countyFips }: ResolvedGeography): s
  */
 function noticesFor(resolved: ResolvedGeography): string[] {
   const notices: string[] = [];
+  const unchecked = resolved.nameLookupUnavailable;
+  if (unchecked) {
+    const { level, retryable } = unchecked;
+    notices.push(
+      retryable
+        ? `The ${level} lookup of the name as given could not reach TIGERweb, so this is the Census Geocoder's match of the name read as a street address; retrying checks the name at the ${level} level.`
+        : `TIGERweb refused the ${level} lookup of the name as given, so this is the Census Geocoder's match of the name read as a street address; the name was not checked at the ${level} level.`,
+    );
+  }
   if (resolved.addressMatches) notices.push(addressSplitNotice(resolved.addressMatches));
   if (resolved.borough) {
     notices.push(
@@ -135,7 +144,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       .enum(GEOGRAPHY_TYPES)
       .optional()
       .describe(
-        'Geography level to resolve to, named exactly as census_query_data\'s geography_level and census_list_geographies name it. Auto-detection covers only state, county, county subdivision, place, tract, and zip code tabulation area: zip code tabulation area for a 5-digit ZIP or ZIP+4 — the ACS\'s ZIP-shaped area, not cbp\'s "zip code" level, which takes the ZIP itself with no resolution — state for a two-letter abbreviation or a spelled-out state name, county when the name contains the word "County" or "Parish", county then place for the word "Borough" (an Alaska borough is a county, a PA or NJ borough a place), tract for the word "Tract", otherwise place (incorporated places and census-designated places together) with a fallback to county, where a census-designated place answers only when no incorporated place or county has the exact name — "Arlington, VA" is Arlington County, and set "place" to reach the Arlington CDP. When the state suffix is one of the twelve states whose towns and townships govern like incorporated places (CT, ME, MA, MI, MN, NH, NJ, NY, PA, RI, VT, WI), county subdivision follows county in that chain: a town or township named exactly the input outranks a CDP of that name and a place that only contains it ("Cherry Hill, NJ" is Cherry Hill township, not Cherry Hill Mall CDP), while a county named exactly it still answers ("Plymouth, MA" is Plymouth County, and the notice names Plymouth town). Elsewhere a county subdivision is a statistical census county division or a township without a place\'s powers — some, as in Ohio and Illinois, have a government of their own — and is never auto-detected; set "county subdivision" to resolve one in any state. The other four are never auto-detected and must be set explicitly, because their names overlap city names — "metropolitan statistical area/micropolitan statistical area" covers both metro and micro areas and yields a 5-digit code, "combined statistical area" yields a 3-digit code, "consolidated city" covers the eight merged city-county governments (Nashville-Davidson, Louisville/Jefferson County, Indianapolis, Athens-Clarke County, Augusta-Richmond County, Butte-Silver Bow, Milford CT, Greeley County KS), and "economic place" yields the 8-digit code ecnbasic 2022 publishes a place under: the 3-digit county it lies in (000 when it spans counties) followed by its 5-digit place code. Economic places are the incorporated places, census-designated places, and county subdivisions the 2022 Economic Census tabulates, plus each county\'s remainder ("Balance of Adams County, WA"). Setting it explicitly also overrides auto-detection — "New York" auto-detects as the state, so New York City needs "place".',
+        'Geography level to resolve to, named exactly as census_query_data\'s geography_level and census_list_geographies name it. Auto-detection covers only state, county, county subdivision, place, tract, and zip code tabulation area: zip code tabulation area for a 5-digit ZIP or ZIP+4 — the ACS\'s ZIP-shaped area, not cbp\'s "zip code" level, which takes the ZIP itself with no resolution — state for a two-letter abbreviation or a spelled-out state name, county when the name contains the word "County" or "Parish", county then place for the word "Borough" (an Alaska borough is a county, a PA or NJ borough a place), tract for the word "Tract", otherwise place (incorporated places and census-designated places together) with a fallback to county, where a census-designated place answers only when no incorporated place or county has the exact name — "Arlington, VA" is Arlington County, and set "place" to reach the Arlington CDP. When the state suffix is one of the twelve states whose towns and townships govern like incorporated places (CT, ME, MA, MI, MN, NH, NJ, NY, PA, RI, VT, WI), county subdivision follows county in that chain: a town or township named exactly the input outranks a CDP of that name and a place that only contains it ("Cherry Hill, NJ" is Cherry Hill township, not Cherry Hill Mall CDP), while a county named exactly it still answers ("Plymouth, MA" is Plymouth County, and the notice names Plymouth town). Elsewhere a county subdivision is a statistical census county division or a township without a place\'s powers — some, as in Ohio and Illinois, have a government of their own — and is never auto-detected; set "county subdivision" to resolve one in any state. The other four are never auto-detected and must be set explicitly, because their names overlap city names — "metropolitan statistical area/micropolitan statistical area" covers both metro and micro areas and yields a 5-digit code, "combined statistical area" yields a 3-digit code, "consolidated city" covers the eight merged city-county governments (Nashville-Davidson, Louisville/Jefferson County, Indianapolis, Athens-Clarke County, Augusta-Richmond County, Butte-Silver Bow, Milford CT, Greeley County KS), and "economic place" yields the 8-digit code ecnbasic 2022 publishes a place under: the 3-digit county it lies in (000 when it spans counties) followed by its 5-digit place code. Economic places are the incorporated places, census-designated places, and county subdivisions the 2022 Economic Census tabulates, plus each county\'s remainder ("Balance of Adams County, WA"). Setting it explicitly also overrides auto-detection — "New York" auto-detects as the state, so New York City needs "place" — and an explicit level is searched first for a name that starts with a number, which auto-detection reads as a street address: "15025 UT, MN" at "county subdivision" is a Minnesota unorganized territory. A street address that level has no row for still resolves through the Census Geocoder, or with county_fips set is county_scope_unsupported. Tract and zip code tabulation area names are generated from their codes ("Census Tract 71.01"), so at those levels such a name goes straight to the geocoder.',
       ),
     county_fips: z
       .string()
@@ -229,7 +238,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       .number()
       .optional()
       .describe(
-        `The year of the state legislative district plan both chamber codes come from: the one acs/acs5 ${ADDRESS_VINTAGE} tabulates.`,
+        `The year of the state legislative district plan the chamber codes this result carries come from — upper, lower, or both: the one acs/acs5 ${ADDRESS_VINTAGE} tabulates.`,
       ),
     school_district_unified_fips: z
       .string()
@@ -285,7 +294,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       .string()
       .optional()
       .describe(
-        'Present when the result needs context its fields cannot carry: the matched addresses of a street address the Census Geocoder matched several times in the same state, county, county subdivision, tract, block group, and place, each with its own value of the district, ZCTA, or metro area codes they disagree on, which the result leaves out; a New York City borough ("Brooklyn", "The Bronx", "Queens borough") resolved to the county it is coextensive with; a county subdivision with its own government named exactly the input — beside a county auto-detected in one of the twelve town-and-township states, or a census-designated place resolved at geography_type "place" there — named with its county and code, or a statement that the check could not run; a Connecticut county from before 2022, which vintages through 2021 publish in place of the planning regions; a geography in an Island Area (state 60, 66, 69, or 78), naming the few datasets that publish values for it, with no tract note there; or a census tract, which is a 2020 tract that earlier vintages, drawn on earlier tracts, can lack — and in Connecticut sits under its planning region, where vintages through 2021 publish the same code under an earlier county.',
+        'Present when the result needs context its fields cannot carry: that the lookup of a name starting with a number at the level set could not reach TIGERweb or was refused by it, so the answer is the Census Geocoder\'s match of it as a street address; the matched addresses of a street address the Census Geocoder matched several times in the same state, county, county subdivision, tract, block group, and place, each with its own value of the district, ZCTA, or metro area codes they disagree on, which the result leaves out; a New York City borough ("Brooklyn", "The Bronx", "Queens borough") resolved to the county it is coextensive with; a county subdivision with its own government named exactly the input — beside a county auto-detected in one of the twelve town-and-township states, or a census-designated place resolved at geography_type "place" there — named with its county and code, or a statement that the check could not run; a Connecticut county from before 2022, which vintages through 2021 publish in place of the planning regions; a geography in an Island Area (state 60, 66, 69, or 78), naming the few datasets that publish values for it, with no tract note there; or a census tract, which is a 2020 tract that earlier vintages, drawn on earlier tracts, can lack — and in Connecticut sits under its planning region, where vintages through 2021 publish the same code under an earlier county.',
       ),
   },
   // The notice quotes place names and the "*" a tract listing takes.
@@ -334,7 +343,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
     {
       reason: 'resolution_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "TIGERweb or the Census Geocoder failed with an HTTP error, could not be reached, or did not answer in time on every attempt or within the call's 50-second upstream budget, or answered with a page or an error in place of data.",
+      when: "TIGERweb or the Census Geocoder failed with an HTTP error, could not be reached, or did not answer in time on every attempt or within the call's 50-second upstream budget, or answered with a page or an error in place of data, or with a row missing a code the answer is built from. A request either service refused outright, rather than failing transiently, is marked not retryable, as is a row missing its code.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -494,7 +503,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
     }
     if (result.legislative_district_year !== undefined) {
       lines.push(
-        `**Legislative district year:** \`${result.legislative_district_year}\` — the state legislative district plan both chamber codes come from`,
+        `**Legislative district year:** \`${result.legislative_district_year}\` — the plan year of the state legislative district codes above`,
       );
     }
     for (const [kind, code] of [

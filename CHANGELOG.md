@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.5](changelog/0.8.x/0.8.5.md) — 2026-12-12
+
+County subdivision lookups now recognize names that end in a postal code.
+
 ## [0.8.4](changelog/0.8.x/0.8.4.md) — 2026-12-09 · 🛡️ Security
 
 Residual rows (school districts, tribal subdivisions, voting districts, economic-place county balances) rank last, retry verdicts follow the framework's transient-status predicate, state suffixes scope by the first recognized postal code, and blank list members are dropped before any request.

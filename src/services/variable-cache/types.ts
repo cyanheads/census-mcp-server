@@ -45,9 +45,8 @@ export interface CensusVariable {
   /** Human-readable label (e.g., "Estimate!!Median household income in the past 12 months"). */
   label: string;
   /**
-   * Attribute column carrying the human-readable label of this variable's value
-   * (e.g. "POPGROUP_LABEL"). Present on filter dimensions; requesting it in a query echoes
-   * back the label of whatever value the Census API applied.
+   * Label column for a filter or record dimension, usually an attribute such as
+   * "POPGROUP_LABEL". Requesting it echoes the label for the row's code.
    */
   labelAttribute?: string;
   /** Corresponding MOE variable code when this is an estimate variable. */
@@ -72,8 +71,8 @@ export interface CensusVariable {
    */
   universeUnavailable?: true;
   /**
-   * Codes this filter dimension accepts, mapped to their labels. Only `NAICS*` and `POPGROUP`
-   * publish one; every other dimension has to be enumerated against the data endpoint.
+   * Codes mapped to labels in this vintage's dictionary. Without a map the dimension
+   * must be enumerated against the data endpoint.
    */
   values?: Record<string, string>;
 }
@@ -108,9 +107,9 @@ export interface UnsetPredicate {
  * query that pins no date gets an April estimates-base row and a July estimate row for the same
  * geography, carrying different numbers and nothing else to tell them apart.
  *
- * Recognized from variables.json rather than a per-dataset list: a variable the dataset does not
- * mark required, that carries its own `_LABEL` or `_DESC` attribute, is a labelled category the
- * rows vary over. Requesting it echoes each row's own value without changing which rows come back.
+ * The variable is not marked required and carries a label column, usually a `_LABEL` or `_DESC`
+ * attribute. For `nonemp` 2002, `NAICS_TTL` labels `NAICS2002` as a standalone variable.
+ * Requesting the pair echoes each row's own value without changing which rows come back.
  * `isRecordDimension` is that rule, read by the data tools and census_list_predicate_values alike.
  */
 export interface RecordDimension {

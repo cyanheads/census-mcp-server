@@ -100,6 +100,110 @@ const query = (
     createMockContext(),
   );
 
+describe('direct VTD codes', () => {
+  const scope = {
+    dataset: 'dec/pl',
+    year: 2010,
+    variables: ['P001001'],
+    ucgid: 'pseudo(0500000US01013$7000000)',
+  };
+
+  it('keeps requested VTD and GEO_ID values and the collection identity', async () => {
+    queue([
+      ['NAME', 'VTD', 'GEO_ID', 'ucgid'],
+      ['Providence', '0010', '7000000US01013000010', '7000000US01013000010'],
+    ]);
+    const [row] = await query('voting district', { ...scope, variables: ['VTD', 'GEO_ID'] });
+    expect(getColumns()).toEqual(['NAME', 'VTD', 'GEO_ID']);
+    expect(row).toMatchObject({
+      geographyFips: '000010',
+      geographyGeoid: '01013000010',
+      variables: { VTD: { estimate: 10 }, GEO_ID: { value: '7000000US01013000010' } },
+    });
+    expect(row?.directGeography).toEqual({ fips: '0010', geoid: '010130010' });
+  });
+
+  it.each([
+    [2010, '25013002744', '2744', '250132744'],
+    [2010, '0401300011a', '11a', '0401311a'],
+    [2010, '1328900JV/W', 'JV/W', '13289JV/W'],
+    [2010, '01013012-4A', '12-4A', '0101312-4A'],
+    [2000, '06037000000', '999999', '06037999999'],
+  ] as const)(
+    'uses the raw %i code for child %s across variants',
+    async (year, id, fips, geoid) => {
+      const code = year === 2000 ? 'PL001001' : 'P001001';
+      queue([
+        ['NAME', code, 'VTD', 'ucgid'],
+        ['District', '15', fips, `7000000US${id}`],
+      ]);
+      const [row] = await query('voting district', {
+        ...scope,
+        year,
+        variables: [code],
+        ucgid: `pseudo(0400000US${id.slice(0, 2)}$700A100)`,
+      });
+      expect(getColumns()).toEqual(['NAME', code, 'VTD']);
+      expect(row?.directGeography).toEqual({ fips, geoid });
+      expect(row?.variables).not.toHaveProperty('VTD');
+      expect(requestedUrls).toHaveLength(1);
+    },
+  );
+
+  it('keeps unknown codes distinct from non-collection rows', async () => {
+    queue([
+      ['NAME', 'P001001', 'VTD', 'ucgid'],
+      ['District', '12', null, '7000000US01013000010'],
+      ['District', '13', ' ', '7000000US01013000011'],
+      ['District', '14', '12', '1400000US01013000012'],
+      ['District', '15', '13', '7000000US000013'],
+      ['District', '16', '14', '7000000USABCDE000014'],
+    ]);
+    const rows = await query('voting district', scope);
+    expect(rows.map((row) => row.directGeography)).toEqual([null, null, null, null, null]);
+  });
+
+  it.each([
+    { year: 2020 },
+    { dataset: 'dec/sf1' },
+    { ucgid: 'pseudo(0500000US01013$1400000)' },
+    { ucgid: '' },
+  ])('leaves other scopes alone even if VTD is returned (%o)', async (other) => {
+    queue([
+      ['NAME', 'P001001', 'VTD', 'ucgid'],
+      ['District', '12', '0010', '7000000US01013000010'],
+    ]);
+    const [row] = await query('voting district', { ...scope, ...other });
+    expect(getColumns()).toEqual(['NAME', 'P001001']);
+    expect(row).not.toHaveProperty('directGeography');
+  });
+
+  it('fits VTD beside a table and 48 codes without displacing a 49th code', async () => {
+    const group = { id: 'P1', columns: ['NAME', 'GEO_ID', 'P001001'] };
+    const codes = Array.from({ length: 48 }, (_, i) => `P002${String(i + 1).padStart(3, '0')}`);
+    queue(
+      [
+        ['NAME', 'VTD', 'ucgid'],
+        ['District', '0010', '7000000US01013000010'],
+      ],
+      [
+        ['NAME', 'ucgid'],
+        ['District', '7000000US01013000010'],
+      ],
+    );
+    await query('voting district', { ...scope, group, variables: ['P001001', ...codes] });
+    const [row] = await query('voting district', {
+      ...scope,
+      group,
+      variables: [...codes, 'P002049'],
+    });
+    expect(getColumns()).toEqual(['NAME', ...codes, 'VTD', 'group(P1)']);
+    expect(getColumns(1)).toEqual(['NAME', ...codes, 'P002049', 'group(P1)']);
+    expect(row?.directGeography).toBeNull();
+    expect(requestedUrls).toHaveLength(2);
+  });
+});
+
 describe('CensusApiService.parseResponse — GEOID composition', () => {
   it.each([
     ['tract', ['state', 'county'], ['53', '033'], '0071', '53033007100'],

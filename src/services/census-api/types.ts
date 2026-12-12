@@ -12,10 +12,12 @@ export interface CensusDataRow {
    * label is what tells a total apart from one arbitrary category.
    */
   appliedFilters?: Record<string, string>;
+  /** Direct voting district identifiers for older dec/pl collections, null when unavailable. */
+  directGeography?: { fips: string; geoid: string } | null;
   /**
    * FIPS code of the geography at the queried level only, without its parents
-   * (e.g., "033" for King County). This is the value the Census API `for=` clause
-   * takes, so it round-trips into census_query_data's geography_fips input.
+   * (e.g., "033" for King County). A collection keeps the echoed child code
+   * even where the Census API `for=` clause requires a different one.
    */
   geographyFips: string;
   /**

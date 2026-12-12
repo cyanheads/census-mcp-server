@@ -83,6 +83,11 @@ const COLLECTION_CODE_WIDTHS = new Map([
  */
 const COLLECTION_UCGID = /^([A-Z0-9]{3})[A-Z0-9]{4}US([!-~]*)$/;
 
+/** These collections echo a six-character suffix that can differ from the direct VTD code. */
+export function needsDirectVtd(dataset: string, year: number, ucgid?: string): boolean {
+  return dataset === 'dec/pl' && (year === 2000 || year === 2010) && ucgid?.slice(-8, -5) === '700';
+}
+
 /** Longest one data-endpoint attempt may run, response body included. */
 const DATA_ATTEMPT_TIMEOUT_MS = 15_000;
 
@@ -224,18 +229,21 @@ export function rowCodesFor(columns: Pick<QueryColumns, 'group' | 'variables'>):
  * 50-column limit on nothing. A requested table goes last as its `group(<ID>)` item, and a code it
  * returns is not named again (`codesSentFor`).
  */
-export function getColumnsFor(columns: QueryColumns): string[] {
-  return [
-    ...new Set([
-      'NAME',
-      ...codesSentFor(columns),
-      ...Object.values(columns.defaultLabelColumns ?? {}),
-      ...Object.entries(columns.recordColumns ?? {}).flat(),
-      ...(columns.wildcardColumns ?? []).flatMap((w) => (w.labelColumn ? [w.labelColumn] : [])),
-      ...Object.values(columns.flagColumns ?? {}),
-      ...(columns.group ? [groupToken(columns.group)] : []),
-    ]),
-  ];
+export function getColumnsFor(columns: QueryColumns, includeVtd = false): string[] {
+  const sent = new Set([
+    'NAME',
+    ...codesSentFor(columns),
+    ...Object.values(columns.defaultLabelColumns ?? {}),
+    ...Object.entries(columns.recordColumns ?? {}).flat(),
+    ...(columns.wildcardColumns ?? []).flatMap((w) => (w.labelColumn ? [w.labelColumn] : [])),
+    ...Object.values(columns.flagColumns ?? {}),
+  ]);
+  // VTD takes only a spare slot after the planned labels and flags. A group costs none.
+  if (includeVtd && sent.size < GET_COLUMN_LIMIT && !columns.group?.columns.includes('VTD')) {
+    sent.add('VTD');
+  }
+  if (columns.group) sent.add(groupToken(columns.group));
+  return [...sent];
 }
 
 /** Outcome of fitting a query's columns under `GET_COLUMN_LIMIT`. */
@@ -662,6 +670,8 @@ export class CensusApiService {
       geographyFips: string;
       /** An alternate collection scope that replaces the ordinary for/in clauses. */
       ucgid?: string;
+      /** False when this vintage's variable dictionary lacks the optional VTD column. */
+      vtdPublished?: boolean;
       /** State FIPS code — required for sub-state geography levels. */
       parentFips?: string;
       /** County FIPS code — required when querying tracts or block groups within a specific county. */
@@ -692,7 +702,8 @@ export class CensusApiService {
      * rows come back; the label column of each wildcarded dimension, whose code the API already
      * echoes; each measure's flag column; and `group(<ID>)` for a table requested whole.
      */
-    const columns = getColumnsFor(params);
+    const directVtd = needsDirectVtd(params.dataset, params.year, params.ucgid);
+    const columns = getColumnsFor(params, directVtd && params.vtdPublished !== false);
     const varList = columns.join(',');
     const forClause = `${params.geographyLevel}:${params.geographyFips}`;
 
@@ -762,7 +773,7 @@ export class CensusApiService {
       throw await this.pointAtSibling(error, params, ctx);
     });
 
-    return this.parseResponse(raw, params, columns, ctx);
+    return this.parseResponse(raw, params, columns, directVtd, ctx);
   }
 
   /**
@@ -1090,6 +1101,7 @@ export class CensusApiService {
     raw: CensusRawResponse,
     params: Parameters<CensusApiService['queryData']>[0],
     columns: string[],
+    directVtd: boolean,
     ctx: Context,
   ): CensusDataRow[] {
     if (raw.length < 1) return [];
@@ -1105,6 +1117,7 @@ export class CensusApiService {
     const geoTarget = params.geographyLevel.trim().toLowerCase();
     const geoIdx = headers.findIndex((h) => h.toLowerCase() === geoTarget);
     const ucgidIdx = params.ucgid ? headers.indexOf('ucgid') : -1;
+    const vtdIdx = directVtd ? headers.indexOf('VTD') : -1;
     const localWidth = geoidLayout(geoTarget)?.codeWidth;
     const shortWidth = shortGeoidWidth(geoTarget, params);
 
@@ -1168,6 +1181,7 @@ export class CensusApiService {
       const geographyName = nameIdx >= 0 ? (row[nameIdx] ?? '') : '';
       let geographyFips = geoIdx >= 0 ? (row[geoIdx] ?? '') : '';
       let geographyGeoid = geoColumnIdxs.map((idx) => row[idx] ?? '').join('') || geographyFips;
+      let directGeography: CensusDataRow['directGeography'];
       if (params.ucgid) {
         // The predicate is echoed even when GEO_ID wasn't requested. Its variant may differ
         // from the child's selector, and the suffix is the row's own unprefixed GEOID.
@@ -1186,6 +1200,17 @@ export class CensusApiService {
           );
         }
         geographyGeoid = summary === '010' ? '1' : id;
+        if (directVtd) {
+          // Take the county from the child, since a collection can span counties.
+          const fips = row[vtdIdx];
+          directGeography =
+            summary === '700' &&
+            /^\d{5}[!-~]{6}$/.test(id) &&
+            typeof fips === 'string' &&
+            /^[!-~]{1,6}$/.test(fips)
+              ? { fips, geoid: id.slice(0, 5) + fips }
+              : null;
+        }
         const width =
           geoTarget === 'tract' && id.length === shortWidth
             ? 4
@@ -1238,6 +1263,7 @@ export class CensusApiService {
         geographyName,
         geographyFips,
         geographyGeoid: canonicalGeoid(geoTarget, geographyGeoid, params),
+        ...(directGeography !== undefined && { directGeography }),
         variables,
         ...(Object.keys(appliedFilters).length > 0 && { appliedFilters }),
         ...(Object.keys(record).length > 0 && { record }),

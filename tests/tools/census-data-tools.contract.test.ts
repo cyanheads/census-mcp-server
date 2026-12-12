@@ -175,6 +175,127 @@ describe('Census geography collections', () => {
   const tools = [censusQueryData, censusCompareGeographies] as const;
   const measure = { label: 'Population', predicateType: 'int' };
 
+  const district = {
+    dataset: 'dec/pl',
+    year: 2010,
+    variables: ['P001001'],
+    ucgid: 'pseudo(0500000US01013$7000000)',
+  };
+
+  it.each(tools)('pages direct VTD codes under the collection identity (%s)', async (tool) => {
+    serveMetadata('dec/pl', 2010, {
+      ucgid: { label: 'Census Geographies' },
+      P001001: measure,
+      VTD: { label: 'Voting District' },
+    });
+    serveData('dec/pl', 2010, () => [
+      ['NAME', 'P001001', 'GEO_ID', 'VTD', 'ucgid'],
+      ['First', '999', '7000000US01013000001', null, '7000000US01013000001'],
+      ['Providence', '825', '7000000US01013000010', '0010', '7000000US01013000010'],
+    ]);
+    const comparison = tool === censusCompareGeographies;
+    const args = {
+      ...district,
+      variables: ['P001001', 'GEO_ID', 'VTD'],
+      ...(comparison && { geographies: ['000010'] }),
+      limit: 1,
+      offset: comparison ? 0 : 1,
+    };
+    const result = await runToolContract(tool, args);
+    expect(getList(dataCalls('dec/pl', 2010)[0])).toEqual(['NAME', 'P001001', 'GEO_ID', 'VTD']);
+    expect(result.structuredContent).toMatchObject({
+      rows: [
+        {
+          geography_fips: '000010',
+          geography_geoid: '01013000010',
+          direct_geography_fips: '0010',
+          direct_geography_geoid: '010130010',
+          variables: { VTD: { estimate: 10 }, GEO_ID: { value: '7000000US01013000010' } },
+          ...(comparison && { rank: 1, scope_rank: 2 }),
+        },
+      ],
+    });
+    expect(textOf(result)).toContain('**Direct FIPS:** `0010` · **Direct GEOID:** `010130010`');
+    expect(textOf(result)).not.toContain('unavailable');
+    const past = await runToolContract(tool, { ...args, offset: 2 });
+    expect(past.structuredContent).toMatchObject({ rows: [], truncated: false });
+    expect(textOf(past)).not.toContain('Direct FIPS');
+  });
+
+  it.each(tools)(
+    'explains unavailable direct VTD codes without another request (%s)',
+    async (tool) => {
+      serveMetadata('dec/pl', 2010, {
+        ucgid: { label: 'Census Geographies' },
+        VTD: { label: 'Voting District' },
+        P001001: measure,
+      });
+      serveData('dec/pl', 2010, () => [
+        ['NAME', 'P001001', 'ucgid'],
+        ['Providence', '825', '7000000US01013000010'],
+      ]);
+      const full = Array.from({ length: 49 }, (_, i) => `P001${String(i + 1).padStart(3, '0')}`);
+      for (const variables of [full, district.variables]) {
+        const result = await runToolContract(tool, { ...district, variables });
+        expect(result.structuredContent).toMatchObject({
+          rows: [{ geography_fips: '000010' }],
+          notice: expect.stringContaining('VTD'),
+        });
+        expect(structured(result).rows[0]).not.toHaveProperty('direct_geography_fips');
+        expect(textOf(result)).toContain('county_fips');
+        expect(textOf(result)).toContain('geography_fips');
+      }
+      expect(dataCalls('dec/pl', 2010).map(getList)).toEqual([
+        ['NAME', ...full],
+        ['NAME', 'P001001', 'VTD'],
+      ]);
+    },
+  );
+
+  it.each(tools)(
+    'routes period and slash VTD codes through county comparisons (%s)',
+    async (tool) => {
+      serveMetadata('dec/pl', 2010, {
+        ucgid: { label: 'Census Geographies' },
+        VTD: { label: 'Voting District' },
+        P001001: measure,
+      });
+      serveData('dec/pl', 2010, () => [
+        ['NAME', 'P001001', 'VTD', 'ucgid'],
+        ['First', '999', '10.01', '7000000US01007010.01'],
+        ['Second', '825', '12-4A', '7000000US01013012-4A'],
+        ['Third', '12', 'JV/W', '7000000US1328900JV/W'],
+      ]);
+      for (const [offset, code] of [
+        [0, '10.01'],
+        [1, '12-4A'],
+        [2, 'JV/W'],
+      ] as const) {
+        const result = await runToolContract(tool, {
+          ...district,
+          ucgid: 'pseudo(0100000US$7000000)',
+          limit: 1,
+          offset,
+        });
+        expect(textOf(result)).toContain(`**Direct FIPS:** \`${code}\``);
+        expect(textOf(result).includes('within_county')).toBe(offset !== 1);
+        expect(structured(result).notice?.includes('direct_geography_geoid')).toBe(offset !== 1);
+      }
+    },
+  );
+
+  it('uses the collection alone when the vintage does not declare VTD', async () => {
+    serveMetadata('dec/pl', 2010, { ucgid: { label: 'Census Geographies' }, P001001: measure });
+    serveData('dec/pl', 2010, () => [
+      ['NAME', 'P001001', 'ucgid'],
+      ['Providence', '825', '7000000US01013000010'],
+    ]);
+    const result = await runToolContract(censusQueryData, district);
+    expect(dataCalls('dec/pl', 2010).map(getList)).toEqual([['NAME', 'P001001']]);
+    expect(textOf(result)).toContain('keep using ucgid');
+    expect(structured(result).notice).toContain('VTD');
+  });
+
   function collectionMetadata() {
     serveMetadata('acs/acs5', 2024, {
       ucgid: { label: 'Census Geographies' },
@@ -3486,6 +3607,204 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     const row = structured(result).rows[0];
     expect(row?.variables.MONTH_DESC?.value).toBe('July');
     expect(row?.record).toEqual({ MONTH: { code: '7', label: 'July' } });
+  });
+});
+
+describe('nonemp 2002 industry records (#135)', () => {
+  const scope = { dataset: 'nonemp', year: 2002, geography_level: 'state' };
+  const query = { ...scope, geography_fips: '06', variables: ['NESTAB'] };
+  const industries = [
+    { NAICS2002: '00', NAICS_TTL: 'Total', NESTAB: '2252375' },
+    {
+      NAICS2002: '11',
+      NAICS_TTL: 'Forestry, Fishing, Hunting, and Agriculture Support',
+      NESTAB: '12502',
+    },
+    { NAICS2002: '113', NAICS_TTL: 'Forestry and Logging', NESTAB: '1756' },
+  ];
+
+  beforeEach(() => {
+    serveMetadata('nonemp', 2002, {
+      NAICS2002: { label: 'NAICS Industry Code', predicateType: 'string' },
+      NAICS_TTL: { label: 'Title of NAICS code' },
+      NESTAB: { label: 'Number of establishments', predicateType: 'int' },
+      GEO_ID: { label: 'Geography' },
+    });
+    serveData('nonemp', 2002, (url) => {
+      const codes = url.searchParams.getAll('NAICS2002');
+      const matches = industries.filter(
+        (row) => !codes.length || codes.includes('*') || codes.includes(row.NAICS2002),
+      );
+      if (!matches.length || url.searchParams.get('for') === 'us:1') {
+        return new Response(null, { status: 204 });
+      }
+      const header = [...getList(url), ...(codes.length ? ['NAICS2002'] : []), 'state'];
+      return [
+        header,
+        ...matches.map((row) => {
+          const cells: Record<string, string> = {
+            ...row,
+            state: '06',
+            NAME: 'California',
+            GEO_ID: '0400000US06',
+          };
+          return header.map((code) => cells[code]);
+        }),
+      ];
+    });
+  });
+
+  it.each([
+    ['00', 2252375],
+    ['11', 12502],
+  ] as const)('keeps the scalar %s estimate in both tools', async (code, estimate) => {
+    const predicates = { NAICS2002: code };
+    const results = [
+      await runToolContract(censusQueryData, { ...query, predicates }),
+      await runToolContract(censusCompareGeographies, {
+        ...scope,
+        variables: ['NESTAB'],
+        predicates,
+      }),
+    ];
+    for (const result of results) {
+      expect(structured(result).rows).toMatchObject([
+        { geography_geoid: '06', variables: { NESTAB: { estimate } } },
+      ]);
+      expect(textOf(result)).toContain(estimate.toLocaleString('en-US'));
+    }
+  });
+
+  it('reports a missing table without suggesting the vintage publishes it', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...scope,
+      geography_fips: '06',
+      group: 'P1',
+    });
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: 'Table P1 not found in nonemp (2002).',
+      data: { reason: 'variable_not_found', group: 'P1' },
+    });
+    expect(textOf(result)).toContain('Table P1 not found in nonemp (2002).');
+    expect(textOf(result)).toContain('census_search_variables with words');
+    expect(dataCalls('nonemp', 2002)).toHaveLength(0);
+  });
+
+  it('preserves the requested numeric cell and geography ID', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      variables: ['NAICS2002', 'GEO_ID', 'NAICS_TTL'],
+      limit: 1,
+    });
+    expect(paged(result)).toMatchObject({
+      totalCount: 3,
+      nextOffset: 1,
+      rows: [
+        {
+          geography_geoid: '06',
+          variables: {
+            NAICS2002: { estimate: 0 },
+            GEO_ID: { value: '0400000US06' },
+            NAICS_TTL: { value: 'Total' },
+          },
+        },
+      ],
+    });
+  });
+
+  it.each([
+    { selection: 'omitted', extra: {}, count: 3 },
+    { selection: 'explicit', extra: { variables: ['NAICS2002', 'NAICS_TTL'] }, count: 3 },
+    { selection: 'wildcard', extra: { predicates: { NAICS2002: '*' } }, count: 3 },
+    { selection: 'list', extra: { predicates: { NAICS2002: ['00', '11'] } }, count: 2 },
+  ])('labels $selection industries on both surfaces', async ({ extra, count }) => {
+    const result = await runToolContract(censusQueryData, { ...query, ...extra });
+    const page = paged(result);
+    expect(page.totalCount).toBe(count);
+    expect(page.rows[0]?.record).toEqual({ NAICS2002: { code: '00', label: 'Total' } });
+    expect(page.rows[1]?.record?.NAICS2002?.code).toBe('11');
+    expect(textOf(result)).toContain('California — NAICS2002 00 (Total)');
+    expect(textOf(result)).toContain('California — NAICS2002 11 (Forestry, Fishing');
+    expect(page.notice).not.toContain('GEO_ID');
+    const columns = getList(dataCalls('nonemp', 2002)[0]);
+    expect(columns.filter((code) => code === 'NAICS_TTL')).toHaveLength(1);
+    if (!('predicates' in extra)) {
+      expect(page.notice).toContain('NAICS2002 separates them');
+      expect(textOf(result)).toContain('add it to predicates');
+      expect(columns.filter((code) => code === 'NAICS2002')).toHaveLength(1);
+    }
+  });
+
+  it('identifies the last industry and keeps a past-end page empty', async () => {
+    const last = await runToolContract(censusQueryData, { ...query, offset: 2, limit: 1 });
+    expect(paged(last).rows[0]?.record?.NAICS2002).toEqual({
+      code: '113',
+      label: 'Forestry and Logging',
+    });
+    expect(textOf(last)).toContain('NAICS2002 113 (Forestry and Logging)');
+    const beyond = await runToolContract(censusQueryData, { ...query, offset: 3 });
+    expect(paged(beyond)).toMatchObject({ rows: [], totalCount: 3, truncated: false });
+    expect(textOf(beyond)).toContain('offset');
+  });
+
+  it('directs an ambiguous ranking to a single industry', async () => {
+    const result = await runToolContract(censusCompareGeographies, {
+      ...scope,
+      variables: ['NESTAB'],
+    });
+    expect(errorOf(result).data).toMatchObject({
+      reason: 'ambiguous_rows',
+      recovery: { hint: expect.stringContaining('{"NAICS2002":') },
+    });
+    expect(textOf(result)).toContain('NAICS2002');
+    expect(textOf(result)).not.toContain('GEO_ID');
+  });
+
+  it('enumerates the labelled records at state scope and pages the cached list', async () => {
+    const args = { ...scope, predicate: 'NAICS2002', limit: 1 };
+    const first = await runToolContract(censusListPredicateValues, args);
+    expect(first.structuredContent).toMatchObject({
+      source: 'live_query',
+      geography_level: 'state',
+      totalCount: 3,
+      nextOffset: 1,
+      values: [{ code: '00', label: 'Total' }],
+    });
+    expect(textOf(first)).toContain('Total');
+    const second = await runToolContract(censusListPredicateValues, { ...args, offset: 1 });
+    expect(second.structuredContent).toMatchObject({ values: [{ code: '11' }] });
+    expect(textOf(second)).toContain('Forestry, Fishing');
+    const empty = await runToolContract(censusListPredicateValues, { ...args, offset: 3 });
+    expect(empty.structuredContent).toMatchObject({ values: [], totalCount: 3, truncated: false });
+    expect(textOf(empty)).toContain('past the last');
+    expect(dataCalls('nonemp', 2002)).toHaveLength(1);
+    expect(getList(dataCalls('nonemp', 2002)[0])).toEqual(['NAICS_TTL']);
+  });
+
+  it('keeps the national scope on a miss and recommends state', async () => {
+    const result = await runToolContract(censusListPredicateValues, {
+      dataset: 'nonemp',
+      year: 2002,
+      predicate: 'NAICS2002',
+    });
+    expect(errorOf(result).data).toMatchObject({
+      reason: 'no_values',
+      recovery: { hint: expect.stringContaining('geography_level: "state"') },
+    });
+    expect(textOf(result)).toContain('geography_level: "state"');
+    expect(dataCalls('nonemp', 2002).map((url) => url.searchParams.get('for'))).toEqual(['us:1']);
+  });
+
+  it('requires a key to enumerate industries', async () => {
+    vi.mocked(getServerConfig).mockReturnValueOnce({ ...getServerConfig(), censusApiKey: '' });
+    const result = await runToolContract(censusListPredicateValues, {
+      ...scope,
+      predicate: 'NAICS2002',
+    });
+    expect(errorOf(result).data.reason).toBe('missing_api_key');
+    expect(textOf(result)).toContain('CENSUS_API_KEY');
+    expect(dataCalls('nonemp', 2002)).toHaveLength(0);
   });
 });
 

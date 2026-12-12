@@ -430,6 +430,30 @@ describe('censusListPredicateValues — dimensions with no published value list'
     expect(notice).toContain('that industry only');
   });
 
+  it.each([
+    [1997, 'NAICS1997', 'us', true],
+    [2007, 'NAICS2002', 'us', true],
+    [2003, 'NAICS2002', 'state', false],
+    [2012, 'NAICS2012', 'us', false],
+  ] as const)(
+    'suggests state only for early nonemp national misses (#135): %i %s %s',
+    async (year, predicate, geography_level, suggestState) => {
+      mockFindVariable.mockResolvedValue({ code: predicate, required: true });
+      mockFetchPredicateValues.mockResolvedValue([]);
+      const result = await runToolContract(censusListPredicateValues, {
+        dataset: 'nonemp',
+        year,
+        predicate,
+        geography_level,
+      });
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'no_values' } } });
+      expect(text.includes('geography_level: "state"')).toBe(suggestState);
+    },
+  );
+
   it('throws no_values when the dimension enumerated to nothing', async () => {
     mockFindVariable.mockResolvedValue(empszes);
     mockFetchPredicateValues.mockResolvedValue([]);

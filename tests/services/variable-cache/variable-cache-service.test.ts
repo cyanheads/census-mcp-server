@@ -875,6 +875,29 @@ const charvRecordVariablesJson = {
 };
 
 describe('VariableCacheService.getRecordDimensions', () => {
+  it.each([
+    ['nonemp', 2002, true, true],
+    ['nonemp', 2002, false, false],
+    ['nonemp', 2003, true, false],
+    ['cbp', 2023, true, false],
+  ] as const)(
+    'pairs a standalone industry title only on nonemp 2002 (#135): %s %i title=%s',
+    async (dataset, year, title, paired) => {
+      queue({
+        variables: {
+          NAICS2002: { label: 'NAICS Industry Code' },
+          ...(title && { NAICS_TTL: { label: 'Title of NAICS code' } }),
+        },
+      });
+      const dimensions = await service.getRecordDimensions(dataset, year, createMockContext());
+      expect(dimensions).toEqual(
+        paired
+          ? [{ code: 'NAICS2002', label: 'NAICS Industry Code', labelAttribute: 'NAICS_TTL' }]
+          : [],
+      );
+    },
+  );
+
   /**
    * `pep/charv` returns an April estimates-base row and a July estimate row for one geography.
    * MONTH is what separates them; a query that does not request it gets two rows that differ only

@@ -1857,6 +1857,20 @@ export class VariableCacheService {
       );
       if (labelAttribute) variable.labelAttribute = labelAttribute;
 
+      /**
+       * Only nonemp 2002 returns all industries when NAICS is omitted. Its title is a
+       * standalone variable. Adding the same pair on neighboring vintages would expand
+       * their single default row into every industry.
+       */
+      if (
+        dataset === 'nonemp' &&
+        year === 2002 &&
+        code === 'NAICS2002' &&
+        Object.hasOwn(rawVars, 'NAICS_TTL')
+      ) {
+        variable.labelAttribute = 'NAICS_TTL';
+      }
+
       // A measure's flag column is named in `attributes` on current vintages and published as a
       // variable of its own on the older `nonemp` ones (`NESTAB_F`). Numeric measures only: the
       // same suffix flags a dimension (`NAICS2017_F`) and footnotes a text column (`GEO_ID_F`),

@@ -27,7 +27,11 @@ import { queryPredicateSchema } from '@/mcp-server/tools/query-predicate-schema.
 import { describeRemainderRows } from '@/mcp-server/tools/remainder-rows.js';
 import { explainTerritoryMisses, statesNamedBy } from '@/mcp-server/tools/territory-coverage.js';
 import {
+  directGeographyFields,
+  directVtdNotices,
   emptyUcgidHint,
+  geographyFields,
+  renderGeographyCodes,
   resolveUcgidLevel,
   ucgidInput,
   ucgidScopeErrors,
@@ -44,6 +48,7 @@ import {
   describeColumnBudget,
   describeColumnLimit,
   getCensusApiService,
+  needsDirectVtd,
   normalizePredicates,
   normalizeVariableCodes,
   observeRecordValues,
@@ -321,7 +326,7 @@ function describeUnmatchedCodes(
 export const censusQueryData = tool('census_query_data', {
   title: 'Query Census Data',
   description:
-    'Query a Census dataset for one or more variables at one geography, a list of geographies at the same level, or every geography at a level. Pass group with a table ID (e.g. "B01001") to retrieve every column of one table in a single call, beside or in place of variables and outside the 49-code limit. Accepts FIPS codes for the target geography — use census_resolve_geography to convert place names to FIPS when needed. On ACS datasets, labeled estimates and margin-of-error values are returned together (the comparison profiles publish no margins), and the negative sentinel values the Census writes for an estimate or margin of error it cannot publish are decoded into the meanings the Census gives them rather than passed through as raw numbers. A value cbp, ecnbasic, or nonemp withheld is stored as 0 beside a flag, and is reported as withheld, with the meaning of its flag, rather than as a zero. Pass geography_fips as "*" for every geography at the level within the parent, or as a comma-separated list of codes ("06,53") for several: rows come back in GEOID order, up to limit per call (default 50, at most 500), with totalCount giving how many matched and offset reaching the rest — the order is not a ranking, so use census_compare_geographies to rank. The notice names any listed code that no row came back for. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to filter by industry, size class, or population group — a query that omits one is answered with a default the Census API picks, which is an all-categories total on some dimensions and a single category on others. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so where a result can be missing a group, a geography, or a value, the notice names the sibling tables to look in. One geography can also come back on more than one row: pep/charv publishes an April estimates base alongside its July estimate, and each row carries a record field saying which it is.',
+    'Query a Census dataset for one or more variables at one geography, a list of geographies at the same level, or every geography at a level. Pass group with a table ID (e.g. "B01001") to retrieve every column of one table in a single call, beside or in place of variables and outside the 49-code limit. Accepts FIPS codes for the target geography — use census_resolve_geography to convert place names to FIPS when needed. On ACS datasets, labeled estimates and margin-of-error values are returned together (the comparison profiles publish no margins), and the negative sentinel values the Census writes for an estimate or margin of error it cannot publish are decoded into the meanings the Census gives them rather than passed through as raw numbers. A value cbp, ecnbasic, or nonemp withheld is stored as 0 beside a flag, and is reported as withheld, with the meaning of its flag, rather than as a zero. Pass geography_fips as "*" for every geography at the level within the parent, or as a comma-separated list of codes ("06,53") for several: rows come back in GEOID order, up to limit per call (default 50, at most 500), with totalCount giving how many matched and offset reaching the rest — the order is not a ranking, so use census_compare_geographies to rank. The notice names any listed code that no row came back for. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to filter by industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, omitting NAICS2002 returns all published industries. Read the code and label in record.NAICS2002 or pass predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so where a result can be missing a group, a geography, or a value, the notice names the sibling tables to look in. One geography can also come back on more than one row: pep/charv publishes an April estimates base alongside its July estimate, and each row carries a record field saying which it is.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     variables: z
@@ -458,13 +463,14 @@ export const censusQueryData = tool('census_query_data', {
             geography_fips: z
               .string()
               .describe(
-                'FIPS code for this geography at the queried level only, without its parents (e.g., "033" for King County). Pass back as the geography_fips parameter in census_query_data — alongside the same parent_fips/county_fips — for follow-up queries.',
+                'Local code without its parents (e.g., "033" for King County). Pass it as geography_fips to census_query_data with the same parent_fips and county_fips where applicable. For dec/pl 2000 and 2010 voting district collections, use direct_geography_fips instead for a direct lookup.',
               ),
             geography_geoid: z
               .string()
               .describe(
                 'Full GEOID — the queried level concatenated with its parent levels (e.g., "53033" for King County, "53033000101" for a tract). The tract segment always has six digits, including on dec/pl 2000. Nationally unique, unlike geography_fips. Pass these to the geographies filter in census_compare_geographies to compare geographies across different states, or back as geography_fips here at the levels that input lists, where it is read as its parents plus the level code.',
               ),
+            ...directGeographyFields.shape,
             variables: z
               .object({})
               .passthrough()
@@ -925,7 +931,8 @@ export const censusQueryData = tool('census_query_data', {
     );
     const recordColumns = recordLabelColumnsFor(recordDimensions);
 
-    if (table) {
+    // Nonemp 2002 publishes no tables and already returns every industry. Let resolveGroup report the missing table.
+    if (table && !(dataset === 'nonemp' && year === 2002)) {
       // A table on a dataset with filter or record dimensions carries them as columns, and a
       // dimension's bare code in get= turns the default the Census API applies into one row per
       // category, so a whole table there cannot read as the query the caller made.
@@ -974,8 +981,9 @@ export const censusQueryData = tool('census_query_data', {
     // Labels, flag columns, and category label columns all come from the same metadata. A code
     // with no entry just has none of them — the data API accepts columns variables.json lists only
     // inside another entry's attributes, and it is the authority on which codes exist.
+    const directVtd = needsDirectVtd(dataset, year, ucgid);
     const metadata = await variableCacheService.lookupVariables(
-      [...rowCodes, ...categoryPredicates],
+      [...rowCodes, ...categoryPredicates, ...(directVtd ? ['VTD'] : [])],
       dataset,
       year,
       upstream,
@@ -1009,6 +1017,7 @@ export const censusQueryData = tool('census_query_data', {
         ...columns,
         geographyLevel: level,
         geographyFips,
+        ...(directVtd && { vtdPublished: metadata.has('VTD') }),
         ...(ucgid !== undefined && { ucgid }),
         ...(parentFips !== undefined && { parentFips }),
         ...(countyFips !== undefined && { countyFips }),
@@ -1117,9 +1126,7 @@ export const censusQueryData = tool('census_query_data', {
       }
 
       return {
-        geography_name: row.geographyName,
-        geography_fips: row.geographyFips,
-        geography_geoid: row.geographyGeoid,
+        ...geographyFields(row),
         variables: enrichedVariables,
         ...(row.appliedFilters && { applied_filters: row.appliedFilters }),
         ...(row.record && { record: row.record }),
@@ -1247,6 +1254,7 @@ export const censusQueryData = tool('census_query_data', {
     }
     const budget = describeColumnBudget(plan);
     if (budget) notices.push(budget);
+    if (directVtd) notices.push(...directVtdNotices(enrichedRows));
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return { variable_labels: variableLabels(rowCodes, metadata), rows: enrichedRows };
@@ -1272,7 +1280,7 @@ export const censusQueryData = tool('census_query_data', {
           ? ` — ${record.map(([code, value]) => `${code} ${value.code} (${value.label})`).join(' · ')}`
           : '';
       lines.push(`### ${row.geography_name}${recordSuffix}`);
-      lines.push(`**FIPS:** \`${row.geography_fips}\` · **GEOID:** \`${row.geography_geoid}\``);
+      lines.push(...renderGeographyCodes(row));
       for (const [code, entry] of Object.entries(row.variables)) {
         lines.push(renderVariable(code, entry as VariableEntry));
       }

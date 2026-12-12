@@ -168,7 +168,7 @@ async function fetchPublishedCodes(
 export const censusListPredicateValues = tool('census_list_predicate_values', {
   title: 'List Census Predicate Values',
   description:
-    "List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. Which route a dimension takes depends on the vintage: NAICS and POPGROUP always publish a value list in the dataset dictionary, while on the current vintages EMPSZES, LFO, RCPSZES, TAXSTAT, and TYPOP publish none, nor do MONTH and UNIVERSE; those are enumerated here against the live data endpoint instead, which needs the server's Census API key. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset's own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension's value in predicates.",
+    'List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. The route depends on the vintage. Current NAICS and POPGROUP lists come from the dataset dictionary. For nonemp 1997–2007, use geography_level: "state" for NAICS. Those years need a Census API key for live enumeration, as do MONTH, UNIVERSE and the current EMPSZES, LFO, RCPSZES, TAXSTAT and TYPOP dimensions. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset\'s own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension\'s value in predicates.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     predicate: z
@@ -339,7 +339,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The dimension returned no codes for the scope requested.',
       recovery:
-        'Try another year of this dataset — census_list_datasets lists the years it serves — or confirm with census_get_variable that the code is the dimension you meant.',
+        'Try another geography_level for a live list, another year from census_list_datasets, or confirm the dimension with census_get_variable.',
     },
     {
       reason: 'upstream_error',
@@ -396,9 +396,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       );
     }
 
-    // Two routes, picked by where the answer lives. `NAICS*` and `POPGROUP` always publish a
-    // `values.item` map and a handful of others do on older vintages; a dimension without one
-    // has to be enumerated against the data endpoint.
+    // A dimension without a values.item map needs live enumeration, including early nonemp NAICS.
     let all: CensusPredicateValue[];
     let source: string;
     /** The industry the live enumeration was scoped to, when within_naics applied. */
@@ -500,20 +498,20 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     }
 
     if (all.length === 0) {
-      // Only an industry scope the call applied is a lever it can loosen; without one, the
-      // contract's hint names what is left to change. A two-digit code inside a published sector
-      // range names no industry at all, so the range is the fix rather than a broader code.
+      // Early nonemp publishes industry codes at state level even when the national list is empty.
+      let hint: string | undefined;
+      if (dataset === 'nonemp' && year <= 2007 && geographyLevel === 'us') {
+        hint = `Retry with geography_level: "state" to list ${predicate} codes published for states. The national request returned none.`;
+      } else if (naicsScope) {
+        hint =
+          describeNaicsSectorRange(dataset, year, 'within_naics', naicsScope.value) ||
+          'Drop within_naics, or try a broader industry code — a narrow leaf industry often publishes only the all-establishments row.';
+      }
       throw ctx.fail('no_values', `${predicate} returned no codes in ${dataset} (${year}).`, {
         dataset,
         year,
         predicate,
-        ...(naicsScope && {
-          recovery: {
-            hint:
-              describeNaicsSectorRange(dataset, year, 'within_naics', naicsScope.value) ||
-              'Drop within_naics, or try a broader industry code — a narrow leaf industry often publishes only the all-establishments row.',
-          },
-        }),
+        ...(hint && { recovery: { hint } }),
       });
     }
 

@@ -102,6 +102,13 @@ describe('censusListDatasets', () => {
     return result.datasets.find((d) => d.dataset_id === id)?.description ?? '';
   };
 
+  it('distinguishes early nonemp discovery and the 2002 industry split (#135)', async () => {
+    const description = await descriptionOf('nonemp');
+    expect(description).toContain('geography_level: "state"');
+    expect(description).toContain('record.NAICS2002');
+    expect(description).toContain('{"NAICS2002": "00"}');
+  });
+
   it('names economic place among the ecnbasic levels a name resolves to', async () => {
     const description = await descriptionOf('ecnbasic');
     const resolvable = description.slice(

@@ -627,18 +627,33 @@ const MAX_CANDIDATES = 10;
 const NAME_STATE_LIST = /,\s*([A-Z]{2}(?:-[A-Z]{2})*)\b/;
 
 /** A state suffix spelled as two-letter abbreviations, one or a hyphenated list, either case. */
-const STATE_LIST_SUFFIX = /^[A-Za-z]{2}(?:-[A-Za-z]{2})*$/;
+const STATE_LIST_SUFFIX = /^[A-Za-z]{2}(?:\s*-\s*[A-Za-z]{2})*$/;
 
 /**
  * The uppercase two-letter list that ends a name with no comma — "Washington DC", "Seattle XX-WA" —
  * matched in time linear in the name's length.
  */
-const BARE_STATE_LIST = /(?<=\S)\s+([A-Z]{2}(?:-[A-Z]{2})*)\s*$/;
+const bareListStart = (name: string): number | undefined => {
+  // The name is trimmed. Walk back one code and separator at a time.
+  let end = name.length;
+  while (end > 2) {
+    const start = end - 2;
+    if (!/^[A-Z]{2}$/.test(name.slice(start, end))) return;
+    end = start;
+    while (end > 0 && /\s/.test(name.charAt(end - 1))) end--;
+    if (name.charAt(end - 1) !== '-') return end < start ? start : undefined;
+    end--;
+    while (end > 0 && /\s/.test(name.charAt(end - 1))) end--;
+  }
+  return;
+};
 
 /** The state a name's suffix scopes its lookup by. */
 interface SuffixState {
   /** Postal code of the first state or territory the suffix names. */
   abbr: string;
+  /** Only a lone code without a comma can double as part of a subdivision name. */
+  bareCode?: boolean;
   fips: string;
   /** The suffix as the caller's hint should echo it — "GA", or a list such as "NE-IA". */
   label: string;
@@ -660,7 +675,7 @@ type SplitName =
 const listState = (list: string): SuffixState | undefined => {
   const label = list.toUpperCase();
   for (const member of label.split('-')) {
-    const abbr = currentPostalCode(member);
+    const abbr = currentPostalCode(member.trim());
     const fips = STATE_ABBR_TO_FIPS[abbr];
     if (fips) return { abbr, fips, label };
   }
@@ -890,9 +905,23 @@ export class GeographyService {
           }
           return null;
         }),
-      ));
+      )) ??
+      (await this.resolveWholeSubdivision(trimmed, lookup));
     if (!match) throw this.noMatch(name, split, types, countyFips);
     return this.answer(match, types, lookup);
+  }
+
+  /** A single bare code can belong to the subdivision name itself, as in "Elmwood UT". */
+  private async resolveWholeSubdivision(
+    trimmed: string,
+    lookup: NameLookup,
+  ): Promise<LevelMatch | null> {
+    if (lookup.requestedType !== COUNTY_SUBDIVISION || !lookup.split.state?.bareCode) return null;
+    const match = await this.resolvePrimary(trimmed, COUNTY_SUBDIVISION, {
+      ...lookup,
+      split: { placeName: trimmed },
+    });
+    return match?.exact ? match : null;
   }
 
   /**
@@ -903,7 +932,7 @@ export class GeographyService {
    * house number and street — and only a level with no row for it sends it on to the geocoder. A
    * county scope ends the lookup there instead, since a street address takes none.
    *
-   * When the geocoder follows, the lookup is one attempt, and a TIGERweb failure falls through to
+   * When the geocoder follows, each query gets one attempt. A TIGERweb failure falls through to
    * the geocoder rather than failing the call: such a name is nearly always a street address, which
    * keeps most of the call's upstream budget and the answer it had before the lookup ran; the answer
    * records the level and whether the failure was transient, which is what a retry needs to check
@@ -935,8 +964,12 @@ export class GeographyService {
       return this.resolveAddress(name, ctx);
     }
 
+    const byName = async (scope: NameLookup) =>
+      (await this.resolvePrimary(trimmed, requestedType, scope)) ??
+      this.resolveWholeSubdivision(trimmed, scope);
+
     if (countyFips) {
-      const match = await this.resolvePrimary(trimmed, requestedType, lookup);
+      const match = await byName(lookup);
       if (!match) throw this.streetAddressInCounty(lookup.split, requestedType, countyFips);
       return this.answer(match, [requestedType], lookup);
     }
@@ -944,10 +977,7 @@ export class GeographyService {
     let match: LevelMatch | null = null;
     let unchecked: McpError | undefined;
     try {
-      match = await this.resolvePrimary(trimmed, requestedType, {
-        ...lookup,
-        singleAttempt: true,
-      });
+      match = await byName({ ...lookup, singleAttempt: true });
     } catch (err) {
       if (ctx.signal.aborted || !upstreamUnavailable(err)) throw err;
       ctx.log.warning('TIGERweb did not answer the lookup by name; resolving as a street address', {
@@ -1925,9 +1955,10 @@ export class GeographyService {
    *
    * After a comma, the whole final segment must be a state: a full name or territory alias
    * matched exactly and case-insensitively, or two-letter abbreviations in either case,
-   * hyphenated into a list. Matching the whole segment keeps "McDowell County, West Virginia"
-   * from reading as Virginia. Without a comma only an uppercase abbreviation splits, since a
-   * trailing state word cannot be told apart from a place name ending in one.
+   * hyphenated into a list with optional spaces around each hyphen. Matching the whole segment
+   * keeps "McDowell County, West Virginia" from reading as Virginia. Without a comma only
+   * uppercase abbreviations split, since a trailing state word cannot be told apart from a
+   * place name ending in one.
    *
    * A list splits only when one of its members is a state or territory postal code, and scopes by
    * the first that is — the state the area is named for, past any member that names none
@@ -1950,12 +1981,16 @@ export class GeographyService {
       return state ? { placeName, state } : { placeName: name, unrecognizedSuffix: suffix };
     }
 
-    const bare = BARE_STATE_LIST.exec(name);
-    if (!bare?.[1]) return { placeName: name };
-    const state = listState(bare[1]);
+    const start = bareListStart(name);
+    if (start === undefined) return { placeName: name };
+    const bare = name.slice(start);
+    const state = listState(bare);
     return state
-      ? { placeName: name.slice(0, bare.index).trim(), state }
-      : { placeName: name, unrecognizedSuffix: bare[1] };
+      ? {
+          placeName: name.slice(0, start).trimEnd(),
+          state: { ...state, bareCode: bare.length === 2 },
+        }
+      : { placeName: name, unrecognizedSuffix: bare };
   }
 
   /**

@@ -1575,6 +1575,10 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
     ['San Juan, Puerto Rico', 'San Juan', '72'],
     ['Charlotte Amalie, US Virgin Islands', 'Charlotte Amalie', '78'],
     ['Kansas City, MO-KS', 'Kansas City', '29'],
+    ['Kansas City MO - KS', 'Kansas City', '29'],
+    ['Kansas City, ks- mo', 'Kansas City', '20'],
+    ['Winston-Salem, NC -SC', 'Winston-Salem', '37'],
+    ['Seattle XX\t-\nYY - WA-OR', 'Seattle', '53'],
   ])('splits "%s" into the place "%s" in state %s', async (input, placeName, stateFips) => {
     await resolve(input, 'place').catch(() => undefined);
 
@@ -1582,6 +1586,14 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
       new RegExp(`LIKE '%${placeName}%' AND STATE='${stateFips}'$`, 'i'),
     );
   });
+
+  it.each(['Kansas City mo - KS', 'Kansas City MO - ks', 'Kansas City, mo - KSS'])(
+    'does not peel a state off an invalid list in "%s"',
+    async (name) => {
+      await expect(resolve(name, 'place')).rejects.toMatchObject({ data: { reason: 'no_match' } });
+      expect(whereClauses()[0]).toBe(likeClause(name.toUpperCase()));
+    },
+  );
 
   it('keeps the county name when only the final segment names a state', async () => {
     queue({
@@ -1836,6 +1848,9 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
       [CBSA, 'Seattle-Tacoma, XX', 'XX', 'SEATTLE'],
       ['combined statistical area', 'Seattle-Tacoma, XX', 'XX', 'SEATTLE'],
       [CBSA, 'Omaha-Council Bluffs, XX-YY', 'XX-YY', 'OMAHA'],
+      [CBSA, 'Omaha-Council Bluffs, xx - yy', 'xx - yy', 'OMAHA'],
+      ['combined statistical area', 'Seattle-Tacoma, XX - YY', 'XX - YY', 'SEATTLE'],
+      ['combined statistical area', 'Seattle-Tacoma XX - YY', 'XX - YY', 'SEATTLE'],
     ] as const)(
       'misses a %s named "%s" with no leading-city query',
       async (level, name, suffix, leading) => {
@@ -1859,6 +1874,8 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
       ['Seattle, XX-YY-WA'],
       ['seattle, xx-wa'],
       ['Seattle XX-WA'],
+      ['Seattle XX - WA'],
+      ['Seattle, WA - XX'],
     ])('scopes "%s" by its first member that names a state', async (name) => {
       route(INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
         features: [
@@ -1874,6 +1891,7 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
       ['Omaha-Council Bluffs, NE-XX'],
       ['Omaha-Council Bluffs, XX-NE'],
       ['Omaha-Council Bluffs, NE-IA'],
+      ['Omaha-Council Bluffs, NE - IA'],
     ])('scopes the CBSA "%s" through the state it names', async (name) => {
       route('CBSA/MapServer/3', "UPPER(NAME) LIKE '%OMAHA-COUNCIL BLUFFS%'", {
         features: [
@@ -1887,6 +1905,19 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
 
       await expect(resolve(name, CBSA)).resolves.toMatchObject({ fipsSummary: '36540' });
       expect(whereClauses()).toHaveLength(2);
+    });
+
+    it('applies the spaced state list when retrying the leading city', async () => {
+      route('CBSA/MapServer/3', likeClause('OMAHA'), {
+        features: [
+          feature({ NAME: 'Omaha, NE-IA Metro Area', BASENAME: 'Omaha, NE-IA', GEOID: '36540' }),
+        ],
+      });
+      await expect(resolve('Omaha-Council Bluffs, WA - OR', CBSA)).rejects.toMatchObject({
+        data: { reason: 'no_match' },
+        message: expect.stringContaining('WA - OR'),
+      });
+      expect(whereClauses()).toContain(likeClause('OMAHA'));
     });
 
     it.each(['Saipan, CM', 'Saipan, cm', 'Saipan CM', 'Saipan, MP'])(
@@ -1983,6 +2014,10 @@ describe('GeographyService.resolveGeography — time linear in the length of the
 
   it.each([
     ['a single line', (chars: number) => `a${' '.repeat(chars)}x`],
+    ['a bare list', (chars: number) => `a ${'XX - '.repeat(chars / 5)}WA`],
+    ['a comma list', (chars: number) => `a, ${'xx - '.repeat(chars / 5)}wa`],
+    ['an invalid bare list', (chars: number) => `a ${'XX - '.repeat(chars / 5)}X`],
+    ['an invalid comma list', (chars: number) => `a, ${'xx - '.repeat(chars / 5)}x`],
     ['breaks throughout', (chars: number) => `a${'  \r\n'.repeat(chars / 4)}x`],
     ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
   ])(
@@ -4180,6 +4215,100 @@ const requestedLayers = () =>
   requestedUrls.map((url) => url.match(/services\/(?:TIGERweb\/)?([^?]+)\/query/)?.[1] ?? url);
 
 describe('GeographyService.resolveGeography — county subdivisions', () => {
+  it('keeps even a partial Utah match ahead of a subdivision named Dale UT', async () => {
+    queue({
+      features: [
+        subdivisionRow(
+          'Castle Dale-Huntington CCD',
+          'Castle Dale-Huntington',
+          '49',
+          '015',
+          '90301',
+          'S',
+        ),
+      ],
+    });
+    await expect(resolve('Dale UT', 'county subdivision')).resolves.toMatchObject({
+      name: 'Castle Dale-Huntington CCD',
+    });
+    expect(whereClauses()).toEqual([subdivisionClause('DALE', '49')]);
+  });
+
+  it.each(['Elmwood, UT', 'Elmwood, Utah', 'Elmwood UT-ND', 'Elmwood, UT-ND'])(
+    'keeps every subdivision query for "%s" in Utah',
+    async (name) => {
+      await expect(resolve(name, 'county subdivision')).rejects.toMatchObject({
+        data: { reason: 'no_match' },
+      });
+      expect(whereClauses().every((where) => where.includes("STATE='49'"))).toBe(true);
+    },
+  );
+
+  it('stops on a failed scoped subdivision lookup', async () => {
+    queue({ error: { message: 'Service unavailable' } });
+    await expect(resolve('Elmwood UT', 'county subdivision')).rejects.toMatchObject({
+      data: { reason: 'resolution_unavailable' },
+    });
+    expect(whereClauses()).toEqual([subdivisionClause('ELMWOOD', '49')]);
+  });
+
+  it('keeps the auto-detected subdivision lookup in the named state', async () => {
+    await expect(resolve('Nowhere MN')).rejects.toMatchObject({ data: { reason: 'no_match' } });
+    expect(requestedLayers()).toContain(SUBDIVISION_LAYER);
+    expect(whereClauses().every((where) => where.includes("STATE='27'"))).toBe(true);
+  });
+
+  it('keeps the ambiguity of Wood UT in Utah', async () => {
+    queue({
+      features: [
+        subdivisionRow('Randolph-Woodruff CCD', 'Randolph-Woodruff', '49', '033', '92752', 'S'),
+        subdivisionRow('Cottonwood CCD', 'Cottonwood', '49', '035', '90473', 'S'),
+      ],
+    });
+    await expect(resolve('Wood UT', 'county subdivision')).rejects.toMatchObject({
+      data: { reason: 'ambiguous_name' },
+    });
+    expect(whereClauses()).toEqual([subdivisionClause('WOOD', '49')]);
+  });
+
+  it.each([
+    ['Elmwood UT', 'Elmwood UT', 'Elmwood', '38', '033', '23860', undefined],
+    ['Richland VI', 'Richland VI precinct', 'Richland VI', '31', '153', '92737', undefined],
+    ['Grandview UT', 'Grandview UT', 'Grandview', '46', '015', '25300', '15'],
+    ['15025 UT', '15025 UT', '15025', '27', '061', '00097', undefined],
+    ['15025 UT', '15025 UT', '15025', '27', '061', '00097', '061'],
+    ['14925 UT', '14925 UT', '14925', '27', '061', '00095', undefined],
+  ] as const)(
+    'retries the exact subdivision "%s" after a scoped miss',
+    async (name, full, base, state, county, code, scope) => {
+      const whole = subdivisionClause(name.toUpperCase(), undefined, scope && county);
+      route(SUBDIVISION_LAYER, whole, {
+        features: [subdivisionRow(full, base, state, county, code)],
+      });
+      await expect(resolve(name, 'county subdivision', scope)).resolves.toMatchObject({
+        name: full,
+        stateFips: state,
+        countyFips: county,
+        countySubdivisionFips: code,
+      });
+      expect(whereClauses().at(-1)).toBe(whole);
+      expect(whereClauses()[0]).toContain(name.endsWith('VI') ? "STATE='78'" : "STATE='49'");
+      expect(whereClauses().filter((where) => !where.includes('STATE='))).toEqual([whole]);
+    },
+  );
+
+  it('rejects a partial match on the whole subdivision name', async () => {
+    const whole = subdivisionClause('VIEW UT');
+    route(SUBDIVISION_LAYER, whole, {
+      features: [subdivisionRow('Grandview UT', 'Grandview', '46', '015', '25300')],
+    });
+    await expect(resolve('View UT', 'county subdivision')).rejects.toMatchObject({
+      data: { reason: 'no_match' },
+      message: expect.stringContaining('in UT'),
+    });
+    expect(whereClauses().at(-1)).toBe(whole);
+  });
+
   it('resolves "Cherry Hill, NJ" to Cherry Hill township, past a CDP that only contains the name', async () => {
     route(CDP_LAYER, likeClause('CHERRY HILL', '34'), {
       features: [placeRow('Cherry Hill Mall CDP', 'Cherry Hill Mall', '34', '12385')],
@@ -5104,6 +5233,56 @@ describe('census_resolve_geography over the real GeographyService — subdivisio
     );
   });
 
+  it('returns the full subdivision name and code on both surfaces', async () => {
+    route(SUBDIVISION_LAYER, subdivisionClause('ELMWOOD UT'), {
+      features: [subdivisionRow('Elmwood UT', 'Elmwood', '38', '033', '23860')],
+    });
+    const result = await runToolContract(censusResolveGeography, {
+      name: 'Elmwood UT',
+      geography_type: 'county subdivision',
+    });
+    expect(result.structuredContent).toMatchObject({
+      name: 'Elmwood UT',
+      state_fips: '38',
+      county_fips: '033',
+      county_subdivision_fips: '23860',
+    });
+    expect(textOf(result)).toContain('## Resolved: Elmwood UT');
+    expect(textOf(result)).toContain('23860');
+  });
+
+  it('lists both counties for Grandview UT on both surfaces', async () => {
+    route(SUBDIVISION_LAYER, subdivisionClause('GRANDVIEW UT'), {
+      features: [
+        subdivisionRow('Grandview UT', 'Grandview', '46', '015', '25300'),
+        subdivisionRow('Grandview UT', 'Grandview', '46', '075', '25500'),
+      ],
+    });
+    const result = await runToolContract(censusResolveGeography, {
+      name: 'Grandview UT',
+      geography_type: 'county subdivision',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [{ countyFips: '015' }, { countyFips: '075' }],
+        },
+      },
+    });
+    expect(textOf(result)).toContain('015');
+    expect(textOf(result)).toContain('075');
+  });
+
+  it('returns the first state in a spaced list on both surfaces', async () => {
+    route(INCORPORATED_LAYER, likeClause('KANSAS CITY', '29'), {
+      features: [placeRow('Kansas City city', 'Kansas City', '29', '38000')],
+    });
+    const result = await runToolContract(censusResolveGeography, { name: 'Kansas City, MO - KS' });
+    expect(result.structuredContent).toMatchObject({ state_fips: '29', place_fips: '38000' });
+    expect(textOf(result)).toContain('38000');
+  });
+
   /** #132 */
   it('returns a county subdivision named with a leading number on both surfaces', async () => {
     route(SUBDIVISION_LAYER, subdivisionClause('15025 UT', '27'), {
@@ -5451,6 +5630,27 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
    * before the lookup existed.
    */
   describe('the lookup by name an explicit level adds before the geocoder', () => {
+    it('propagates cancellation during a whole-name retry without geocoding', async () => {
+      const controller = new AbortController();
+      vi.mocked(globalThis.fetch).mockImplementation((url, init) => {
+        requestedUrls.push(String(url));
+        if (requestedUrls.length === 1) return Promise.resolve(Response.json({ features: [] }));
+        controller.abort();
+        return hang(init);
+      });
+      const outcome = await settle(
+        getGeographyService().resolveGeography(
+          { name: '15025 UT', geographyType: 'county subdivision' },
+          createMockContext({ signal: controller.signal }),
+        ),
+      );
+      expect(outcome).toMatchObject({ error: { code: JsonRpcErrorCode.RequestCancelled } });
+      expect(whereClauses()).toEqual([
+        subdivisionClause('15025', '49'),
+        subdivisionClause('15025 UT'),
+      ]);
+    });
+
     /** A refusal (a 4xx other than 408, 425, and 429) answers a retry the same way. */
     it.each([
       ['500', true],
@@ -6442,6 +6642,26 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       expect(outcome).toMatchObject({ value: { geographyType: 'tract', tractFips: '007101' } });
       expect(settledAt - startedAt).toBeLessThanOrEqual(10_000);
       expect(attemptsAt(TIGERWEB_HOST)).toEqual([1]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('shares the budget across a scoped miss, a stalled whole-name retry and geocoding', async () => {
+      hangFirstAttempts((url) =>
+        new URL(url).searchParams.get('where') === subdivisionClause('15025', '49') ? 0 : Infinity,
+      );
+
+      const outcome = await within(BUDGET_MS, resolve('15025 UT', 'county subdivision'));
+      expect(outcome).toMatchObject({
+        error: { data: { reason: 'resolution_unavailable', callDeadlineExceeded: true } },
+      });
+      expect(whereClauses()).toEqual([
+        subdivisionClause('15025', '49'),
+        subdivisionClause('15025 UT'),
+        '',
+        '',
+        '',
+      ]);
+      expect(attemptsAt(GEOCODER_HOST)).toEqual([3]);
       expect(vi.getTimerCount()).toBe(0);
     });
 

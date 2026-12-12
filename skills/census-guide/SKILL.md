@@ -4,14 +4,14 @@ description: "Census Bureau data through the census_* tools: choose the dataset 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.6"
+  version: "1.7"
 ---
 
 ## Scope
 
 The census_* tools read the Census Bureau Data API: the American Community Survey (ACS) 1-year and 5-year families, the Population Estimates Program's 2023 vintage, the 2000, 2010, and 2020 decennial files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo, the land and water area of every geography level. Census microdata (PUMS) and the Island Areas' own files are not served. Of the datasets here, only cbp and geoinfo 2020 and 2022 carry values for the Island Areas (American Samoa, Guam, the Northern Mariana Islands, the U.S. Virgin Islands), and ecnbasic, nonemp, and acs/acs1/spp publish none for Puerto Rico; a call naming such a state comes back empty with a hint naming the datasets that do.
 
-Dataset discovery, variable search and lookup, geography resolution, and geography listing need no key. census_query_data and census_compare_geographies read the data API, which needs a CENSUS_API_KEY configured on the server. So does census_list_predicate_values for a dimension it enumerates against the data endpoint; one answered from the dataset dictionary (NAICS, POPGROUP) needs no key, though without one its codes come back unchecked against the rows the dataset publishes, and the notice says so. A key error is fixed in the server's configuration, not by retrying the call.
+Dataset discovery, variable search and lookup, geography resolution, and geography listing need no key. census_query_data and census_compare_geographies read the data API, which needs a CENSUS_API_KEY configured on the server. So does census_list_predicate_values for a dimension it enumerates against the data endpoint; one answered from the dataset dictionary (such as POPGROUP) needs no key, though without one its codes come back unchecked against the rows the dataset publishes, and the notice says so. A key error is fixed in the server's configuration, not by retrying the call.
 
 ## Identifiers
 
@@ -53,6 +53,10 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 
 ## Workflows
 
+### Compare nonemployer businesses by industry
+
+For nonemp 1997–2007, call census_list_predicate_values with geography_level "state" and a configured key. Use NAICS1997 through 2001 and NAICS2002 through 2007. National enumeration returns no codes. In 2002, leaving the industry out returns every industry for each geography, including the total. Adding those rows together counts businesses more than once. Copy the string code from record.NAICS2002 into predicates for a comparison, keeping both zeros in `{"NAICS2002":"00"}` for all industries.
+
 ### A small area against its containers
 
 For "this tract against its county and state", call census_query_data three times with the same dataset, year, and E and M codes: the tract (with its state, county, and tract codes from census_resolve_geography), then the county, then the state. census_compare_geographies ranks within one level only. Apply the difference test to each pair.
@@ -74,6 +78,10 @@ Towns in the states above are county subdivisions ("Brookline town, Norfolk Coun
 ### Intersecting geographies
 
 For counties in a metro, tracts in a city, or ZCTAs in a county, query the parent’s `GEO_ID` in the target dataset and vintage. Keep its variant prefix. Pass a collection such as `pseudo(310M700US42660$0500000)` as `ucgid` to either data tool and omit the standard geography level and parents. Comparison can still narrow the collection with `geographies`. Each estimate describes the entire child geography, even when it only partly overlaps the parent. Adding tract populations can therefore overcount a city’s residents.
+
+On a dec/pl 2000 or 2010 voting district collection, keep geography_geoid for collection filters. To look up the district directly, omit ucgid, set geography_level to "voting district", and pass direct_geography_fips as geography_fips. Take parent_fips from the first two digits of direct_geography_geoid and county_fips from the next three. In 2010 the Agawam precinct with collection code `002744` takes `2744` under state `25` and county `013`. Other codes keep leading zeros. If the mapping is missing, request fewer variables or list the county with geography_fips `"*"` and match by `GEO_ID`. If the listing also lacks a district code, keep the collection row. Never substitute a zero code for a missing value.
+
+If Census rejects a literal code such as `JV/W`, use census_compare_geographies without ucgid. It fetches the county and matches the direct GEOID locally. For Twiggs County in 2010, pass `{"dataset":"dec/pl","year":2010,"variables":["P001001"],"geography_level":"voting district","within":"13","within_county":"289","geographies":["13289JV/W"]}`.
 
 ### Density and other per-area measures
 

@@ -9,6 +9,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { censusQueryData } from '@/mcp-server/tools/definitions/census-query-data.tool.js';
 import { censusResolveGeography } from '@/mcp-server/tools/definitions/census-resolve-geography.tool.js';
 import {
   getGeographyService,
@@ -16,7 +17,7 @@ import {
 } from '@/services/geography/geography-service.js';
 import type { GeographyType } from '@/services/geography/types.js';
 import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
-import { readNotice } from '../../helpers/markdown-readback.js';
+import { readNotice, readParagraphs } from '../../helpers/markdown-readback.js';
 
 /** One TIGERweb feature. */
 const feature = (attributes: Record<string, string>) => ({ attributes });
@@ -40,6 +41,53 @@ let routes: Map<string, unknown> | undefined;
 const route = (layerPath: string, where: string, body: unknown) => {
   routes ??= new Map();
   routes.set(`${layerPath} ${where}`, body);
+};
+
+/**
+ * Rows per layer that a fake TIGERweb answers from, evaluating each WHERE clause the way TIGERweb
+ * does — for lookups whose requests depend on the spelling under test, so a test states the rows a
+ * layer holds rather than the patterns sent. Takes precedence over `routes` and `queue`.
+ */
+let tables: Map<string, Array<Record<string, string>>> | undefined;
+const table = (layerPath: string, ...rows: Array<Record<string, string>>) => {
+  tables ??= new Map();
+  tables.set(layerPath, [...(tables.get(layerPath) ?? []), ...rows]);
+};
+
+/**
+ * A SQL `LIKE` pattern as TIGERweb reads it, measured on 2026-12-16: `%` is any run and `_` any one
+ * character, and every other character is literal — brackets and backslashes included.
+ */
+const likeRegExp = (pattern: string) =>
+  new RegExp(
+    `^${[...pattern]
+      .map((char) =>
+        char === '%' ? '.*' : char === '_' ? '.' : char.replace(/[\\^$.*+?()[\]{}|/]/, '\\$&'),
+      )
+      .join('')}$`,
+    'su',
+  );
+
+/**
+ * The rows of a layer a WHERE clause selects: any of its `UPPER(NAME) LIKE` patterns, quotes
+ * doubled, against the uppercased NAME, and every `FIELD='value'` and `FIELD<>'value'` test.
+ */
+const selectRows = (layerPath: string, where: string) => {
+  const likes = [...where.matchAll(/UPPER\(NAME\) LIKE '((?:[^']|'')*)'/g)].map(([, pattern]) =>
+    likeRegExp((pattern ?? '').replace(/''/g, "'")),
+  );
+  const equal = [...where.matchAll(/\b([A-Z0-9]+)='([^']*)'/g)];
+  const unequal = [...where.matchAll(/\b([A-Z0-9]+)<>'([^']*)'/g)];
+  return {
+    features: (tables?.get(layerPath) ?? [])
+      .filter(
+        (row) =>
+          (likes.length === 0 || likes.some((like) => like.test((row.NAME ?? '').toUpperCase()))) &&
+          equal.every(([, field = '', value]) => row[field] === value) &&
+          unequal.every(([, field = '', value]) => row[field] !== value),
+      )
+      .map((attributes) => ({ attributes })),
+  };
 };
 
 const resolve = (name: string, geographyType?: GeographyType, countyFips?: string) =>
@@ -75,6 +123,7 @@ beforeEach(() => {
   requestedUrls = [];
   postBodies = [];
   routes = undefined;
+  tables = undefined;
   initGeographyService();
   vi.stubGlobal(
     'fetch',
@@ -88,9 +137,11 @@ beforeEach(() => {
       const where = form
         ? (form.get('where') ?? '')
         : decodeURIComponent(href.match(/where=([^&]*)/)?.[1] ?? '');
-      const fixture = routes
-        ? (routes.get(`${layerPath} ${where}`) ?? { features: [] })
-        : (responses.shift() ?? { features: [] });
+      const fixture = tables
+        ? selectRows(layerPath, where)
+        : routes
+          ? (routes.get(`${layerPath} ${where}`) ?? { features: [] })
+          : (responses.shift() ?? { features: [] });
       // The geocoder takes no outFields and answers its layers whole.
       const outFields = form ? form.get('outFields') : new URL(href).searchParams.get('outFields');
       const body = outFields ? servedFields(fixture, outFields.split(',')) : fixture;
@@ -593,6 +644,465 @@ describe('GeographyService.resolveGeography — place-then-county fallback', () 
   });
 });
 
+/**
+ * #149: congressional, state legislative, and school districts, urban areas, and American Indian,
+ * Alaska Native, and Hawaiian home land areas have no TIGERweb name lookup here, so an auto-detected
+ * miss names the census_query_data listing that reaches them.
+ */
+describe('GeographyService.resolveGeography — no_match routes to the levels with no name lookup (#149)', () => {
+  const failureOf = async (name: string, type?: GeographyType, countyFips?: string) => {
+    const err = await resolve(name, type, countyFips).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: JsonRpcErrorCode.NotFound, data: { reason: 'no_match' } });
+    const { message, data } = err as { message: string; data: { recovery: { hint: string } } };
+    return { message, hint: data.recovery.hint };
+  };
+  const levelsBut = (...tried: string[]) =>
+    [
+      'state',
+      'county',
+      'county subdivision',
+      'place',
+      'tract',
+      'metropolitan statistical area/micropolitan statistical area',
+      'combined statistical area',
+      'consolidated city',
+      'zip code tabulation area',
+      'economic place',
+    ]
+      .filter((level) => !tried.includes(level))
+      .join(', ');
+  const PLACE_CHAIN_OTHERS = levelsBut('place', 'county');
+
+  /** The hints the issue lists as unchanged, and the misses on the other side of each new rule. */
+  describe('unchanged', () => {
+    it('keeps the hint of a ZIP with no ZCTA', async () => {
+      expect(await failureOf('98111')).toEqual({
+        message:
+          'No ZIP Code Tabulation Area (ZCTA) has the code "98111" — it was checked only as a ZCTA, not as a ZIP.',
+        hint: 'cbp publishes ZIP-level data by the ZIP itself: pass the ZIP as geography_fips with geography_level "zip code" — it needs no resolution.',
+      });
+    });
+
+    it('keeps the hint of a New York City borough ruled out by its county scope', async () => {
+      const { hint } = await failureOf('Brooklyn, NY', undefined, '061');
+
+      expect(hint).toBe(
+        'It is the New York City borough coextensive with Kings County (county 047), so drop county_fips or change it to 047.',
+      );
+    });
+
+    it('keeps the hint of a statistical area', async () => {
+      const { hint } = await failureOf(
+        'Nowhere-Else, CO',
+        'metropolitan statistical area/micropolitan statistical area',
+      );
+
+      expect(hint).toBe(
+        'Check the spelling, or name the area by a single city it contains, as in "Seattle, WA" for the Seattle-Tacoma-Bellevue metro area.',
+      );
+    });
+
+    it('keeps the hint of an economic place', async () => {
+      const { hint } = await failureOf('Krupp, WA', 'economic place');
+
+      expect(hint).toBe(
+        'Economic places are the incorporated places, census-designated places, and county subdivisions with 2,500 or more residents or jobs, plus each county\'s remainder ("Balance of Adams County"), which holds the establishments of every smaller place in it. Check the spelling, or resolve "Balance of <county> County" for a smaller place.',
+      );
+    });
+
+    it.each(['Vancouver, BC', 'Seattle School District, BC', 'WA-07, BC'])(
+      'keeps the hint of a suffix that names no state on "%s"',
+      async (name) => {
+        const { hint } = await failureOf(name);
+
+        expect(hint).toBe(
+          `Census geographies cover only the 50 states, DC, and the five territories (AS, GU, MP, PR, VI), so a place outside them has none. For a US geography, replace the suffix with its state's postal code (e.g., "Portland, OR"), set geography_type to search a different level (${PLACE_CHAIN_OTHERS}), or pass a full street address.`,
+        );
+      },
+    );
+
+    it('keeps the hint of a name searched only at the state level', async () => {
+      const { hint } = await failureOf('XX');
+
+      expect(hint).toBe(
+        `Check the spelling, or pass the full state name or its two-letter postal abbreviation (e.g., "Washington" or "WA"), set geography_type to search a different level (${levelsBut('state')}), or pass a full street address.`,
+      );
+    });
+
+    it.each([
+      ['Seattle School District, WA', 'place'],
+      ['Navajo Nation Reservation', 'county'],
+      ['Seattle urban area, WA', 'county subdivision'],
+    ] as const)('keeps the hint of "%s" at an explicit %s level', async (name, level) => {
+      const { hint } = await failureOf(name, level);
+
+      expect(hint).toBe(
+        `${name.includes(',') ? 'Check the spelling' : 'Add the state abbreviation (e.g., "Springfield, IL")'}, set geography_type to search a different level (${levelsBut(level)}), or pass a full street address.`,
+      );
+    });
+
+    it('keeps the hint of "WA-07" at an explicit level', async () => {
+      const { hint } = await failureOf('WA-07', 'place');
+
+      expect(hint).toBe(
+        `Add the state abbreviation (e.g., "Springfield, IL"), set geography_type to search a different level (${levelsBut('place')}), or pass a full street address.`,
+      );
+    });
+
+    it.each([
+      ['Nowhere County, WA', ['county']],
+      ['Census Tract 9999, WA', ['tract']],
+      ['Nowhere Borough, AK', ['county', 'place']],
+    ])(
+      'keeps the hint of an auto-detected miss of "%s" that shows no level, off the place chain',
+      async (name, tried) => {
+        const { hint } = await failureOf(name);
+
+        expect(hint).toBe(
+          `Check the spelling, set geography_type to search a different level (${levelsBut(...tried)}), or pass a full street address.`,
+        );
+      },
+    );
+  });
+
+  /** Every level the tool cannot name, each with the parent census_query_data takes it under. */
+  const everyLevel = (parent: string) =>
+    `Congressional, state legislative, and school districts, urban areas, and American Indian, Alaska Native, and Hawaiian home land areas have no name lookup: census_query_data lists each one's name and code with variables GEO_ID, geography_fips "*", and limit 500, paged with offset until the name appears, at geography_level "congressional district", "state legislative district (upper chamber)", "state legislative district (lower chamber)", "school district (unified)", "school district (elementary)", or "school district (secondary)" with ${parent}, or "urban area" or "american indian area/alaska native area/hawaiian home land" with no parent_fips.`;
+  const ANY_STATE = "parent_fips set to the state's two-digit FIPS code";
+
+  describe('a name that shows no level, missed on the place chain', () => {
+    it('names every level with the listing that reaches it for "Navajo Nation"', async () => {
+      expect(await failureOf('Navajo Nation')).toEqual({
+        message: 'No place or county matched "Navajo Nation".',
+        hint: `Add the state abbreviation (e.g., "Springfield, IL"), set geography_type to search a different level (${PLACE_CHAIN_OTHERS}), or pass a full street address. ${everyLevel(ANY_STATE)}`,
+      });
+    });
+
+    it.each([
+      ['Navajo Nation, AZ', '04', ['place', 'county']],
+      ['Nowhere Special, CT', '09', ['place', 'county', 'county subdivision']],
+      ['District 7, MD', '24', ['place', 'county']],
+    ])('gives "%s" the state FIPS %s as the parent', async (name, fips, tried) => {
+      const { hint } = await failureOf(name);
+
+      expect(hint).toBe(
+        `Check the spelling, set geography_type to search a different level (${levelsBut(...tried)}), or pass a full street address. ${everyLevel(`parent_fips "${fips}"`)}`,
+      );
+    });
+
+    it.each([
+      'Urbana',
+      'Schoolcraft',
+      'Senate Hall',
+      'Assembly Point',
+      'House Springs',
+      'District Heights',
+      'Congress',
+      'Pueblo of Acoma',
+      'Los Angeles Unified',
+      'Rancher Estates',
+      'Reservoir Hill',
+    ])('reads no level into "%s", a name a level word only touches', async (name) => {
+      const { hint } = await failureOf(name);
+
+      expect(hint).toMatch(/^Add the state abbreviation/);
+      expect(hint.endsWith(everyLevel(ANY_STATE))).toBe(true);
+    });
+  });
+
+  /** The route a name that shows its level gets, then the steps every other miss gets. */
+  const thenGeneric = (route: string, name: string, tried: string[]) =>
+    `${route} Otherwise, ${name.includes(',') ? 'check the spelling' : 'add the state abbreviation (e.g., "Springfield, IL")'}, set geography_type to search a different level (${levelsBut(...tried)}), or pass a full street address.`;
+
+  describe('a name that shows its level', () => {
+    const urban =
+      'Urban areas have no name lookup: census_query_data at geography_level "urban area" with variables GEO_ID, geography_fips "*", limit 500, and no parent_fips lists each one\'s name and code — page with offset until the name appears.';
+    const tribal =
+      'American Indian, Alaska Native, and Hawaiian home land areas have no name lookup: census_query_data at geography_level "american indian area/alaska native area/hawaiian home land" with variables GEO_ID, geography_fips "*", limit 500, and no parent_fips lists each one\'s name and code — page with offset until the name appears.';
+    const school = (parent: string) =>
+      `School districts have no name lookup: census_query_data at geography_level "school district (unified)", "school district (elementary)", or "school district (secondary)" with variables GEO_ID, ${parent}, geography_fips "*", and limit 500 lists each one's name and code — page with offset until the name appears. A street address inside the district resolves to its code.`;
+    const congressional = (parent: string) =>
+      `Congressional districts have no name lookup: census_query_data at geography_level "congressional district" with variables GEO_ID, ${parent}, geography_fips "*", and limit 500 lists each one's name and code — page with offset until the name appears. A numbered district's code is its number in two digits ("07" for District 7). A street address inside the district resolves to its code.`;
+    const legislative = (chambers: string, parent: string) =>
+      `State legislative districts have no name lookup: census_query_data at geography_level ${chambers} with variables GEO_ID, ${parent}, geography_fips "*", and limit 500 lists each one's name and code — page with offset until the name appears. A street address inside the district resolves to its code.`;
+    const UPPER = '"state legislative district (upper chamber)"';
+    const LOWER = '"state legislative district (lower chamber)"';
+    const WA = 'parent_fips "53"';
+
+    it('points "Seattle urban area" at the urban area level, with no parent', async () => {
+      expect(await failureOf('Seattle urban area')).toEqual({
+        message: 'No place or county matched "Seattle urban area".',
+        hint: thenGeneric(urban, 'Seattle urban area', ['place', 'county']),
+      });
+    });
+
+    it('points "Seattle School District, WA" at the school district levels under state 53', async () => {
+      expect(await failureOf('Seattle School District, WA')).toEqual({
+        message: 'No place or county named "Seattle School District" exists in WA.',
+        hint: thenGeneric(school(WA), 'Seattle School District, WA', ['place', 'county']),
+      });
+    });
+
+    it.each([
+      // Congressional districts, as the Census names them and as a caller writes them.
+      ['Congressional District 7 (119th Congress), Washington', congressional(WA)],
+      ['congressional districts, wa', congressional(WA)],
+      ['CONGRESSIONAL DISTRICT 7', congressional(ANY_STATE)],
+      ['U.S. House District 7, WA', congressional(WA)],
+      ['US House District 7, WA', congressional(WA)],
+      // State legislative districts: both chambers, or the one the name gives.
+      ['Legislative District 36, WA', legislative(`${UPPER} or ${LOWER}`, WA)],
+      [
+        'State Legislative District 3 (2024); Maryland',
+        legislative(`${UPPER} or ${LOWER}`, ANY_STATE),
+      ],
+      ['State Senate District 1, Nebraska', legislative(UPPER, 'parent_fips "31"')],
+      ['senate districts', legislative(UPPER, ANY_STATE)],
+      ['Assembly District 1 (2024), California', legislative(LOWER, 'parent_fips "06"')],
+      ['State House District 12, NH', legislative(LOWER, 'parent_fips "33"')],
+      ['House District 12', legislative(LOWER, ANY_STATE)],
+      // School districts, in every form the three levels name them.
+      ['Seattle Public Schools, WA', school(WA)],
+      ['Geyser K-12 Schools, MT', school('parent_fips "30"')],
+      ['School District of Philadelphia, PA', school('parent_fips "42"')],
+      ['Seattle School Dist. No. 1, WA', school(WA)],
+      ['Clarkdale-Jerome Elementary District, AZ', school('parent_fips "04"')],
+      ['Phoenix Union High School District', school(ANY_STATE)],
+      ['Austin ISD, TX', school('parent_fips "48"')],
+      ['Wichita USD 259', school(ANY_STATE)],
+      ['seattle school districts', school(ANY_STATE)],
+      // Urban areas, by the 2020 name and the earlier urbanized areas and urban clusters.
+      ['Abbeville, LA Urban Area (2020)', urban],
+      ['Seattle Urbanized Area', urban],
+      ['Ellensburg urban cluster', urban],
+      ['URBAN AREAS', urban],
+      // American Indian, Alaska Native, and Hawaiian home land areas.
+      ['Fort Peck Reservation, MT', tribal],
+      ['Agua Caliente Indian Reservation and Off-Reservation Trust Land, CA', tribal],
+      ['Alturas Rancheria', tribal],
+      ['Anahola Hawaiian Home Lands, HI', tribal],
+      ['Akiak ANVSA, AK', tribal],
+      ['Cherokee OTSA', tribal],
+      ['Lumbee SDTSA', tribal],
+      ['Mowa Choctaw TDSA', tribal],
+      ['Indian reservations', tribal],
+    ])('points "%s" at its level', async (name, route) => {
+      const { hint } = await failureOf(name);
+
+      expect(hint.startsWith(`${route} Otherwise, `)).toBe(true);
+    });
+
+    it.each([
+      ['Pima County School District, AZ', ['county'], school('parent_fips "04"')],
+      [
+        'Kodiak Island Borough School District, AK',
+        ['county', 'place'],
+        school('parent_fips "02"'),
+      ],
+      ['Lummi Reservation, WA', ['place', 'county'], tribal],
+    ])('points "%s" at its level off the place chain too', async (name, tried, route) => {
+      const { hint } = await failureOf(name);
+
+      expect(hint).toBe(thenGeneric(route, name, tried));
+    });
+
+    it('keeps the county scope among the steps after the route', async () => {
+      const { message, hint } = await failureOf('Seattle School District, WA', undefined, '033');
+
+      expect(message).toBe('No county named "Seattle School District" has code 033 in WA.');
+      expect(hint).toBe(
+        `${school(WA)} Otherwise, check the spelling, drop county_fips, set geography_type to search a different level (${levelsBut('county')}), or pass a full street address.`,
+      );
+    });
+  });
+
+  describe('a congressional district written as its state and number', () => {
+    const direct = (fips: string, district: string) =>
+      `It reads as a congressional district: census_query_data at geography_level "congressional district" with parent_fips "${fips}" and geography_fips "${district}" queries it directly.`;
+
+    it('gives "WA-07" the direct call', async () => {
+      expect(await failureOf('WA-07')).toEqual({
+        message: 'No place or county matched "WA-07".',
+        hint: direct('53', '07'),
+      });
+    });
+
+    it.each([
+      ['WA-7', '53', '07'],
+      ['wa-07', '53', '07'],
+      ['WA - 07', '53', '07'],
+      ['WA–07', '53', '07'],
+      ['WA-07.', '53', '07'],
+      ['TX-37', '48', '37'],
+      ['AK-00', '02', '00'],
+      ['CM-01', '69', '01'],
+    ])('reads "%s" as state %s, district %s', async (name, fips, district) => {
+      const { hint } = await failureOf(name);
+
+      expect(hint).toBe(direct(fips, district));
+    });
+
+    it.each([
+      ['AK-AL', '02'],
+      ['wy-al', '56'],
+    ])('lists the districts of state %s for the at-large "%s"', async (name, fips) => {
+      const { hint } = await failureOf(name);
+
+      expect(hint).toBe(
+        `It reads as an at-large congressional district: census_query_data at geography_level "congressional district" with parent_fips "${fips}" and geography_fips "*" returns the state's districts — a state with an at-large seat has only that one.`,
+      );
+    });
+
+    it.each(['XX-07', 'WA-123', 'WA-', 'WA07', '07-WA', 'WAS-07', 'WA-07 Seattle', 'W-07'])(
+      'reads no district into "%s"',
+      async (name) => {
+        const { hint } = await failureOf(name);
+
+        expect(hint).not.toContain('It reads as');
+        expect(hint.endsWith(everyLevel(ANY_STATE))).toBe(true);
+      },
+    );
+  });
+
+  /**
+   * The level words and the "WA-07" form are read off the caller's name, which no schema bounds, on
+   * every auto-detected miss. Each measurement is one resolution down the whole place chain — its
+   * TIGERweb requests answered with no rows — so the scan is timed where it runs.
+   */
+  describe('time linear in the length of the name', () => {
+    const BASE_CHARS = 5_000;
+    const MAX_CALL_MS = 400;
+
+    const cpuMs = async (name: string) => {
+      const started = process.threadCpuUsage();
+      await resolve(name).catch(() => undefined);
+      const { user, system } = process.threadCpuUsage(started);
+      return (user + system) / 1000;
+    };
+
+    it.each([
+      // Every word opens a phrase of the table and none completes it.
+      [
+        'words that open a level phrase',
+        (chars: number) => `${'school congressional u s '.repeat(chars / 25)}x`,
+      ],
+      ['a plural cut short', (chars: number) => `${'urban areax '.repeat(chars / 12)}x`],
+      ['a long digit run after a state', (chars: number) => `WA-${'7'.repeat(chars)}`],
+      ['repeated state-and-number openers', (chars: number) => `${'WA - 0'.repeat(chars / 6)}x`],
+      ['breaks throughout', (chars: number) => `a${'  \r\n'.repeat(chars / 4)}x`],
+      ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    ])(
+      'grows linearly on %s, doubling from 5,000 to 320,000 characters',
+      async (_shape, build) => {
+        const base = build(BASE_CHARS);
+        for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
+          const large = build(chars);
+          // The baseline is timed again beside each run, and the least of the runs is kept: a pause
+          // or a slower core only ever adds time.
+          let leastGrowth = Number.POSITIVE_INFINITY;
+          let leastMs = Number.POSITIVE_INFINITY;
+          for (let run = 0; run < 5; run++) {
+            const baseMs = await cpuMs(base);
+            const largeMs = await cpuMs(large);
+            leastMs = Math.min(leastMs, largeMs);
+            leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
+          }
+          expect(leastMs, `${chars} characters`).toBeLessThan(MAX_CALL_MS);
+          expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
+        }
+      },
+      0,
+    );
+  });
+
+  describe('over census_resolve_geography', () => {
+    const errorOf = (result: {
+      content: Array<{ type: string; text?: string }>;
+      isError?: boolean | undefined;
+      structuredContent?: unknown;
+    }) => {
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: {
+          code: number;
+          message: string;
+          data: { reason: string; recovery: { hint: string } };
+        };
+      };
+      return { error, text: result.content.map((c) => c.text ?? '').join('\n') };
+    };
+
+    it('renders the listing step on both surfaces, its "*" as code in content[]', async () => {
+      const { error, text } = errorOf(
+        await runToolContract(censusResolveGeography, { name: 'Navajo Nation' }),
+      );
+
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        message: 'No place or county matched "Navajo Nation".',
+        data: { reason: 'no_match' },
+      });
+      expect(error.data.recovery.hint.endsWith(everyLevel(ANY_STATE))).toBe(true);
+      // A CommonMark parse of content[] reads back the hint, with each "*" a code span to copy.
+      expect(readParagraphs(text)).toContain(
+        `Recovery: ${error.data.recovery.hint.replaceAll('"*"', '"«code_inline:*»"')}`,
+      );
+    });
+
+    it('renders the direct call of "WA-07" on both surfaces', async () => {
+      const { error, text } = errorOf(
+        await runToolContract(censusResolveGeography, { name: 'WA-07' }),
+      );
+
+      const hint =
+        'It reads as a congressional district: census_query_data at geography_level "congressional district" with parent_fips "53" and geography_fips "07" queries it directly.';
+      expect(error.data.recovery.hint).toBe(hint);
+      expect(readParagraphs(text)).toContain(`Recovery: ${hint}`);
+    });
+
+    it('asks for no more rows a page than census_query_data serves', async () => {
+      const { hint } = await failureOf('Navajo Nation');
+      const limit = hint.match(/limit (\d+)/)?.[1];
+      const { description } = (censusQueryData.input.toJSONSchema().properties?.limit ?? {}) as {
+        description?: string;
+      };
+
+      expect(limit).toBeDefined();
+      expect(description).toContain(`a larger value returns at most ${limit} `);
+    });
+  });
+
+  it('answers a name with a level word that TIGERweb holds, never reaching the hint', async () => {
+    table('Places_CouSub_ConCity_SubMCD/MapServer/1', {
+      NAME: 'Onondaga Nation Reservation',
+      BASENAME: 'Onondaga Nation Reservation',
+      STATE: '36',
+      COUNTY: '067',
+      COUSUB: '54452',
+      FUNCSTAT: 'F',
+    });
+    table('Places_CouSub_ConCity_SubMCD/MapServer/5', {
+      NAME: 'Starr School CDP',
+      BASENAME: 'Starr School',
+      STATE: '30',
+      PLACE: '70900',
+    });
+    table('Places_CouSub_ConCity_SubMCD/MapServer/4', {
+      NAME: 'District Heights city',
+      BASENAME: 'District Heights',
+      STATE: '24',
+      PLACE: '23400',
+    });
+
+    await expect(resolve('Onondaga Nation Reservation, NY')).resolves.toMatchObject({
+      geographyType: 'county subdivision',
+      countySubdivisionFips: '54452',
+    });
+    await expect(resolve('Starr School, MT')).resolves.toMatchObject({ placeFips: '70900' });
+    await expect(resolve('District Heights, MD')).resolves.toMatchObject({ placeFips: '23400' });
+  });
+});
+
 describe('GeographyService.resolveGeography — census-designated places', () => {
   const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
   const CDP = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
@@ -744,7 +1254,7 @@ describe('GeographyService.resolveGeography — census-designated places', () =>
   });
 
   it('ranks a respelled county over a respelled CDP the same way', async () => {
-    const accented = "UPPER(NAME) LIKE '%D___ ___%' AND STATE='35'";
+    const accented = "UPPER(NAME) LIKE '%D_______%' AND STATE='35'";
     route(CDP, accented, { features: [place('Doña Ana CDP', 'Doña Ana', '35', '21240')] });
     route(COUNTIES, accented, {
       features: [
@@ -1242,13 +1752,14 @@ describe('GeographyService.resolveGeography — county scoping', () => {
         },
       },
     });
+    // #144: the lookup by name reads the name without the ZIP after its state, scoped to that state.
     expect((err as { message: string }).message).toBe(
-      'No county named "400 Broad St, Seattle, WA 98109" has code 033, and county_fips does not apply to a street address, which already resolves to one county on its own.',
+      'No county named "400 Broad St, Seattle" in WA has code 033, and county_fips does not apply to a street address, which already resolves to one county on its own.',
     );
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toContain('TIGERweb/State_County/MapServer/1/query');
     expect(whereClauses()).toEqual([
-      "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE, WA 98109%' AND COUNTY='033'",
+      "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE%' AND STATE='53' AND COUNTY='033'",
     ]);
   });
 
@@ -2020,6 +2531,13 @@ describe('GeographyService.resolveGeography — time linear in the length of the
     ['an invalid comma list', (chars: number) => `a, ${'xx - '.repeat(chars / 5)}x`],
     ['breaks throughout', (chars: number) => `a${'  \r\n'.repeat(chars / 4)}x`],
     ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    // #144: each step of the spelling the lookups read, on the input that runs it longest.
+    ['trailing punctuation', (chars: number) => `a${' .,;:'.repeat(chars / 5)}`],
+    ['a run of initials', (chars: number) => `a${' b.'.repeat(chars / 4)} `],
+    ['dashes, quotes, and wildcards', (chars: number) => `a${'—’“%'.repeat(chars / 4)}x`],
+    ['ZIP codes after a state', (chars: number) => `a, WA${' 98109'.repeat(chars / 6)}`],
+    ['a country-shaped segment', (chars: number) => `a, ${'U.S.'.repeat(chars / 4)}`],
+    ['invisible characters', (chars: number) => `a${'\u200b\u00ad'.repeat(chars / 2)}x`],
   ])(
     'grows linearly on %s, doubling from 5,000 to 320,000 characters',
     async (_shape, build) => {
@@ -2039,6 +2557,46 @@ describe('GeographyService.resolveGeography — time linear in the length of the
           leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
         }
         expect(leastMs, `${chars} characters`).toBeLessThan(MAX_CALL_MS);
+        expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
+      }
+    },
+    0,
+  );
+
+  /**
+   * A county lookup folds the name's accents away for the exact-name preference and the accent
+   * retry, and the fold stays linear in the name's length. One resolution makes two requests and
+   * sends the name in both URLs; each measurement is one call.
+   */
+  it.each([
+    ['marks of alternating classes', (chars: number) => `D${'\u0301\u0316'.repeat(chars / 2)}ona`],
+    [
+      'marks out of class order',
+      (chars: number) => `D${'\u0301'.repeat(chars / 2)}${'\u0316'.repeat(chars / 2)}ona`,
+    ],
+    ['breaks throughout', (chars: number) => `D${'  \r\n'.repeat(chars / 4)}ona`],
+    ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+  ])(
+    'folds %s at the county level in linear time, doubling from 5,000 to 320,000 characters',
+    async (_shape, build) => {
+      const cpuMsAtCounty = async (name: string) => {
+        const started = process.threadCpuUsage();
+        await resolve(`${name} County, NM`, 'county').catch(() => undefined);
+        const { user, system } = process.threadCpuUsage(started);
+        return (user + system) / 1000;
+      };
+      const base = build(BASE_CHARS);
+      for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
+        const large = build(chars);
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        let leastMs = Number.POSITIVE_INFINITY;
+        for (let run = 0; run < 5; run++) {
+          const baseMs = await cpuMsAtCounty(base);
+          const largeMs = await cpuMsAtCounty(large);
+          leastMs = Math.min(leastMs, largeMs);
+          leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
+        }
+        expect(leastMs, `${chars} characters`).toBeLessThan(4 * MAX_CALL_MS);
         expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
       }
     },
@@ -2316,7 +2874,7 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
       name: 'Doña Ana County',
       countyFips: '013',
     });
-    expect(whereClauses()[1]).toBe("UPPER(NAME) LIKE '%D___ ___ C___TY%' AND STATE='35'");
+    expect(whereClauses()[1]).toBe("UPPER(NAME) LIKE '%D________C___TY%' AND STATE='35'");
   });
 
   it('resolves an unaccented place name', async () => {
@@ -2398,6 +2956,520 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
     await resolve('Census Tract 9999, WA').catch(() => undefined);
 
     expect(requestedUrls).toHaveLength(1);
+  });
+});
+
+/**
+ * #144: names written the way documents and word processors write them — curly apostrophes, any
+ * dash, extra or no-break spaces, a trailing period, a dotted state, a country or ZIP after the
+ * state, an abbreviated first word — resolve like their plain spelling, and `%` and `_` are no
+ * wildcards. TIGERweb is faked from the rows each layer holds (live rows, 2026-12-16), so every
+ * request the service builds is answered as TIGERweb would answer it.
+ */
+describe('GeographyService.resolveGeography — spellings documents write (#144)', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const CONSOLIDATED = 'Places_CouSub_ConCity_SubMCD/MapServer/3';
+  const COUNTIES = 'State_County/MapServer/1';
+  const STATES = 'State_County/MapServer/0';
+  const METROS = 'CBSA/MapServer/3';
+  const ZCTAS = 'PUMA_TAD_TAZ_UGA_ZCTA/MapServer/1';
+  const CBSA = 'metropolitan statistical area/micropolitan statistical area';
+
+  const place = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+  const county = (NAME: string, BASENAME: string, STATE: string, COUNTY: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    COUNTY,
+  });
+
+  const SEATTLE = { stateFips: '53', placeFips: '63000', fipsSummary: '63000' };
+  const WASHINGTON_DC = { stateFips: '11', placeFips: '50000', fipsSummary: '50000' };
+  const KING_COUNTY = { stateFips: '53', countyFips: '033', fipsSummary: '033' };
+  const PRINCE_GEORGES = { stateFips: '24', countyFips: '033', fipsSummary: '033' };
+  const WINSTON_SALEM = { stateFips: '37', placeFips: '75000', fipsSummary: '75000' };
+
+  beforeEach(() => {
+    table(
+      INCORPORATED,
+      place('Seattle city', 'Seattle', '53', '63000'),
+      place('Winston-Salem city', 'Winston-Salem', '37', '75000'),
+      place('Washington city', 'Washington', '11', '50000'),
+      place('Washington city', 'Washington', '37', '71220'),
+      place('Fort Worth city', 'Fort Worth', '48', '27000'),
+      place('Mount Vernon city', 'Mount Vernon', '53', '47560'),
+      place('Mount Vernon city', 'Mount Vernon', '29', '50672'),
+      place('Point Pleasant city', 'Point Pleasant', '54', '64708'),
+      place('Las Vegas city', 'Las Vegas', '32', '40000'),
+      place('North Las Vegas city', 'North Las Vegas', '32', '51800'),
+      place('South Houston city', 'South Houston', '48', '69020'),
+      place('East St. Louis city', 'East St. Louis', '17', '22255'),
+      place('West Palm Beach city', 'West Palm Beach', '12', '76600'),
+      place('St. Louis city', 'St. Louis', '29', '65000'),
+      place('Saint Jo city', 'Saint Jo', '48', '64184'),
+      place('S.N.P.J. borough', 'S.N.P.J.', '42', '71620'),
+      place("Coeur d'Alene city", "Coeur d'Alene", '16', '16750'),
+      place('Wilkes-Barre city', 'Wilkes-Barre', '42', '85152'),
+      place('Charlotte Amalie town', 'Charlotte Amalie', '78', '16300'),
+    );
+    table(
+      CDPS,
+      place('Mt. Bullion CDP', 'Mt. Bullion', '06', '49726'),
+      place('E. Lopez CDP', 'E. Lopez', '48', '23398'),
+    );
+    table(
+      CONSOLIDATED,
+      {
+        NAME: 'Athens-Clarke County unified government',
+        BASENAME: 'Athens-Clarke County',
+        STATE: '13',
+        CONCITY: '03436',
+      },
+      {
+        NAME: 'Nashville-Davidson metropolitan government',
+        BASENAME: 'Nashville-Davidson',
+        STATE: '47',
+        CONCITY: '52004',
+      },
+    );
+    table(
+      COUNTIES,
+      county('King County', 'King', '53', '033'),
+      county("Prince George's County", "Prince George's", '24', '033'),
+      county('Miami-Dade County', 'Miami-Dade', '12', '086'),
+      county('District of Columbia', 'District of Columbia', '11', '001'),
+      county('Hawaiʻi County', 'Hawaiʻi', '15', '001'),
+      county('Kauaʻi County', 'Kauaʻi', '15', '007'),
+    );
+    table(
+      STATES,
+      { NAME: 'Washington', BASENAME: 'Washington', STATE: '53', STUSAB: 'WA' },
+      { NAME: 'District of Columbia', BASENAME: 'District of Columbia', STATE: '11', STUSAB: 'DC' },
+      {
+        NAME: 'United States Virgin Islands',
+        BASENAME: 'United States Virgin Islands',
+        STATE: '78',
+        STUSAB: 'VI',
+      },
+    );
+    table(METROS, {
+      NAME: 'Seattle-Tacoma-Bellevue, WA Metro Area',
+      BASENAME: 'Seattle-Tacoma-Bellevue, WA',
+      GEOID: '42660',
+      CBSA: '42660',
+    });
+    table(ZCTAS, { NAME: 'ZCTA5 98109', BASENAME: '98109', GEOID: '98109', ZCTA5: '98109' });
+  });
+
+  /** The names a run sent that missed the codes expected, for one assertion over a whole set. */
+  const misses = async (names: string[], expected: object, geographyType?: GeographyType) => {
+    const missed: string[] = [];
+    for (const name of names) {
+      const result = await resolve(name, geographyType).catch((e: unknown) => e);
+      if (!expect.objectContaining(expected).asymmetricMatch(result)) missed.push(name);
+    }
+    return missed;
+  };
+
+  /** Every code point of a Unicode property, as the strings a name could carry. */
+  const everyCodePoint = (property: RegExp) => {
+    const chars: string[] = [];
+    for (let code = 0; code <= 0x10ffff; code++) {
+      if (code >= 0xd800 && code <= 0xdfff) continue;
+      const char = String.fromCodePoint(code);
+      if (property.test(char)) chars.push(char);
+    }
+    return chars;
+  };
+  const hex = (char: string) => `U+${char.codePointAt(0)?.toString(16).toUpperCase()}`;
+
+  describe('unchanged', () => {
+    it.each([
+      ['St. Louis, MO', { stateFips: '29', placeFips: '65000' }],
+      ['Saint Jo, TX', { stateFips: '48', placeFips: '64184' }],
+      ['U.S. Virgin Islands', { geographyType: 'state', fipsSummary: '78' }],
+      ['Charlotte Amalie, U.S. Virgin Islands', { stateFips: '78', placeFips: '16300' }],
+      ['King_County, WA', KING_COUNTY],
+      ['S.N.P.J., PA', { stateFips: '42', placeFips: '71620' }],
+      ['S.N.P.J.', { stateFips: '42', placeFips: '71620' }],
+      ["Coeur d'Alene, ID", { stateFips: '16', placeFips: '16750' }],
+      ['Wilkes-Barre, PA', { stateFips: '42', placeFips: '85152' }],
+      ['98109', { geographyType: 'zip code tabulation area', fipsSummary: '98109' }],
+    ])('resolves %j as before', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject(expected);
+    });
+
+    it.each([
+      ['Mt. Bullion, CA', { stateFips: '06', placeFips: '49726', censusDesignatedPlace: true }],
+      ['E. Lopez, TX', { stateFips: '48', placeFips: '23398', censusDesignatedPlace: true }],
+    ])('resolves %j as written, before any respelling', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject(expected);
+      expect(whereClauses().join(' ')).not.toMatch(/MOUNT|EAST/);
+    });
+
+    it('sends a street address to the geocoder as typed', async () => {
+      const address = '1600 Pennsylvania Ave. NW, Washington, D.C. 20500, USA';
+
+      await expect(resolve(address)).rejects.toMatchObject({ data: { reason: 'no_match' } });
+      expect(requestedUrls).toHaveLength(1);
+      expect(new URL(requestedUrls[0] ?? '').searchParams.get('address')).toBe(address);
+    });
+
+    it('keeps the period that closes an initialism', async () => {
+      await resolve('S.N.P.J.');
+
+      expect(whereClauses()[0]).toBe("UPPER(NAME) LIKE '%S.N.P.J.%'");
+    });
+
+    it('keeps a dotted suffix that names no state or territory', async () => {
+      await resolve('Seattle, X.Y.').catch(() => undefined);
+
+      expect(whereClauses()[0]).toBe("UPPER(NAME) LIKE '%SEATTLE, X.Y.%'");
+    });
+  });
+
+  describe('each name the issue lists', () => {
+    it.each([
+      ['Prince George’s County, MD', PRINCE_GEORGES],
+      ['Winston–Salem, NC', WINSTON_SALEM],
+      ['Winston Salem, NC', WINSTON_SALEM],
+      ['King  County, WA', KING_COUNTY],
+      ['King\u00a0County, WA', KING_COUNTY],
+      ['Washington, D.C.', WASHINGTON_DC],
+      ['Seattle, WA.', SEATTLE],
+      ['Seattle, WA, USA', SEATTLE],
+      ['Seattle, WA 98109', SEATTLE],
+      ['Ft. Worth, TX', { stateFips: '48', placeFips: '27000' }],
+      ['Mt. Vernon, WA', { stateFips: '53', placeFips: '47560' }],
+      ['D.C.', { geographyType: 'state', fipsSummary: '11' }],
+      ['Washington D.C.', WASHINGTON_DC],
+      ['Miami Dade County, FL', { stateFips: '12', countyFips: '086' }],
+      ['N. Las Vegas, NV', { stateFips: '32', placeFips: '51800' }],
+    ])('resolves %j like its plain spelling', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject(expected);
+    });
+
+    it.each([
+      'Seattle–Tacoma–Bellevue, WA',
+      'Seattle Tacoma Bellevue, WA',
+      'Seattle-Tacoma-Bellevue, WA.',
+      'Seattle-Tacoma-Bellevue, WA, USA',
+      'Seattle-Tacoma-Bellevue, WA 98101',
+      'Seattle-Tacoma-Bellevue\u202fWA',
+    ])('resolves %j at the metropolitan level', async (name) => {
+      await expect(resolve(name, CBSA)).resolves.toMatchObject({ fipsSummary: '42660' });
+    });
+
+    it.each([
+      '%',
+      '_',
+      '%_%',
+      '—',
+      '’',
+      '...',
+      '"',
+      '\u200b',
+      '-, USA',
+      ', USA',
+      ',US',
+      ' , United States',
+      '   ',
+      '',
+    ])(
+      'refuses %j, which has no letter or digit, as name_required without a request',
+      async (name) => {
+        await expect(resolve(name)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'name_required' },
+        });
+        expect(requestedUrls).toEqual([]);
+      },
+    );
+  });
+
+  describe('every form of each spelling', () => {
+    it('reads every dash and the minus sign as a hyphen', async () => {
+      const dashes = [...everyCodePoint(/\p{Pd}/u), '\u2212'];
+
+      expect(dashes.length).toBeGreaterThan(20);
+      expect(
+        (
+          await misses(
+            dashes.map((dash) => `Winston${dash}Salem, NC`),
+            WINSTON_SALEM,
+          )
+        ).map((name) => hex(name.charAt(7))),
+      ).toEqual([]);
+    });
+
+    it('reads a run of spaces and dashes as one separator in the wildcard retry', async () => {
+      expect(await misses(['Winston – Salem, NC', 'Winston -Salem, NC'], WINSTON_SALEM)).toEqual(
+        [],
+      );
+      expect(await misses(['Miami - Dade County, FL'], { countyFips: '086' })).toEqual([]);
+      // The name as written goes first, spaces kept.
+      expect(whereClauses()[0]).toBe("UPPER(NAME) LIKE '%WINSTON - SALEM%' AND STATE='37'");
+    });
+
+    it('reads every kind of whitespace, and % and _, as a space', async () => {
+      // The byte-order mark is whitespace to a regex but has no width, so it goes with the format characters.
+      const spaces = [...everyCodePoint(/(?!\p{Cf})\s/u), '%', '_'];
+
+      expect(spaces).toEqual(expect.arrayContaining(['\u00a0', '\u202f', '\u2007', '\u3000']));
+      expect(
+        (
+          await misses(
+            spaces.map((space) => `King${space}County, WA`),
+            KING_COUNTY,
+          )
+        ).map((name) => hex(name.charAt(4))),
+      ).toEqual([]);
+      expect(await misses(['King \t\n County, WA', ' King County, WA '], KING_COUNTY)).toEqual([]);
+    });
+
+    it('drops every invisible format character', async () => {
+      const invisible = everyCodePoint(/\p{Cf}/u);
+
+      expect(invisible).toEqual(expect.arrayContaining(['\u00ad', '\u200b', '\ufeff', '\u2060']));
+      expect(
+        (
+          await misses(
+            invisible.map((char) => `Sea${char}ttle, WA`),
+            SEATTLE,
+          )
+        ).map((name) => hex(String.fromCodePoint(name.codePointAt(3) ?? 0))),
+      ).toEqual([]);
+    });
+
+    it('reads every curly, reversed, modifier, fullwidth, and typewriter apostrophe as straight', async () => {
+      const apostrophes = ['‘', '’', '‚', '‛', 'ʼ', '＇', '`', '´'];
+
+      expect(
+        await misses(
+          apostrophes.map((mark) => `Prince George${mark}s County, MD`),
+          PRINCE_GEORGES,
+        ),
+      ).toEqual([]);
+    });
+
+    it('drops every double quotation mark', async () => {
+      const quotes = [
+        ['"', '"'],
+        ['“', '”'],
+        ['„', '“'],
+        ['‟', '”'],
+        ['＂', '＂'],
+        ['«', '»'],
+        ['‹', '›'],
+        ['″', '″'],
+      ];
+
+      expect(
+        await misses(
+          quotes.map(([open, close]) => `${open}Seattle${close}, WA`),
+          SEATTLE,
+        ),
+      ).toEqual([]);
+    });
+
+    it('drops the United States written any way after the last comma', async () => {
+      const countries = [
+        'USA',
+        'U.S.A.',
+        'U.S.A',
+        'US',
+        'U.S.',
+        'U. S. A.',
+        'usa',
+        'u.s.',
+        'United States',
+        'united states of america',
+        'United States of America.',
+        'USA.',
+      ];
+
+      expect(
+        await misses(
+          countries.flatMap((country) => [
+            `Seattle, WA, ${country}`,
+            `Seattle, Washington,${country}`,
+          ]),
+          SEATTLE,
+        ),
+      ).toEqual([]);
+    });
+
+    it('drops a ZIP code or ZIP+4 after the state', async () => {
+      expect(
+        await misses(
+          [
+            'Seattle, WA 98109',
+            'Seattle, WA 98109-1234',
+            'Seattle, WA, 98109',
+            'Seattle, WA 98109.',
+            'Seattle, WA 98109, USA',
+            'Seattle, WA 98109 USA',
+            'Seattle, WA 98109-1234 United States',
+            'Seattle, Washington 98109',
+            'Seattle WA 98109',
+          ],
+          SEATTLE,
+        ),
+      ).toEqual([]);
+      expect(
+        await misses(
+          ['Washington, D.C. 20500', 'Washington DC 20001', 'Washington, DC 20500-0003'],
+          WASHINGTON_DC,
+        ),
+      ).toEqual([]);
+    });
+
+    it('drops the sentence punctuation after the name', async () => {
+      expect(
+        await misses(
+          [
+            'Seattle, WA.',
+            'Seattle, WA,',
+            'Seattle, WA;',
+            'Seattle, WA:',
+            'Seattle, WA. ',
+            'Seattle.',
+          ],
+          SEATTLE,
+        ),
+      ).toEqual([]);
+    });
+
+    it('reads a state or territory code written with periods as the code', async () => {
+      expect(
+        await misses(
+          [
+            'Washington, D.C.',
+            'Washington, D.C',
+            'Washington, D. C.',
+            'Washington, d.c.',
+            'Washington D.C.',
+            'Washington,D.C.',
+          ],
+          WASHINGTON_DC,
+        ),
+      ).toEqual([]);
+      expect(
+        await misses(['D.C.', 'd.c.', 'D. C.'], { geographyType: 'state', fipsSummary: '11' }),
+      ).toEqual([]);
+      expect(await misses(['Seattle, W.A.'], SEATTLE)).toEqual([]);
+    });
+
+    it.each([
+      [['Ft. Worth, TX', 'Ft Worth, TX', 'FT. WORTH, TX', 'ft. worth, tx'], '27000'],
+      [['Mt. Vernon, WA', 'Mt Vernon, WA'], '47560'],
+      [['Pt. Pleasant, WV', 'Pt Pleasant, WV'], '64708'],
+      [['N. Las Vegas, NV', 'N Las Vegas, NV'], '51800'],
+      [['S. Houston, TX', 'S Houston, TX'], '69020'],
+      [['E. St. Louis, IL', 'E Saint Louis, IL'], '22255'],
+      [['W. Palm Beach, FL', 'W Palm Beach, FL'], '76600'],
+    ])('spells out the first word of %j', async (names, placeFips) => {
+      expect(await misses(names, { placeFips })).toEqual([]);
+    });
+
+    it.each([
+      ['Athens Clarke County, GA', '03436'],
+      ['Nashville Davidson, TN', '52004'],
+      ['Nashville–Davidson, TN', '52004'],
+    ])('resolves %j at the consolidated city level', async (name, fipsSummary) => {
+      await expect(resolve(name, 'consolidated city')).resolves.toMatchObject({ fipsSummary });
+    });
+
+    it.each([
+      ['Hawai‘i County, HI', '001'],
+      ["Hawai'i County, HI", '001'],
+      ['Hawaiʻi County, HI', '001'],
+      ['Kaua’i County, HI', '007'],
+    ])('resolves %j, whose ʻokina an apostrophe stands in for', async (name, countyFips) => {
+      await expect(resolve(name)).resolves.toMatchObject({ stateFips: '15', countyFips });
+    });
+  });
+
+  describe('the other side of each rule', () => {
+    it('keeps a ZIP that follows no state, since nothing marks it as an address', async () => {
+      await resolve('Seattle 98109').catch(() => undefined);
+      await resolve('WA 98109').catch(() => undefined);
+
+      expect(whereClauses()[0]).toBe("UPPER(NAME) LIKE '%SEATTLE 98109%'");
+      expect(whereClauses()).toContain("UPPER(NAME) LIKE '%WA 98109%'");
+    });
+
+    it('keeps a country that follows no comma', async () => {
+      await resolve('Seattle USA').catch(() => undefined);
+
+      expect(whereClauses()[0]).toBe("UPPER(NAME) LIKE '%SEATTLE USA%'");
+    });
+
+    it('spells out only a listed first word followed by a space', async () => {
+      await resolve('N.Las Vegas, NV').catch(() => undefined);
+      await resolve('NE Portland, OR').catch(() => undefined);
+
+      expect(whereClauses().join(' ')).not.toMatch(/NORTH/);
+    });
+
+    it('sends no respelling for a name found as written', async () => {
+      await expect(resolve('Wilkes-Barre, PA')).resolves.toMatchObject({ placeFips: '85152' });
+
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%WILKES-BARRE%' AND STATE='42'",
+        "UPPER(NAME) LIKE '%WILKES-BARRE%' AND STATE='42'",
+      ]);
+    });
+  });
+
+  describe('a space or hyphen in the accent retry', () => {
+    it("is wildcarded inside the accent retry's request, not a retry of its own", async () => {
+      await expect(resolve('Winston Salem, NC')).resolves.toMatchObject(WINSTON_SALEM);
+
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%WINSTON SALEM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%WINSTON SALEM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%WINSTON SALEM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%W__ST___S_LEM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%W__ST___S_LEM%' AND STATE='37'",
+      ]);
+    });
+
+    it('costs a miss no request beyond the accent retry it already made', async () => {
+      await expect(resolve('Winston Salam, NC')).rejects.toMatchObject({
+        data: { reason: 'no_match' },
+      });
+
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%WINSTON SALAM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%WINSTON SALAM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%WINSTON SALAM%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%W__ST___S_L_M%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%W__ST___S_L_M%' AND STATE='37'",
+        "UPPER(NAME) LIKE '%W__ST___S_L_M%' AND STATE='37'",
+      ]);
+    });
+
+    it('keeps only rows that read as the name, a hyphen and a space alike', async () => {
+      // Matches the wildcard pattern, but is no spelling of the name.
+      table(INCORPORATED, place('Winstonasalem city', 'Winstonasalem', '37', '99998'));
+
+      await expect(resolve('Winston Salem, NC')).resolves.toMatchObject(WINSTON_SALEM);
+    });
+
+    it('answers a row named exactly the name, a hyphen and a space alike', async () => {
+      table(COUNTIES, county('Miami-Dade County Park', 'Miami-Dade County Park', '12', '998'));
+
+      await expect(resolve('Miami Dade County, FL')).resolves.toMatchObject({
+        countyFips: '086',
+      });
+    });
   });
 });
 
@@ -2653,8 +3725,9 @@ describe('GeographyService.resolveGeography — addresses', () => {
       expect(result).not.toHaveProperty('nameLookupUnavailable');
       const tigerweb = requestedUrls.slice(0, -1);
       expect(tigerweb.map((url) => url.match(/TIGERweb\/([^?]+)\/query/)?.[1])).toEqual(layers);
+      // #144: read without the ZIP after its state, and scoped to that state.
       expect(whereClauses().slice(0, -1)).toEqual(
-        layers.map(() => "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE, WA 98109%'"),
+        layers.map(() => "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE%' AND STATE='53'"),
       );
       expect(requestedUrls.at(-1)).toContain('geocoding.geo.census.gov');
     },
@@ -5193,6 +6266,38 @@ describe('census_resolve_geography over the real GeographyService', () => {
     });
     expect(textOf(result)).toContain('Bronx County (county 005)');
     expect(textOf(result)).not.toContain('08532');
+  });
+
+  /**
+   * #62: the message says a name is missing, and the hint what to send. #144: a name with no letter
+   * or digit — `%`, punctuation alone — is refused the same way, before any request.
+   */
+  it.each([
+    ['', 'Place name is required.'],
+    ['   ', 'Place name is required.'],
+    ['%', 'Place name is required: the name given has no letter or digit.'],
+    ['“—”', 'Place name is required: the name given has no letter or digit.'],
+  ])('refuses %j as name_required on both surfaces, with no request', async (name, message) => {
+    const result = await runToolContract(censusResolveGeography, { name });
+    const error = (
+      result.structuredContent as {
+        error: { code: number; message: string; data: { recovery: { hint: string } } };
+      }
+    ).error;
+    const hint =
+      'Provide a city, county, state, or street address, such as "King County, WA" or "Washington".';
+
+    expect(result.isError).toBe(true);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message,
+      data: { reason: 'name_required', recovery: { hint } },
+    });
+    const text = textOf(result);
+    expect(text).toContain(`Error: ${message}`);
+    expect(text).toContain('reason name_required');
+    expect(text).toContain(`Recovery: ${hint}`);
+    expect(requestedUrls).toEqual([]);
   });
 });
 

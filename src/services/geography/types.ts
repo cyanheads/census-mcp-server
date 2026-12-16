@@ -41,8 +41,7 @@ export interface NamesakeSubdivision {
  * answer: the subdivisions, or that TIGERweb could not answer the check.
  */
 export type NamesakeCheck =
-  | { kind: 'found'; subdivisions: NamesakeSubdivision[] }
-  | { kind: 'unavailable' };
+  { kind: 'found'; subdivisions: NamesakeSubdivision[] } | { kind: 'unavailable' };
 
 /**
  * The codes of the areas a street address sits in beside its core geographies (state, county,

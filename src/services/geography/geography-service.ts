@@ -335,9 +335,11 @@ interface TigerwebLayerSpec {
   /** Layer carries `STATE`, so a state suffix on the name can scope the query. */
   stateScoped: boolean;
   /**
-   * Layer's names include Saint abbreviations ("St. Louis city") and accented letters ("Doña
-   * Ana County"), so a lookup that finds no row is retried in those spellings. The state,
-   * tract, and consolidated-city vocabularies carry neither, so a retry there is a wasted call.
+   * Layer's names include what a caller can write another way — Saint abbreviations ("St. Louis
+   * city"), accented letters ("Doña Ana County"), hyphens ("Athens-Clarke County"), or a first word
+   * spelled out ("Fort Worth city") — so a lookup that finds no row is retried in those spellings.
+   * Tract and ZCTA names are generated from their codes, and a state resolves through its name or
+   * postal code exactly, where a wildcard retry of "WA" would match every state with a W in it.
    */
   variantRetries: boolean;
 }
@@ -440,7 +442,7 @@ const TIGERWEB_LAYERS = {
     stateScoped: true,
     countyScoped: false,
     stateInName: false,
-    variantRetries: false,
+    variantRetries: true,
   },
   // 2020 Census ZCTAs. A ZCTA is named by its code, so it is matched on GEOID rather than
   // NAME, and the layer carries no STATE — a ZCTA can straddle a state line.
@@ -697,13 +699,24 @@ const TRAILING_ZIP = /\b\d{5}(?:-\d{4})?\s*$/;
  */
 const ACCENTED_BASE_LETTERS = new Set(['A', 'I', 'N', 'O', 'U']);
 
+/**
+ * Every character the wildcard retry sends as `_`: the accented letters' bases, and the characters
+ * a caller and TIGERweb write for one another — a space for a hyphen ("Winston Salem" for
+ * Winston-Salem), and an apostrophe for the ʻokina TIGERweb writes in "Hawaiʻi County" (measured
+ * on 2026-12-16; "Kauaʻi County" is the only other name that has one).
+ */
+const WILDCARDED = new Set([...ACCENTED_BASE_LETTERS, ' ', '-', "'", 'ʻ']);
+
 /** One spelling of the searched name — the `LIKE` body sent and how its rows are read back. */
 interface SearchTerm {
   /** Term the exact-name preference compares rows against. */
   exactTerm: string;
-  /** Uppercased `LIKE` body, without the surrounding `%`; `_` may stand in for an accented letter. */
+  /** Uppercased `LIKE` body, without the surrounding `%`; `_` may stand in for a `WILDCARDED` one. */
   pattern: string;
-  /** Pattern wildcards letters, so keep only rows whose accent-folded name contains the term. */
+  /**
+   * Pattern wildcards characters, so keep only rows whose name, folded the way `foldAlike` folds
+   * it, contains the term folded the same way — and compare exact names that way too.
+   */
   wildcarded?: boolean;
 }
 
@@ -769,11 +782,151 @@ const coreKey = (codes: AddressCodes) =>
 /** The state list a CBSA or CSA `BASENAME` ends in — ", OR" off "Bend, OR". */
 const BASENAME_STATE_LIST = /,\s*[A-Z]{2}(?:-[A-Z]{2})*$/;
 
-/** Strip diacritics — "Doña Ana" becomes "Dona Ana". */
-const stripMarks = (value: string) => value.normalize('NFD').replace(/\p{M}+/gu, '');
+const COMBINING_MARKS = /\p{M}+/gu;
+
+/**
+ * Strip diacritics — "Doña Ana" becomes "Dona Ana". Marks already apart from their letters go
+ * before the name is decomposed, which keeps the fold linear in the name's length.
+ */
+const stripMarks = (value: string) =>
+  value.replace(COMBINING_MARKS, '').normalize('NFD').replace(COMBINING_MARKS, '');
 
 /** Lowercase and strip diacritics — "Doña Ana" and "dona ana" fold to the same string. */
 const fold = (value: string) => stripMarks(value).toLowerCase().trim();
+
+/** A run of spaces and hyphens, which the wildcard retry reads as one separator. */
+const SEPARATORS = /[ -]+/g;
+
+/**
+ * Folded, with a run of spaces and hyphens read as one space and an apostrophe as an ʻokina — what
+ * the wildcard retry's `_` stood for, so a row is read back the way it was matched.
+ */
+const foldAlike = (value: string) => fold(value).replace(SEPARATORS, ' ').replace(/'/g, 'ʻ');
+
+/**
+ * Format characters a pasted name can carry and no geography name has: zero-width spaces, soft
+ * hyphens, byte-order and direction marks.
+ */
+const INVISIBLE = /\p{Cf}+/gu;
+
+/** Double quotation marks of every kind, around or inside a name — no geography name has one. */
+const DOUBLE_QUOTES = /["“”„‟″«»‹›＂]+/g;
+
+/**
+ * The marks written for an apostrophe — curly, reversed, low, modifier-letter, fullwidth, and the
+ * typewriter grave and acute — which TIGERweb writes straight ("Prince George's County"). The ʻokina
+ * of "Hawaiʻi County" is a letter, so it stays.
+ */
+const APOSTROPHES = /[‘’‚‛ʼ＇`´]/g;
+
+/**
+ * A run of whitespace of any kind — no-break and narrow no-break spaces, tabs, line breaks — or of
+ * `%` and `_`, which a `LIKE` would read as wildcards and no geography name contains.
+ */
+const SPACING = /[\s%_]+/g;
+
+/** A dash of any kind, or the minus sign — TIGERweb writes each as a hyphen ("Winston-Salem city"). */
+const DASH = /[\p{Pd}\u2212]/gu;
+
+/** A name holding no letter or digit names nothing. */
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+
+/**
+ * The United States as an address writes it: "USA", "U.S.A.", "US", "U.S.", "United States", and
+ * "United States of America", in any case.
+ */
+const COUNTRY = String.raw`(?:u\.? ?s\.?(?: ?a\.?)?|united states(?: of america)?)`;
+
+/** A whole segment that is the United States. */
+const COUNTRY_SEGMENT = new RegExp(`^${COUNTRY}$`, 'i');
+
+/**
+ * A ZIP code or ZIP+4 ending a name, after a space or comma, with the country an address line can
+ * follow it with ("98109 USA").
+ */
+const ZIP_TAIL = new RegExp(String.raw`[ ,] ?\d{5}(?:-\d{4})?(?: ${COUNTRY})?$`, 'i');
+
+/**
+ * Two letters written with periods at the end of a name — "D.C.", "D. C" — after a comma, a space,
+ * or nothing.
+ */
+const DOTTED_CODE = /(^|[ ,])([A-Za-z])\. ?([A-Za-z])\.?$/;
+
+/**
+ * Whether the period before `end` closes an initialism — the last of "S.N.P.J." — and so belongs to
+ * the name.
+ */
+const closesInitialism = (spelling: string, end: number) =>
+  /\. ?[A-Za-z]$/.test(spelling.slice(Math.max(0, end - 4), end - 1));
+
+/**
+ * The name without the sentence punctuation a document leaves after it: spaces and a run of commas,
+ * semicolons, colons, and periods — all but a period that closes an initialism.
+ */
+const withoutTrailingPunctuation = (spelling: string) => {
+  let end = spelling.length;
+  for (;;) {
+    const last = spelling.charAt(end - 1);
+    const punctuation =
+      last === '.' ? !closesInitialism(spelling, end) : last !== '' && ' ,;:'.includes(last);
+    if (!punctuation) return spelling.slice(0, end);
+    end--;
+  }
+};
+
+/**
+ * The name without the United States after its last comma ("Seattle, WA, USA") — the one country the
+ * Census covers, so it narrows nothing.
+ */
+const withoutCountry = (spelling: string) => {
+  const comma = spelling.lastIndexOf(',');
+  return comma >= 0 && COUNTRY_SEGMENT.test(spelling.slice(comma + 1).trim())
+    ? spelling.slice(0, comma)
+    : spelling;
+};
+
+/**
+ * The name with a state or territory postal code written with periods at its end written without
+ * them — "Washington, D.C." is "Washington, DC", and "D.C." alone is "DC". Two letters that are no
+ * postal code stay as written.
+ */
+const undotted = (spelling: string) => {
+  const dotted = DOTTED_CODE.exec(spelling);
+  if (!dotted) return spelling;
+  const [, before = '', first = '', second = ''] = dotted;
+  const code = `${first}${second}`.toUpperCase();
+  return STATE_ABBR_TO_FIPS[currentPostalCode(code)]
+    ? `${spelling.slice(0, dotted.index)}${before}${code}`
+    : spelling;
+};
+
+/**
+ * First words TIGERweb spells out ("Fort Worth city", "North Las Vegas city"), by the abbreviation a
+ * document writes them in. Only "Mt. Bullion CDP" (CA) and "E. Lopez CDP" (TX) start with one in
+ * TIGERweb, measured on 2026-12-16, and the name as written finds those before any respelling.
+ */
+const SPELLED_OUT_FIRST_WORDS = new Map([
+  ['FT', 'Fort'],
+  ['MT', 'Mount'],
+  ['PT', 'Point'],
+  ['N', 'North'],
+  ['S', 'South'],
+  ['E', 'East'],
+  ['W', 'West'],
+]);
+
+/** A first word of one or two letters, with or without its period, followed by a space. */
+const ABBREVIATED_FIRST_WORD = /^([A-Za-z]{1,2})\.? (?=\S)/;
+
+/**
+ * The name with its first word spelled out — "Ft. Worth" is "Fort Worth" — or undefined when that
+ * word is none of `SPELLED_OUT_FIRST_WORDS`.
+ */
+const spelledOutFirstWord = (name: string) => {
+  const abbreviated = ABBREVIATED_FIRST_WORD.exec(name);
+  const word = abbreviated && SPELLED_OUT_FIRST_WORDS.get(abbreviated[1]?.toUpperCase() ?? '');
+  return word ? `${word} ${name.slice(abbreviated[0].length)}` : undefined;
+};
 
 /**
  * The New York City borough a name gives, when its state suffix is New York — "Brooklyn", "The
@@ -804,6 +957,211 @@ const connecticutCountyBefore2022 = ({ placeName, state }: SplitName, countyRequ
 };
 
 /**
+ * The rows a level listing asks census_query_data for: that tool's `limit` cap, so a level's names
+ * come back in the fewest pages.
+ */
+const LISTING_LIMIT = 500;
+
+const UPPER_CHAMBER = 'state legislative district (upper chamber)';
+const LOWER_CHAMBER = 'state legislative district (lower chamber)';
+
+/**
+ * A level census_query_data queries that no TIGERweb layer here names, so a name at it can only be
+ * found in the level's listing.
+ */
+interface UnnamedLevel {
+  /** How a code at the level reads, for a caller who can write one without the listing. */
+  codes?: string;
+  /**
+   * A district: listed within one state, its `parent_fips`, and returned for a street address
+   * inside it. Urban areas and American Indian areas are listed nationally, with no parent.
+   */
+  district: boolean;
+  /** census_query_data's `geography_level` for it — one level, or each one it is split into. */
+  levels: readonly string[];
+  /** What the level holds, as a hint opens on it. */
+  noun: string;
+  /**
+   * The words a name shows the level by, matched whole in any case, the last also plural — the
+   * forms the Census names the level's geographies in, and the abbreviations a caller writes.
+   */
+  words: readonly string[];
+}
+
+/**
+ * The levels with no name lookup here — every district level of acs/acs5 and its two levels with
+ * no parent — in the order a name's words are tried against them: a congressional district before
+ * a state house district ("U.S. House District 7"), and one chamber before both.
+ */
+const UNNAMED_LEVELS: readonly UnnamedLevel[] = [
+  {
+    words: ['congressional district', 'u s house district', 'us house district'],
+    noun: 'Congressional districts',
+    levels: ['congressional district'],
+    district: true,
+    codes: 'A numbered district\'s code is its number in two digits ("07" for District 7).',
+  },
+  {
+    words: ['senate district'],
+    noun: 'State legislative districts',
+    levels: [UPPER_CHAMBER],
+    district: true,
+  },
+  {
+    words: ['assembly district', 'house district'],
+    noun: 'State legislative districts',
+    levels: [LOWER_CHAMBER],
+    district: true,
+  },
+  {
+    words: ['legislative district'],
+    noun: 'State legislative districts',
+    levels: [UPPER_CHAMBER, LOWER_CHAMBER],
+    district: true,
+  },
+  {
+    words: ['school district', 'school dist', 'schools', 'elementary district', 'isd', 'usd'],
+    noun: 'School districts',
+    levels: [
+      'school district (unified)',
+      'school district (elementary)',
+      'school district (secondary)',
+    ],
+    district: true,
+  },
+  {
+    words: ['urban area', 'urbanized area', 'urban cluster'],
+    noun: 'Urban areas',
+    levels: ['urban area'],
+    district: false,
+  },
+  {
+    words: [
+      'reservation',
+      'trust land',
+      'rancheria',
+      'hawaiian home land',
+      'alaska native village',
+      'tribal statistical area',
+      'tribal designated statistical area',
+      'anvsa',
+      'otsa',
+      'sdtsa',
+      'tdsa',
+    ],
+    noun: 'American Indian, Alaska Native, and Hawaiian home land areas',
+    levels: ['american indian area/alaska native area/hawaiian home land'],
+    district: false,
+  },
+];
+
+/**
+ * The level a name's words show, when they show one of {@link UNNAMED_LEVELS}. The name is read as
+ * lowercase words between spaces, so each phrase is one substring search: time linear in the
+ * name's length.
+ */
+const unnamedLevelShown = (spelling: string): UnnamedLevel | undefined => {
+  const words = ` ${spelling.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ')} `;
+  return UNNAMED_LEVELS.find((level) =>
+    level.words.some((phrase) => words.includes(` ${phrase} `) || words.includes(` ${phrase}s `)),
+  );
+};
+
+/** `parent_fips` for a district listing: the state the name gives, or its state's code. */
+const parentClause = (stateFips: string | undefined) =>
+  stateFips ? `parent_fips "${stateFips}"` : "parent_fips set to the state's two-digit FIPS code";
+
+/** Levels as a hint quotes them — `"a"`, `"a" or "b"`, `"a", "b", or "c"`. */
+const quotedLevels = (levels: Iterable<string>) =>
+  LEVEL_LIST.format([...levels].map((level) => `"${level}"`));
+
+/** The census_query_data listing of a level with no name lookup, scoped to the state the name gives. */
+const unnamedLevelRoute = (
+  { codes, district, levels, noun }: UnnamedLevel,
+  stateFips: string | undefined,
+) => {
+  const scope = district
+    ? `variables GEO_ID, ${parentClause(stateFips)}, geography_fips "*", and limit ${LISTING_LIMIT}`
+    : `variables GEO_ID, geography_fips "*", limit ${LISTING_LIMIT}, and no parent_fips`;
+  return [
+    `${noun} have no name lookup: census_query_data at geography_level ${quotedLevels(levels)} with ${scope} lists each one's name and code — page with offset until the name appears.`,
+    codes,
+    district && 'A street address inside the district resolves to its code.',
+  ]
+    .filter(Boolean)
+    .join(' ');
+};
+
+/** The census_query_data listing of every level with no name lookup, for a name that shows none. */
+const everyUnnamedLevelRoute = (stateFips: string | undefined) => {
+  const levelsOf = (districts: boolean) =>
+    new Set(
+      UNNAMED_LEVELS.filter((level) => level.district === districts).flatMap((l) => l.levels),
+    );
+  return `Congressional, state legislative, and school districts, urban areas, and American Indian, Alaska Native, and Hawaiian home land areas have no name lookup: census_query_data lists each one's name and code with variables GEO_ID, geography_fips "*", and limit ${LISTING_LIMIT}, paged with offset until the name appears, at geography_level ${quotedLevels(levelsOf(true))} with ${parentClause(stateFips)}, or ${quotedLevels(levelsOf(false))} with no parent_fips.`;
+};
+
+/**
+ * A congressional district written as its state's postal code and number, or `AL` for an at-large
+ * seat — "WA-07", "wa-7", "WA - 07", "AK-AL". Anchored at both ends, with every quantifier
+ * bounded, so it reads at most a few characters of a name.
+ */
+const CONGRESSIONAL_DISTRICT_CODE = /^([A-Za-z]{2}) ?- ?(\d{1,2}|al)$/i;
+
+/**
+ * The state and district a name written as a congressional district gives — the district code
+ * zero-padded to the two digits census_query_data takes, or absent for an at-large seat, whose code
+ * the listing gives. `undefined` unless the two letters are a state or territory postal code.
+ */
+const congressionalDistrictCode = (
+  spelling: string,
+): { stateFips: string; district?: string } | undefined => {
+  const parsed = CONGRESSIONAL_DISTRICT_CODE.exec(spelling);
+  const stateFips = parsed && STATE_ABBR_TO_FIPS[currentPostalCode(parsed[1]?.toUpperCase() ?? '')];
+  if (!parsed || !stateFips) return;
+  const district = parsed[2] ?? '';
+  return /\d/.test(district) ? { stateFips, district: district.padStart(2, '0') } : { stateFips };
+};
+
+/**
+ * The hint of an auto-detected miss, given the steps every miss of its kind gets (`steps`). A name
+ * written as a congressional district gets the census_query_data call for it instead. A name that
+ * shows a level with no name lookup leads with that level's listing, then the steps. A miss on the
+ * place chain that shows none adds the listing of every such level after the steps. `literals` are
+ * the values the hint quotes for the caller to send back, for the error's `literals`.
+ */
+const unnamedLevelHint = (
+  spelling: string,
+  stateFips: string | undefined,
+  placeChain: boolean,
+  steps: string,
+): { hint: string; literals?: string[] } => {
+  const district = congressionalDistrictCode(spelling);
+  if (district?.district) {
+    return {
+      hint: `It reads as a congressional district: census_query_data at geography_level "congressional district" with parent_fips "${district.stateFips}" and geography_fips "${district.district}" queries it directly.`,
+    };
+  }
+  if (district) {
+    return {
+      hint: `It reads as an at-large congressional district: census_query_data at geography_level "congressional district" with parent_fips "${district.stateFips}" and geography_fips "*" returns the state's districts — a state with an at-large seat has only that one.`,
+      literals: ['*'],
+    };
+  }
+  const shown = unnamedLevelShown(spelling);
+  if (shown) {
+    const otherwise = `${steps.charAt(0).toLowerCase()}${steps.slice(1)}`;
+    return {
+      hint: `${unnamedLevelRoute(shown, stateFips)} Otherwise, ${otherwise}`,
+      literals: ['*'],
+    };
+  }
+  return placeChain
+    ? { hint: `${steps} ${everyUnnamedLevelRoute(stateFips)}`, literals: ['*'] }
+    : { hint: steps };
+};
+
+/**
  * The name respelled with each Saint token in TIGERweb's abbreviated form ("Saint Louis" →
  * "St. Louis", "Ste Genevieve" → "Ste. Genevieve"), then in the spelled-out form ("St. Jo" →
  * "Saint Jo") — only the spellings that differ from the name as given.
@@ -824,10 +1182,14 @@ const saintSpellings = (name: string): string[] => {
   });
 };
 
-/** The uppercased name with every letter that carries an accent somewhere wildcarded to `_`. */
-const wildcardAccents = (name: string) =>
-  [...stripMarks(name).toUpperCase()]
-    .map((char) => (ACCENTED_BASE_LETTERS.has(char) ? '_' : char))
+/**
+ * The uppercased name with every character of `WILDCARDED` sent as `_`: each letter that carries an
+ * accent somewhere, each run of spaces and hyphens ("Winston - Salem" is Winston-Salem), and each
+ * apostrophe and ʻokina.
+ */
+const wildcardVariants = (name: string) =>
+  [...stripMarks(name).toUpperCase().replace(SEPARATORS, ' ')]
+    .map((char) => (WILDCARDED.has(char) ? '_' : char))
     .join('');
 
 export class GeographyService {
@@ -840,11 +1202,13 @@ export class GeographyService {
    * "Kingston CDP" on the place level, which yields to "King County" named exactly that, and
    * is answered only when no later level has an exact row. A place level whose exact rows are
    * all CDPs yields the same way to an exact county, while still outranking a row that only
-   * contains the name (see {@link GeographyService.preferredLevel}). The name's state suffix is
-   * split once, before any query. Every level's name is tried as given first, so a real name on a
-   * later level beats a respelling on an earlier one; only when no level has a row are the
-   * respellings tried ({@link GeographyService.retryTerms}), and only an exhausted chain is a
-   * `no_match`.
+   * contains the name (see {@link GeographyService.preferredLevel}). Before any query the name is
+   * written the way TIGERweb writes names ({@link GeographyService.lookupSpelling}) and its state
+   * suffix split off; a name with no letter or digit left is `name_required`, with no request made.
+   * A street address still goes to the Census Geocoder as typed. Every level's name is tried as
+   * given first, so a real name on a later level beats a respelling on an earlier one; only when no
+   * level has a row are the respellings tried ({@link GeographyService.retryTerms}), and only an
+   * exhausted chain is a `no_match`.
    *
    * A `countyFips` restricts that chain to the levels whose layers carry `COUNTY`, so the
    * scope is either applied or reported — never carried past a layer that cannot express it.
@@ -862,20 +1226,28 @@ export class GeographyService {
   ): Promise<ResolvedGeography> {
     const ctx = censusCallContext(caller);
     const { name, geographyType } = params;
-    const trimmed = name.trim();
+    const spelling = this.lookupSpelling(name);
+    if (!LETTER_OR_DIGIT.test(spelling)) {
+      throw validationError(
+        name.trim()
+          ? 'Place name is required: the name given has no letter or digit.'
+          : 'Place name is required.',
+        { reason: 'name_required' },
+      );
+    }
     // TIGERweb stores COUNTY zero-padded, so an unpadded '51' would match nothing at all.
     const countyFips = params.countyFips?.padStart(3, '0');
     ctx.log.info('Resolving geography', { name, geographyType, countyFips });
 
-    const isAddress = this.looksLikeAddress(trimmed);
-    const split = this.splitStateSuffix(trimmed);
+    const isAddress = this.looksLikeAddress(spelling);
+    const split = this.splitStateSuffix(spelling);
     // A name that starts with a number is a street address only to auto-detection: an explicit
     // level is searched for it by name first (see resolveNumberedName).
     const detected = geographyType
       ? [geographyType]
       : isAddress
         ? []
-        : this.detectGeographyTypes(trimmed, split);
+        : this.detectGeographyTypes(spelling, split);
 
     // A level with no COUNTY field answers exactly as it would have with no county named, so
     // the scope narrows the chain rather than riding along unapplied: a caller who scoped a
@@ -890,12 +1262,12 @@ export class GeographyService {
     }
 
     const lookup: NameLookup = { name, split, countyFips, ctx, requestedType: geographyType };
-    if (isAddress) return this.resolveNumberedName(trimmed, lookup);
+    if (isAddress) return this.resolveNumberedName(spelling, lookup);
 
     // A level's respellings are tried in order and its first hit stands for the level.
     const match =
       (await this.preferredLevel(
-        types.map((type) => () => this.resolvePrimary(trimmed, type, lookup)),
+        types.map((type) => () => this.resolvePrimary(spelling, type, lookup)),
       )) ??
       (await this.preferredLevel(
         types.map((type) => async () => {
@@ -906,20 +1278,58 @@ export class GeographyService {
           return null;
         }),
       )) ??
-      (await this.resolveWholeSubdivision(trimmed, lookup));
-    if (!match) throw this.noMatch(name, split, types, countyFips);
+      (await this.resolveWholeSubdivision(spelling, lookup));
+    if (!match) {
+      throw this.noMatch(name, spelling, split, types, geographyType === undefined, countyFips);
+    }
     return this.answer(match, types, lookup);
+  }
+
+  /**
+   * The spelling every TIGERweb lookup reads a name in — the one reading of each mark a document or
+   * word processor writes a name with, before any query. Format characters and double quotation
+   * marks go; every apostrophe mark becomes a straight one; a run of whitespace, `%`, or `_` becomes
+   * one space; and every dash a hyphen. Then what a document leaves after the state goes, from the
+   * end: sentence punctuation (a period that closes an initialism stays), the United States after
+   * the last comma, and a ZIP code or ZIP+4 (and a country after it) that follows a state; and a
+   * postal code written with periods ("D.C.") loses them. Each step reads the name once, or only its
+   * end, so the whole takes time linear in the name's length.
+   */
+  private lookupSpelling(name: string): string {
+    const plain = name
+      .replace(INVISIBLE, '')
+      .replace(DOUBLE_QUOTES, '')
+      .replace(APOSTROPHES, "'")
+      .replace(SPACING, ' ')
+      .replace(DASH, '-')
+      .trim();
+    const countryless = withoutTrailingPunctuation(
+      withoutCountry(withoutTrailingPunctuation(plain)),
+    );
+    return undotted(withoutTrailingPunctuation(this.withoutZipCode(countryless)));
+  }
+
+  /**
+   * The name without a ZIP code or ZIP+4 that follows its state — "Seattle, WA 98109" is "Seattle,
+   * WA" — with any country written after the ZIP. A ZIP that follows no place and state stays: "WA
+   * 98109" and "Seattle 98109" carry nothing that marks it as part of an address.
+   */
+  private withoutZipCode(spelling: string): string {
+    const zip = ZIP_TAIL.exec(spelling);
+    if (!zip) return spelling;
+    const rest = withoutTrailingPunctuation(spelling.slice(0, zip.index));
+    return this.splitStateSuffix(undotted(rest)).state ? rest : spelling;
   }
 
   /** A single bare code can belong to the subdivision name itself, as in "Elmwood UT". */
   private async resolveWholeSubdivision(
-    trimmed: string,
+    spelling: string,
     lookup: NameLookup,
   ): Promise<LevelMatch | null> {
     if (lookup.requestedType !== COUNTY_SUBDIVISION || !lookup.split.state?.bareCode) return null;
-    const match = await this.resolvePrimary(trimmed, COUNTY_SUBDIVISION, {
+    const match = await this.resolvePrimary(spelling, COUNTY_SUBDIVISION, {
       ...lookup,
-      split: { placeName: trimmed },
+      split: { placeName: spelling },
     });
     return match?.exact ? match : null;
   }
@@ -941,7 +1351,7 @@ export class GeographyService {
    * fails as cancelled.
    */
   private async resolveNumberedName(
-    trimmed: string,
+    spelling: string,
     lookup: NameLookup,
   ): Promise<ResolvedGeography> {
     const { countyFips, ctx, name, requestedType } = lookup;
@@ -965,8 +1375,8 @@ export class GeographyService {
     }
 
     const byName = async (scope: NameLookup) =>
-      (await this.resolvePrimary(trimmed, requestedType, scope)) ??
-      this.resolveWholeSubdivision(trimmed, scope);
+      (await this.resolvePrimary(spelling, requestedType, scope)) ??
+      this.resolveWholeSubdivision(spelling, scope);
 
     if (countyFips) {
       const match = await byName(lookup);
@@ -1164,7 +1574,7 @@ export class GeographyService {
    * it.
    */
   private async resolvePrimary(
-    trimmed: string,
+    spelling: string,
     geographyType: GeographyType,
     lookup: NameLookup,
   ): Promise<LevelMatch | null> {
@@ -1199,7 +1609,7 @@ export class GeographyService {
     // A ZCTA is named by its code, which the layer holds in GEOID — a ZIP+4 names the ZCTA of
     // its first five digits, and anything else names no ZCTA at all.
     if (geographyType === ZCTA) {
-      const zip = ZIP_CODE.exec(trimmed)?.[1];
+      const zip = ZIP_CODE.exec(spelling)?.[1];
       if (!zip) return Promise.resolve(null);
       return this.findMatches({
         ...lookup,
@@ -1213,7 +1623,7 @@ export class GeographyService {
     // STUSAB — 'WA' is not a substring of 'Washington' — and so does a territory alias, which is no
     // substring of its legal name either ("U.S. Virgin Islands" of "United States Virgin Islands").
     // A name outside the state-name table keeps the NAME search.
-    const postalCode = geographyType === 'state' ? statePostalCode(trimmed) : undefined;
+    const postalCode = geographyType === 'state' ? statePostalCode(spelling) : undefined;
     if (postalCode) {
       return this.findMatches({
         ...lookup,
@@ -1243,9 +1653,15 @@ export class GeographyService {
 
   /**
    * The respellings tried on a level once no level had a row for the name as given: the Saint
-   * token in TIGERweb's forms, then the name with its accent-bearing letters wildcarded, then —
-   * on the statistical-area levels — the name's leading city alone. Levels whose vocabulary
-   * carries none of these get no retry.
+   * token in TIGERweb's forms, then the name with every character TIGERweb can write another way
+   * wildcarded — accent-bearing letters, spaces and hyphens, apostrophes — in one request, then — on
+   * the statistical-area levels — the name's leading city alone. Levels whose vocabulary carries
+   * none of these get no retry.
+   *
+   * A first word TIGERweb spells out ("Ft.", "Mt.", "Pt.", "N.", "S.", "E.", "W.") is spelled out
+   * first ("Fort Worth"), and every later respelling starts from that spelling: TIGERweb's two names
+   * that open with one of those abbreviations were already found as written, so a respelling that
+   * keeps the abbreviation finds nothing.
    *
    * OMB renames a CBSA or CSA by its trailing cities ("Denver-Aurora-Lakewood" became
    * "Denver-Aurora-Centennial"), and every CBSA renamed between the 2020 and 2023 delineations
@@ -1261,18 +1677,23 @@ export class GeographyService {
     const spec = TIGERWEB_LAYERS[geographyType];
     if (!spec.variantRetries) return [];
 
-    const terms: SearchTerm[] = saintSpellings(placeName).map((spelling) => ({
+    const spelledOut = spelledOutFirstWord(placeName);
+    const base = spelledOut ?? placeName;
+    const spellings = spelledOut
+      ? [spelledOut, ...saintSpellings(spelledOut)]
+      : saintSpellings(base);
+    const terms: SearchTerm[] = spellings.map((spelling) => ({
       pattern: spelling.toUpperCase(),
       exactTerm: spelling,
     }));
 
-    const wildcarded = wildcardAccents(placeName);
+    const wildcarded = wildcardVariants(base);
     if (wildcarded.includes('_')) {
-      terms.push({ pattern: wildcarded, exactTerm: placeName, wildcarded: true });
+      terms.push({ pattern: wildcarded, exactTerm: base, wildcarded: true });
     }
 
-    const leadingCity = placeName.split('-')[0]?.trim();
-    if (spec.stateInName && !unrecognizedSuffix && leadingCity && leadingCity !== placeName) {
+    const leadingCity = base.split('-')[0]?.trim();
+    if (spec.stateInName && !unrecognizedSuffix && leadingCity && leadingCity !== base) {
       terms.push({ pattern: leadingCity.toUpperCase(), exactTerm: leadingCity });
     }
 
@@ -1374,16 +1795,17 @@ export class GeographyService {
     );
     const fetched = perLayer.flat();
     const inState = nameStateAbbr ? this.filterByStateInName(fetched, nameStateAbbr) : fetched;
-    // A wildcard stands for any letter, not only an accented one, so "D_n_" also matches
-    // "Dina" — only a row whose accent-folded name holds the term is the name asked for.
-    const folded = fold(term.exactTerm);
-    const features = term.wildcarded
-      ? inState.filter((f) => fold(String(f.attributes.NAME ?? '')).includes(folded))
-      : inState;
+    // A wildcard stands for any character, not only the one it replaced, so "D_n_" also matches
+    // "Dina" — only a row whose folded name holds the term is the name asked for.
+    const folded = term.wildcarded ? foldAlike(term.exactTerm) : undefined;
+    const features =
+      folded === undefined
+        ? inState
+        : inState.filter((f) => foldAlike(String(f.attributes.NAME ?? '')).includes(folded));
 
     if (features.length === 0) return null;
 
-    const preferred = this.preferExactMatches(features, term.exactTerm, geographyType);
+    const preferred = this.preferExactMatches(features, term, geographyType);
     return {
       ...preferred,
       cdpOnly: preferred.exact && preferred.features.every((f) => f.layer === spec.cdpLayer),
@@ -1706,14 +2128,18 @@ export class GeographyService {
    *
    * On the county subdivision level a charter township is also named exactly "<name> Township":
    * that is what "Clinton charter township" is called.
+   *
+   * A wildcard term compares names as it matched them, so "Miami Dade County" is named exactly
+   * "Miami-Dade County".
    */
   private preferExactMatches(
     features: LayerFeature[],
-    queryTerm: string,
+    searchTerm: SearchTerm,
     geographyType: GeographyType,
   ): { features: LayerFeature[]; exact: boolean } {
     const spec: TigerwebLayerSpec = TIGERWEB_LAYERS[geographyType];
-    const term = fold(queryTerm);
+    const read = searchTerm.wildcarded ? foldAlike : fold;
+    const term = read(searchTerm.exactTerm);
     if (!term) return { features, exact: false };
 
     const byBasename = features.filter((f) => {
@@ -1721,10 +2147,10 @@ export class GeographyService {
       // A statistical area's BASENAME keeps its state list ("Bend, OR"), which the split term
       // never carries — compared whole, the exact row could never match its own name.
       const bare = spec.stateInName ? basename.replace(BASENAME_STATE_LIST, '') : basename;
-      return fold(bare) === term;
+      return read(bare) === term;
     });
     const byName = features.filter((f) => {
-      const name = fold(String(f.attributes.NAME ?? ''));
+      const name = read(String(f.attributes.NAME ?? ''));
       return (
         name === term ||
         (geographyType === COUNTY_SUBDIVISION &&
@@ -1807,25 +2233,47 @@ export class GeographyService {
   /**
    * Build the `no_match` error for a name no layer in the chain matched. The message states the
    * miss from the split name — the place and state apart, never a second state appended to a name
-   * that already carries one — and the hint states only what to try next.
+   * that already carries one — and the hint states only what to try next. `spelling` is the name
+   * as the lookups read it ({@link GeographyService.lookupSpelling}); `autoDetected` is true when
+   * the chain was, whose miss can be a level with no name lookup here ({@link unnamedLevelHint}).
    */
-  private noMatch(name: string, split: SplitName, types: GeographyType[], countyFips?: string) {
-    const { message, hint } = this.describeNoMatch(name, split, types, countyFips);
-    return notFound(message, {
-      reason: 'no_match',
+  private noMatch(
+    name: string,
+    spelling: string,
+    split: SplitName,
+    types: GeographyType[],
+    autoDetected: boolean,
+    countyFips?: string,
+  ) {
+    const { message, hint, literals } = this.describeNoMatch(
       name,
-      attemptedTypes: types,
-      ...(countyFips && { countyFips }),
-      recovery: { hint },
-    });
+      spelling,
+      split,
+      types,
+      autoDetected,
+      countyFips,
+    );
+    return notFound(
+      message,
+      {
+        reason: 'no_match',
+        name,
+        attemptedTypes: types,
+        ...(countyFips && { countyFips }),
+        recovery: { hint },
+      },
+      literals && { literals },
+    );
   }
 
   private describeNoMatch(
     name: string,
+    spelling: string,
     split: SplitName,
     types: GeographyType[],
+    autoDetected: boolean,
     countyFips: string | undefined,
-  ): { message: string; hint: string } {
+  ): { message: string; hint: string; literals?: string[] } {
     const { placeName, unrecognizedSuffix } = split;
     const stateLabel = split.state?.label;
     const attempted = LEVEL_LIST.format(types);
@@ -1842,7 +2290,7 @@ export class GeographyService {
     // A ZCTA is not a ZIP: ZIPs that serve only PO boxes or a single address have none, yet
     // cbp publishes data for them under the ZIP itself, so a miss here says nothing about cbp.
     if (types.includes(ZCTA)) {
-      const zip = ZIP_CODE.exec(name.trim())?.[1];
+      const zip = ZIP_CODE.exec(spelling)?.[1];
       return zip
         ? {
             message: `No ZIP Code Tabulation Area (ZCTA) has the code "${zip}" — it was checked only as a ZCTA, not as a ZIP.`,
@@ -1925,7 +2373,7 @@ export class GeographyService {
     // the same search to a state again. A name that reads as a postal code was searched by that
     // code, so the miss is TIGERweb's, and the code's FIPS reaches the data tools without a row.
     if (!where && types.every((type) => type === 'state')) {
-      const postalCode = statePostalCode(name.trim());
+      const postalCode = statePostalCode(spelling);
       const fips = postalCode && STATE_ABBR_TO_FIPS[postalCode];
       return fips
         ? {
@@ -1938,15 +2386,17 @@ export class GeographyService {
           };
     }
 
-    return where
-      ? {
-          message: named,
-          hint: `Check the spelling,${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`,
-        }
-      : {
-          message: `No ${attempted} matched "${name}"${inCounty}.`,
-          hint: `Add the state abbreviation (e.g., "Springfield, IL"),${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`,
-        };
+    const message = where ? named : `No ${attempted} matched "${name}"${inCounty}.`;
+    const steps = where
+      ? `Check the spelling,${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`
+      : `Add the state abbreviation (e.g., "Springfield, IL"),${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`;
+    // A level the caller set is the level they meant; only a detected chain can have missed a
+    // level it never searches.
+    if (!autoDetected) return { message, hint: steps };
+    return {
+      message,
+      ...unnamedLevelHint(spelling, split.state?.fips, types[0] === 'place', steps),
+    };
   }
 
   /**

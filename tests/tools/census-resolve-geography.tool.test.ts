@@ -297,42 +297,61 @@ describe('censusResolveGeography', () => {
     expect(level).toContain('zip code tabulation area');
   });
 
-  it('throws ValidationError for empty name', async () => {
-    const ctx = createMockContext({ errors: censusResolveGeography.errors });
-    const input = censusResolveGeography.input.parse({ name: '' });
-    await expect(censusResolveGeography.handler(input, ctx)).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-    });
-    expect(mockResolveGeography).not.toHaveBeenCalled();
+  /** #144: the spellings a caller can send the way a document writes them. */
+  it('describes the spellings name reads as their plain forms', () => {
+    const name = censusResolveGeography.input.shape.name.description ?? '';
+
+    for (const form of [
+      'a space for a hyphen ("Winston Salem, NC")',
+      '"Ft.", "Mt.", "Pt.", "N.", "S.", "E.", or "W." for Fort, Mount, Point, North, South, East, or West',
+      '("Mt. Bullion, CA") still resolves as written',
+      'Curly apostrophes, every dash, and runs of spaces',
+      '% and _ as spaces rather than wildcards',
+      '"D.C." as DC',
+      'a country after the state ("Seattle, WA, USA")',
+      'a ZIP code after it ("Seattle, WA 98109")',
+    ]) {
+      expect(name).toContain(form);
+    }
   });
 
-  it('throws ValidationError for whitespace-only name', async () => {
-    const ctx = createMockContext({ errors: censusResolveGeography.errors });
-    const input = censusResolveGeography.input.parse({ name: '   ' });
-    await expect(censusResolveGeography.handler(input, ctx)).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-    });
-    expect(mockResolveGeography).not.toHaveBeenCalled();
+  /**
+   * #144: the service reads the name the way TIGERweb writes names, so it is the one that can tell
+   * a name with no letter or digit left — the blank-name tests run over the real service, in
+   * tests/services/geography/geography-service.test.ts.
+   */
+  it('declares name_required as the service’s, for a name with no letter or digit', () => {
+    const contract = censusResolveGeography.errors?.find((e) => e.reason === 'name_required');
+
+    expect(contract).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
+    expect(contract?.when).toContain('no letter or digit');
+    expect(contract?.when).toContain('the % and _ read as spaces');
+    expect(contract?.when).toContain('before any request');
   });
 
-  /** #62: the message said what to provide, and the hint said it again. */
-  it('states a blank name in the message and what to send in the hint, on both surfaces', async () => {
-    const result = await runToolContract(censusResolveGeography, { name: '   ' });
-    const error = (
-      result.structuredContent as {
-        error: { message: string; data: { recovery: { hint: string } } };
-      }
-    ).error;
+  /** #149: the hints over the real service are in tests/services/geography/geography-service.test.ts. */
+  it('names the levels it resolves no name at, wherever it says what it resolves', () => {
+    const levels = [
+      'congressional, state legislative, or school district',
+      'urban area',
+      'American Indian, Alaska Native, or Hawaiian home land area',
+    ];
+    for (const level of levels) expect(censusResolveGeography.description).toContain(level);
+    expect(censusResolveGeography.description).toContain('geography_fips "*"');
+    expect(censusResolveGeography.description).toContain('("WA-07"), the direct call');
 
-    expect(error.message).toBe('Place name is required.');
-    expect(error.data).toMatchObject({ reason: 'name_required' });
-    expect(error.data.recovery.hint).toBe(
-      'Provide a city, county, state, or street address, such as "King County, WA" or "Washington".',
+    const geographyType = censusResolveGeography.input.shape.geography_type.description ?? '';
+    expect(geographyType).toContain(
+      'The congressional, state legislative, and school district levels, urban area, and american indian area/alaska native area/hawaiian home land are not among them',
     );
-    const text = result.content.map((c) => ('text' in c ? c.text : '')).join('\n');
-    expect(text).toContain('Error: Place name is required.');
-    expect(text).toContain('reason name_required');
-    expect(text).toContain(`Recovery: ${error.data.recovery.hint}`);
+
+    const noMatch = censusResolveGeography.errors?.find((e) => e.reason === 'no_match');
+    expect(noMatch?.when).toContain(
+      'No name lookup covers congressional, state legislative, or school districts, urban areas, or American Indian, Alaska Native, and Hawaiian home land areas',
+    );
+    expect(noMatch?.recovery).toContain(
+      'census_query_data at its geography_level with geography_fips "*" lists the names and codes, paged with limit and offset',
+    );
   });
 
   it('includes place_fips when service resolves a place', async () => {

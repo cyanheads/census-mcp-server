@@ -2,9 +2,9 @@
 
 **Server:** census-mcp-server
 **Version:** 0.8.5
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -185,19 +185,19 @@ The three keyed handlers construct `censusCallContext(ctx)` once and pass that s
 
 `census_query_data`, `census_compare_geographies`, `census_search_variables`, and `census_list_predicate_values` page the complete ordered match set with `offset` and `limit`. `truncated` means rows remain after this page; `nextOffset` is present only then. Totals precede slicing. Final and past-end pages have no continuation, and an empty slice of existing matches is not a no-match error.
 
-Comparison numeric ties use competition ranks (`1, 2, 2, 4`), ordered by GEOID within each tie and assigned before paging. Nonnumeric rows follow numbers with sequential ordinals, and remainder rows follow those in GEOID order, in either sort direction — placeholders (`geography_fips` `00000` at county subdivision, `ZZ` at congressional district, `ZZZ` at either state legislative district level) and residual rows (`99999` at each school district level, `99997`/`99998` at school district (unified), `999` at tribal subdivision/remainder or american indian tribal subdivision (that level's name on most 2010–2019 ACS 5-year vintages), a voting district named "Voting Districts not defined" whatever its code, and an `ecnbasic` economic place or 2017/2012 place whose place code is `98` plus its county's code); an entirely nonnumeric comparison preserves upstream order and says it is unranked. With a nonempty `geographies` filter, `rank` is within the matched subset and `scope_rank` is within the fetched scope, whose size is `scopeCount`. A `ucgid` collection reports `scopeCount` even without a subset filter.
+Comparison numeric ties use competition ranks (`1, 2, 2, 4`), ordered by GEOID within each tie and assigned before paging. Nonnumeric rows follow numbers with sequential ordinals, and remainder rows follow those in GEOID order, in either sort direction — placeholders (`geography_fips` `00000` at county subdivision, `ZZ` at congressional district, `ZZZ` at either state legislative district level) and residual rows (`99999` at each school district level, `99997`/`99998` at school district (unified), `999` at tribal subdivision/remainder or american indian tribal subdivision (that level's name on most 2010–2019 ACS 5-year vintages), a voting district named "Voting Districts not defined" whatever its code, and an `ecnbasic` economic place or 2017/2012 place whose place code is `98` plus its county's code); an entirely nonnumeric comparison preserves upstream order and says it is unranked. With a nonempty `geographies` filter, `rank` is within the matched subset and `scope_rank` is within the fetched scope, whose size is `scopeCount`. A `ucgid` collection reports `scopeCount` even without a subset filter. With a `denominator`, rows rank on `share.percent` (`share-estimate.ts`), and a row with a null share follows every number.
 
 Both data tools accept a single `ucgid` collection as an alternate scope. Query requires `geography_level` and `geography_fips` for standard scopes, and comparison requires `geography_level`. Collection requests validate support against the vintage's variable metadata and use the echoed child identifier as published, whatever its printable ASCII characters after `US`; an echo without the seven-character summary identifier and `US`, with a space, control, or non-ASCII character after it, or with nothing after it other than the nation's `0100000US`, fails the response as a non-retryable `upstream_error`. Each child's estimate covers the whole geography. A concrete target needs concrete parents wherever the corresponding wildcard listing would have allowed a wildcard parent. Comparison fetches a wildcard scope upstream before applying its local `geographies` filter.
 
 For `dec/pl` 2000 and 2010 voting district collections, keep the collection identifiers for ranking and filtering. Use the same row’s raw `VTD` for `direct_geography_fips` and its state + county + `VTD` for `direct_geography_geoid`. The automatic column is optional at the 50-column limit. Never derive the code by removing zeros.
 
-For `dec/pl` 2000, retain the upstream four-digit whole-number tract level code and use six digits for the tract segment of `geography_geoid`. Keep accepting legacy short full GEOIDs. Predicate arrays select published combinations in query only. Comparison accepts scalar predicates and requires one record per geography. In the 2023 `pep/charv` vintage, an omitted `YEAR` defaults to 2020 and is echoed in `applied_filters.YEAR` unless the caller selects or enumerates it.
+For `dec/pl` 2000, retain the upstream four-digit whole-number tract level code and use six digits for the tract segment of `geography_geoid`. Keep accepting legacy short full GEOIDs. Predicate arrays select published combinations in query only. Comparison accepts scalar predicates and requires one record per geography. In both `pep/charv` vintages (2023 and 2025), an omitted `YEAR` defaults to 2020 and is echoed in `applied_filters.YEAR` unless the caller selects or enumerates it. Any filter dimension named in `variables` without a predicate is a breakdown with no default, as a `"*"` predicate is: one row per category, labelled in `record`.
 
-`census_get_variable` preserves input order and duplicates for found codes in a mixed lookup and confirms each sibling dataset separately before attaching it to `not_found`. An all-missing batch fails with `variable_not_found`. An empty batch returns a notice.
+`variables` entries are read by `readVariableItems` (`census-api-service.ts`): an entry can hold several codes, split on commas, semicolons, and whitespace, with punctuation around a code dropped and `group(<ID>)` items cut out first. `sort_by` and `denominator` read through `readVariableCode` by the same rules. Text holding a character outside ASCII letters, digits, and `_` fails `variable_not_found` before any request in the data tools; `census_get_variable` reports it in `not_found` with no sibling lookup, preserves input order and duplicates for found codes in a mixed lookup and confirms each sibling dataset separately before attaching it to `not_found`. An all-missing batch fails with `variable_not_found`. A list holding no code (empty, or blank entries only) returns a notice.
 
 Predicate discovery enumerates the filter dimensions the data tools report (`isFilterDimension`) and the dimensions that separate records (`isRecordDimension`, such as `pep/charv` `MONTH`) by the rules they report them by; a record dimension's notice names the filter defaults its codes were listed under. Live predicate discovery takes `geography_level` (default `us`); an explicit level must permit an unparented wildcard in the dataset/year metadata. Its effective level is echoed and included in the cache identity. For a complete one-code subnational result, suggest checking national publication and, where available, an industry scope. Dictionary lists do not validate publication at a supplied level. `acs-coverage.ts` supplies dataset-specific publication guidance as a possible cause of missing data, never a population diagnosis; fallback datasets require rediscovering their variable codes.
 
-`nonemp` 2002 pairs `NAICS2002` with the standalone `NAICS_TTL` as a record dimension. Omission returns every industry. Preserve the raw string in `record` even when the caller also requests the numeric variable. Adding this pair on adjacent vintages can expand a single default row into every industry. Live industry enumeration for 1997–2007 needs state scope.
+`nonemp` 2002 pairs `NAICS2002` with the standalone `NAICS_TTL` as a record dimension. Omission returns every industry. Preserve the raw string in `record`; a requested `NAICS2002` is a code column, so its cell returns `value: "00"`, matching `record`. A code column (`isCodeColumn`: typed neither `int` nor `float`, typed `string` or in no table, and on ACS not shaped like a table line) returns every cell as text under `value`, leading zeros kept, and ranks nothing. Adding this pair on adjacent vintages can expand a single default row into every industry. Live industry enumeration for 1997–2007 needs state scope.
 
 ### Server identity and instructions
 
@@ -307,7 +307,7 @@ src/
       types.ts                          # Geography types
     variable-cache/
       variable-cache-service.ts         # In-process variables.json cache, attribute columns, universes, dataset resolution, sibling-dataset lookup
-      variable-search.ts                # Code and whole-word variable search, and its ranking rule
+      variable-search.ts                # Code and whole-word variable search with singular/plural folding, its ranking rule, and how text is read as a code (`CODE_CHARACTERS`, `stripAroundCode`, `codeToken`), shared with the data tools' `variables` reading
       types.ts                          # Variable types
   mcp-server/
     tools/acs-coverage.ts               # ACS publication guidance for missing geographies
@@ -320,6 +320,7 @@ src/
     tools/territory-coverage.ts         # Which territory state codes (Island Areas, Puerto Rico) each dataset vintage publishes values for, and the notices built from it
     tools/notice-trailer.ts             # Notice render that escapes quoted caller and upstream text in content[]
     tools/variable-entry.ts             # Per-variable output entry, variable_labels legend, and rendering shared by both data tools
+    tools/share-estimate.ts             # A comparison's share (100 × sort_by ÷ denominator), its proportion or ratio margin of error, and the wording that renders and explains it
     tools/definitions/
       census-list-datasets.tool.ts
       census-list-geographies.tool.ts

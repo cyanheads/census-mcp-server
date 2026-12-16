@@ -28,6 +28,8 @@ MOE(P) = (1 / Y) · √(MOE(X)² − P² · MOE(Y)²)
 
 If the value under the square root is negative, use a plus sign instead, which is the ratio formula below. Multiply P and its MOE by 100 for a percentage.
 
+census_compare_geographies applies this formula and the ratio formula below to a `denominator` share, returning the margin in percentage points: the proportion for lines of one detailed (B or C) table where the denominator's line holds the numerator's, the ratio for every other pair (profile and subject lines included) and wherever the value under the root is negative.
+
 ## Ratio
 
 For a ratio R = X / Y where X is not a subset of Y:

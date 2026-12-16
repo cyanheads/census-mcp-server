@@ -4,12 +4,12 @@ description: "Census Bureau data through the census_* tools: choose the dataset 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.7"
+  version: "1.8"
 ---
 
 ## Scope
 
-The census_* tools read the Census Bureau Data API: the American Community Survey (ACS) 1-year and 5-year families, the Population Estimates Program's 2023 vintage, the 2000, 2010, and 2020 decennial files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo, the land and water area of every geography level. Census microdata (PUMS) and the Island Areas' own files are not served. Of the datasets here, only cbp and geoinfo 2020 and 2022 carry values for the Island Areas (American Samoa, Guam, the Northern Mariana Islands, the U.S. Virgin Islands), and ecnbasic, nonemp, and acs/acs1/spp publish none for Puerto Rico; a call naming such a state comes back empty with a hint naming the datasets that do.
+The census_* tools read the Census Bureau Data API: the American Community Survey (ACS) 1-year and 5-year families, the Population Estimates Program's 2023 and 2025 vintages (an omitted year reads 2025, and a later vintage replaces the earlier figures, so do not trend across vintages), the 2000, 2010, and 2020 decennial files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo, the land and water area of every geography level. Census microdata (PUMS) and the Island Areas' own files are not served. Of the datasets here, only cbp and geoinfo 2020 and 2022 carry values for the Island Areas (American Samoa, Guam, the Northern Mariana Islands, the U.S. Virgin Islands), and ecnbasic, nonemp, and acs/acs1/spp publish none for Puerto Rico; a call naming such a state comes back empty with a hint naming the datasets that do.
 
 Dataset discovery, variable search and lookup, geography resolution, and geography listing need no key. census_query_data and census_compare_geographies read the data API, which needs a CENSUS_API_KEY configured on the server. So does census_list_predicate_values for a dimension it enumerates against the data endpoint; one answered from the dataset dictionary (such as POPGROUP) needs no key, though without one its codes come back unchecked against the rows the dataset publishes, and the notice says so. A key error is fixed in the server's configuration, not by retrying the call.
 
@@ -18,10 +18,10 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 | Identifier | Where it comes from |
 |:-----------|:--------------------|
 | Dataset code and vintage | census_list_datasets. Its available years are the only years the other tools accept. |
-| Variable code | Search census_search_variables with a table ID (B25070, S1701) to get the whole table in code order, then confirm the exact code with census_get_variable in every vintage the query will use. Search matches whole words, so use the Census wording in the vocabulary table below rather than a lay term. To pull every column of one table in a single call, pass its ID (the table ID search returns) as census_query_data's group instead of listing codes; see "A whole table" below. |
+| Variable code | Search census_search_variables with a table ID (B25070, S1701) to get the whole table in code order, then confirm the exact code with census_get_variable in every vintage the query will use. Search matches whole words, singular, plural, and possessive forms alike, so use the Census wording in the vocabulary table below rather than a lay term. Where the notice says keywords match labels alone (pep/charv 2025), a concept word finds nothing: search the year it names, then confirm the code in the year you query. To pull every column of one table in a single call, pass its ID (the table ID search returns) as census_query_data's group instead of listing codes; see "A whole table" below. |
 | FIPS for state, county, county subdivision (town, township), place, tract, ZCTA, metro/micro area, combined statistical area, consolidated city, economic place | census_resolve_geography. |
 | Congressional district (with its congress), state legislative districts, school districts, ZCTA, metro/micro area of a street address | census_resolve_geography on the address. It returns each beside the tract, with state_fips as the parent. |
-| Code for any other level (American Indian area, urban area, a district for a place you have no address in, and the rest) | No name resolver. Enumerate it: see "Levels the resolver cannot name" below. |
+| Code for any other level (American Indian area, urban area, a district for a place you have no address in, and the rest) | No name resolver; its no_match hint gives the level, its parent, and the paging. Enumerate it: see "Levels the resolver cannot name" below. |
 
 ## Gates
 
@@ -36,6 +36,7 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 - ACS margins are 90 percent confidence intervals; the standard error is the margin divided by 1.645.
 - Call two ACS estimates different only when |X1 − X2| > √(MOE1² + MOE2²). Do not treat overlapping or non-overlapping intervals as the test; compute it.
 - In a ranking, run that test on any pair whose order the answer leans on. Two places whose difference fails it are not distinguishable, whatever their ranks.
+- A median, quartile, or quintile upper limit flagged `open_ended` falls in the lowest or highest interval of an open-ended distribution ("2,000,000+"), so its figure stands for that interval, not an exact value, and its margin is null. Geographies tied at a top or bottom code are not ordered among themselves, whatever order the ranking returns them in.
 
 **Change over time.**
 - Consecutive 5-year estimates share four years of data. Compare 5-year periods that do not overlap (2015–2019 with 2020–2024), or 1-year with 1-year.
@@ -55,7 +56,7 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 
 ### Compare nonemployer businesses by industry
 
-For nonemp 1997–2007, call census_list_predicate_values with geography_level "state" and a configured key. Use NAICS1997 through 2001 and NAICS2002 through 2007. National enumeration returns no codes. In 2002, leaving the industry out returns every industry for each geography, including the total. Adding those rows together counts businesses more than once. Copy the string code from record.NAICS2002 into predicates for a comparison, keeping both zeros in `{"NAICS2002":"00"}` for all industries.
+For nonemp 1997–2007, call census_list_predicate_values with geography_level "state" and a configured key. Use NAICS1997 through 2001 and NAICS2002 through 2007. National enumeration returns no codes. In 2002, leaving the industry out returns every industry for each geography, including the total. Adding those rows together counts businesses more than once, as do the per-category rows a filter dimension named in variables returns when no predicate pins it (labelled in record, as a `"*"` predicate does). Copy the string code from record.NAICS2002 into predicates for a comparison, keeping both zeros in `{"NAICS2002":"00"}` for all industries.
 
 ### A small area against its containers
 
@@ -67,10 +68,10 @@ In CT, ME, MA, MI, MN, NH, NJ, NY, PA, RI, VT, and WI, put the state after the n
 
 ### Levels the resolver cannot name
 
-A street address already returns its districts, ZCTA, and metro/micro area from census_resolve_geography; enumerate for any other level, or a district of a place you have no address in.
+A street address already returns its districts, ZCTA, and metro/micro area from census_resolve_geography; enumerate for any other level, or a district of a place you have no address in. The resolver names no district, urban area, or American Indian area: its no_match hint for such a name gives the level, its parent, and the paging below, and for a congressional district written like "WA-07" the direct census_query_data call (the state as parent_fips, the two-digit number as geography_fips; "AK-AL" at-large gets the state's listing).
 
 1. Call census_list_geographies for the dataset and year to get the level's exact name and the parents it requires.
-2. Call census_query_data at that level with geography_fips `"*"`, requesting `GEO_ID`, and supply the parents the level still requires. With `"*"` some levels need fewer parents than a single code does: on the 2020 decennial files county subdivision needs only the state, and the national American Indian area/Alaska Native area/Hawaiian home land level needs none. When following up with a concrete code, replace wildcard parents with the row's concrete parent codes.
+2. Call census_query_data at that level with geography_fips `"*"`, requesting `GEO_ID` with `limit` 500, paged with `offset` until the name appears, and supply the parents the level still requires. With `"*"` some levels need fewer parents than a single code does: on the 2020 decennial files county subdivision needs only the state, and the national American Indian area/Alaska Native area/Hawaiian home land level needs none. When following up with a concrete code, replace wildcard parents with the row's concrete parent codes.
 3. Pick the row by its geography name, then carry its code and the same parents into the real query, or pass its GEOID (geography_geoid) to census_compare_geographies. census_query_data reads GEOIDs for congressional districts, all three school district levels, and both state legislative chambers, a district code with letters included ("0200B", "50A-1").
 
 Towns in the states above are county subdivisions ("Brookline town, Norfolk County, Massachusetts"), not places. To rank every town in a state, call census_compare_geographies at county subdivision within the state; its remainder rows rank last.
@@ -79,7 +80,7 @@ Towns in the states above are county subdivisions ("Brookline town, Norfolk Coun
 
 For counties in a metro, tracts in a city, or ZCTAs in a county, query the parent’s `GEO_ID` in the target dataset and vintage. Keep its variant prefix. Pass a collection such as `pseudo(310M700US42660$0500000)` as `ucgid` to either data tool and omit the standard geography level and parents. Comparison can still narrow the collection with `geographies`. Each estimate describes the entire child geography, even when it only partly overlaps the parent. Adding tract populations can therefore overcount a city’s residents.
 
-On a dec/pl 2000 or 2010 voting district collection, keep geography_geoid for collection filters. To look up the district directly, omit ucgid, set geography_level to "voting district", and pass direct_geography_fips as geography_fips. Take parent_fips from the first two digits of direct_geography_geoid and county_fips from the next three. In 2010 the Agawam precinct with collection code `002744` takes `2744` under state `25` and county `013`. Other codes keep leading zeros. If the mapping is missing, request fewer variables or list the county with geography_fips `"*"` and match by `GEO_ID`. If the listing also lacks a district code, keep the collection row. Never substitute a zero code for a missing value.
+On a dec/pl 2000 or 2010 voting district collection, keep geography_geoid for collection filters. To look up the district directly, omit ucgid, set geography_level to "voting district", and pass direct_geography_fips as geography_fips. Take parent_fips from the first two digits of direct_geography_geoid and county_fips from the next three. In 2010 the Agawam precinct with collection code `002744` takes `2744` under state `25` and county `013`. Other codes keep leading zeros. If the mapping is missing because the column limit left it no room, the notice says how many variables leave room (48); otherwise, or instead, list the county with geography_fips `"*"` and match by `GEO_ID`. If the listing also lacks a district code, keep the collection row. Never substitute a zero code for a missing value.
 
 If Census rejects a literal code such as `JV/W`, use census_compare_geographies without ucgid. It fetches the county and matches the direct GEOID locally. For Twiggs County in 2010, pass `{"dataset":"dec/pl","year":2010,"variables":["P001001"],"geography_level":"voting district","within":"13","within_county":"289","geographies":["13289JV/W"]}`.
 
@@ -93,10 +94,11 @@ When the answer needs every line of one table (sex by age B01001, a full DP05 pr
 
 ### Derived measures
 
-When the answer is a share the Census does not publish, sum the table's lines yourself:
-- Use the table's own total as the denominator, minus any "Not computed" line.
-- Before summing lines, check whether a profile (DP) or subject (S) table already publishes the share. A published percentage carries a better margin than one you derive.
-- Margins for sums, shares, ratios, and percent change: [references/derived-estimates.md](references/derived-estimates.md).
+When the answer is a share the Census does not publish:
+- Before deriving one, check whether a profile (DP) or subject (S) table already publishes it. A published percentage carries a better margin than one you derive.
+- To rank geographies on it, set `denominator` on census_compare_geographies beside `sort_by` (B28002_013E over B28002_001E for households with no internet access), using the table's own total as the denominator. Each row carries `share.percent` and its margin `share.moe` in percentage points.
+- The tool does not take a "Not computed" line out of the denominator: its notice names the line, and each share is out of a total that counts it.
+- census_query_data returns no share. For one geography, divide or sum the estimates yourself. Margins for sums, shares, ratios, and percent change: [references/derived-estimates.md](references/derived-estimates.md).
 
 ### Vocabulary
 
@@ -109,6 +111,7 @@ Codes confirmed in the 2024 vintage; confirm each with census_get_variable in an
 | Owner cost burden | "Selected monthly owner costs as a percentage of household income", B25091 (acs/acs5): with a mortgage _008E–_011E, without _019E–_022E at 30.0 percent or more; _012E and _023E are "Not computed" |
 | Poverty rate | S1701_C03_001E (acs/acs5/subject) |
 | Median household income | B19013_001E (acs/acs5) |
+| Median home value | "Median value (dollars)", B25077_001E (acs/acs5); "home" is not in its label |
 | Unemployment rate | S2301_C04_001E (acs/acs5/subject) |
 | Uninsured rate | S2701_C05_001E, "Percent Uninsured" (acs/acs5/subject) |
 | Bachelor's degree or higher, age 25+ | S1501_C02_015E (acs/acs5/subject); full detail in B15003 (acs/acs5) |

@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-09 13:03:27
+Generated on: 2026-12-16 22:19:01
 
 ```text
 census-mcp-server/
@@ -32,6 +32,7 @@ census-mcp-server/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
 │   ├── 0.8.x/
+│   ├── 0.9.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -174,6 +175,7 @@ census-mcp-server/
 │   │       ├── notice-trailer.ts
 │   │       ├── query-predicate-schema.ts
 │   │       ├── remainder-rows.ts
+│   │       ├── share-estimate.ts
 │   │       ├── territory-coverage.ts
 │   │       ├── ucgid-scope.ts
 │   │       └── variable-entry.ts
@@ -228,6 +230,7 @@ census-mcp-server/
 │   │   ├── notice-trailer.test.ts
 │   │   ├── query-predicate-schema.test.ts
 │   │   ├── remainder-rows.test.ts
+│   │   ├── share-estimate.test.ts
 │   │   ├── territory-coverage.test.ts
 │   │   ├── tool-input-contract.test.ts
 │   │   └── variable-entry.test.ts
@@ -255,6 +258,7 @@ census-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

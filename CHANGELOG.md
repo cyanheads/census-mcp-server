@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-16 · ⚠️ Breaking
+
+census_compare_geographies ranks on a share of two variables with its margin of error, code columns such as STATE and AGE return as strings with their leading zeros, open-ended ACS medians are flagged without their margin, and pep/charv 2025 joins the catalog as the default vintage.
+
 ## [0.8.5](changelog/0.8.x/0.8.5.md) — 2026-12-12
 
 County subdivision lookups now recognize names that end in a postal code.

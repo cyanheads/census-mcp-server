@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { readVariableItems } from '@/services/census-api/census-api-service.js';
 import {
   getVariableCacheService,
   latestYearOf,
@@ -27,7 +28,7 @@ export const censusGetVariable = tool('census_get_variable', {
     variables: z
       .array(z.string())
       .describe(
-        'One or more variable codes to look up (e.g., ["B19013_001E", "B19013_001M"]). Codes are trimmed and matched regardless of case, and the response echoes the dataset\'s own spelling — uppercase everywhere except the comparison profiles\' significance columns (e.g., CP03_2024to2019_062SS).',
+        'One or more variable codes to look up (e.g., ["B19013_001E", "B19013_001M"]). An entry can hold several codes separated by commas, semicolons, or spaces, and punctuation around a code is dropped, as in census_query_data: "B19013_001E, B19013_001M" is two codes and "B19013_001E." is one. Codes are looked up in input order, repeats kept, and a blank entry is ignored. Codes are matched regardless of case, and the response echoes the dataset\'s own spelling — uppercase everywhere except the comparison profiles\' significance columns (e.g., CP03_2024to2019_062SS).',
       ),
     dataset: z
       .string()
@@ -113,7 +114,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .string()
       .optional()
       .describe(
-        "Reports an empty input list, or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
+        "Reports an input list holding no code (empty, or blank entries alone), or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
       ),
   },
 
@@ -165,8 +166,12 @@ export const censusGetVariable = tool('census_get_variable', {
     const dataset = resolveDataset(input.dataset, 'acs/acs5');
     const year = input.year ?? latestYearOf(dataset);
 
-    // Case is resolved against the dataset's own spellings by the variable cache.
-    const codes = input.variables.map((code) => code.trim());
+    // Each entry read as the data tools read it, every code kept in its place, repeats included; case
+    // is resolved against the dataset's own spellings by the variable cache. Text that names no
+    // column is looked up as read, so it comes back missing where it stood.
+    const codes = readVariableItems(input.variables).map((item) =>
+      item.kind === 'code' ? item.code : item.kind === 'group' ? `group(${item.table})` : item.text,
+    );
 
     ctx.log.info('Getting Census variable metadata', { variables: codes, dataset, year });
 

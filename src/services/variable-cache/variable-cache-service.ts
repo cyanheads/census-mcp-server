@@ -29,12 +29,14 @@ import type {
   CensusVariable,
   PredicateCheck,
   RawGroupsJson,
+  RawVariableEntry,
   RawVariableRecord,
   RawVariablesJson,
   RecordDimension,
   UnsetPredicate,
 } from './types.js';
 import {
+  CODE_CHARACTERS,
   codeToken,
   isPuertoRicoTable,
   isSharedAcrossTables,
@@ -53,12 +55,13 @@ const CENSUS_API_BASE = 'https://api.census.gov/data';
  *
  * The list is what a query here can answer with, which is narrower than what the Census API
  * hosts, for three separate reasons. A vintage can be absent upstream: `pep/charv` publishes the
- * 2023 vintage alone, and its 2020 through 2022 numbers are values of that vintage's own `YEAR`
- * dimension, so `variables.json` 404s for those paths. It can exist upstream and reject the
- * `NAME` column every query here requests, which is `cbp` before 2012 and `nonemp` 2008 through
- * 2011. Or upstream can fail on it: `acs/acs1/spp` answers HTTP 500 to `POPGROUP_LABEL` on 2008
- * and to every `us` query on 2010. `yearNotAvailable` therefore says a year cannot be queried
- * rather than that the dataset does not publish it, which would be false for the last two kinds.
+ * 2023 and 2025 vintages alone, and 2020 through 2022 and 2024 are estimate years inside them —
+ * values of their own `YEAR` dimension — so `variables.json` 404s for those paths. It can exist
+ * upstream and reject the `NAME` column every query here requests, which is `cbp` before 2012 and
+ * `nonemp` 2008 through 2011. Or upstream can fail on it: `acs/acs1/spp` answers HTTP 500 to
+ * `POPGROUP_LABEL` on 2008 and to every `us` query on 2010. `yearNotAvailable` therefore says a
+ * year cannot be queried rather than that the dataset does not publish it, which would be false
+ * for the last two kinds.
  *
  * A vintage the Census publishes that is missing here is refused before the network, so the
  * lists are checked against `api.census.gov/data/<year>.json` — the per-vintage catalog — rather
@@ -94,7 +97,7 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
   'acs/acs1/spp': [
     2009, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2021, 2022, 2023, 2024, 2025,
   ],
-  'pep/charv': [2023],
+  'pep/charv': [2023, 2025],
   'dec/pl': [2000, 2010, 2020],
   'dec/dhc': [2020],
   'dec/dp': [2020],
@@ -204,6 +207,37 @@ export function isAcsDataset(dataset: string): boolean {
  */
 function publishesMarginsOfError(dataset: string): boolean {
   return isAcsDataset(dataset) && !dataset.endsWith('/cprofile');
+}
+
+/**
+ * An ACS table line: a table ID, then its segments and line number, then the suffix —
+ * `B25035_001E`, `DP02PR_0015PE`, `S0101_C01_001E`, `CP03_2024to2019_062SS`.
+ */
+const ACS_TABLE_LINE = /^[A-Z]+\d+[A-Z]*(?:_[A-Z]*\d+(?:to\d+)?)+[A-Z]*$/;
+
+/**
+ * True for a column of codes rather than measures, judged from its raw variables.json entry: a
+ * geography code (`STATE`, `COUNTY`), a category code (`pep/charv` `AGE`, `cbp` `NAICS2017` and
+ * `EMPSZES`, `acs/acs1/spp` `POPGROUP`), or an identifier or label (`GEO_ID`, `geoinfo` `STATENS`,
+ * `NAME`). Read as a number, a code loses its leading zeros — `AGE` "0100" (age 1) becomes 100,
+ * which matches nothing when passed back as a predicate — so the data tools keep it as text.
+ *
+ * The declared type alone cannot decide it: the ACS median-year lines (`B25035_001E`) are typed
+ * `string` and hold years, and the geography columns publish no type at all. A column is a code
+ * when it is typed neither `int` nor `float`, is typed `string` or sits in no table (`group`
+ * "N/A"), and on ACS is not shaped like a table line. That last test reads the code rather than
+ * the table, since `POPGROUP` sits in table `S0201` and holds codes. A column with no type in a
+ * table (`dec/pl` 2010 `P001001`, the total population) stays a measure.
+ */
+export function isCodeColumn(
+  code: string,
+  entry: Pick<RawVariableEntry, 'group' | 'predicateType'>,
+  dataset: string,
+): boolean {
+  const type = entry.predicateType;
+  if (type === 'int' || type === 'float') return false;
+  if (type !== 'string' && entry.group !== 'N/A') return false;
+  return !(isAcsDataset(dataset) && ACS_TABLE_LINE.test(code));
 }
 
 /**
@@ -456,9 +490,11 @@ function publishedSpelling(code: string): string {
 
 /**
  * The datasets to probe for a code missing from `dataset`, in order: the requested dataset left
- * out, only those listed for `year`, and the requested survey's own datasets first.
+ * out, only those listed for `year`, and the requested survey's own datasets first. Text holding a
+ * character no column or table ID holds (`CODE_CHARACTERS`) has none, since no dataset publishes it.
  */
 function siblingCandidates(code: string, dataset: string, year: number): string[] {
+  if (!CODE_CHARACTERS.test(code)) return [];
   const row = SIBLING_CANDIDATES.find(
     ([prefix]) => code.startsWith(prefix) && /\d/.test(code.charAt(prefix.length)),
   );
@@ -523,8 +559,132 @@ export function flagColumnsFor(
 }
 
 /**
- * The wildcarded dimensions to label, each with its own `_LABEL`/`_DESC` column when the dataset
- * publishes one. A dimension that is already a record column is labelled that way and skipped.
+ * The columns a share of `numerator` over `denominator` reads (`QueryColumns.shareColumns`): the
+ * denominator, then each part's margin of error where the dataset publishes one (ACS, the comparison
+ * profiles excepted), then each part's flag column (cbp, ecnbasic, nonemp). A margin derives the
+ * share's own, and a flag is what tells a withheld part, which holds `0`, from a real zero.
+ */
+export function shareColumnsFor(
+  numerator: string,
+  denominator: string,
+  metadata: ReadonlyMap<string, CensusVariable>,
+): string[] {
+  const parts = [numerator, denominator].map((code) => metadata.get(code));
+  return [
+    ...new Set([
+      denominator,
+      ...parts.flatMap((part) => (part?.moeCode ? [part.moeCode] : [])),
+      ...parts.flatMap((part) => (part?.flagAttribute ? [part.flagAttribute] : [])),
+    ]),
+  ];
+}
+
+/**
+ * How a share's numerator sits under its denominator in variables.json
+ * (`VariableCacheService.relateShareParts`).
+ */
+export interface ShareRelation {
+  /**
+   * True when both codes are lines of one ACS detailed table (`B` or `C`) and the denominator's line
+   * is the numerator's or an ancestor of it in the label path, so the numerator counts part of what
+   * the denominator counts and the share takes the Census proportion margin. A profile or subject
+   * table's label path lays out the table rather than nesting its lines, so its codes never nest.
+   */
+  nested: boolean;
+  /** The lines labelled "Not computed" under the denominator's line in its detailed table. */
+  notComputed: string[];
+}
+
+/** An ACS detailed table ID: `B` or `C`, then its digits (`B28002`, `C16002`, `B17001A`). */
+const DETAILED_TABLE = /^[BC]\d/;
+
+/** A label's path of segments, each without the colon a vintage may end it with. */
+function labelPath(label: string): string[] {
+  return label.split('!!').map((segment) => {
+    const trimmed = segment.trim();
+    return (trimmed.endsWith(':') ? trimmed.slice(0, -1) : trimmed).trim();
+  });
+}
+
+/** True when `path` sits strictly under `ancestor`. */
+function isUnder(path: readonly string[], ancestor: readonly string[]): boolean {
+  return path.length > ancestor.length && ancestor.every((segment, i) => segment === path[i]);
+}
+
+/**
+ * A statistic the ACS interpolates within a distribution of intervals, so it can land in an
+ * open-ended one: a median, a quartile, or a quintile upper limit. A quintile mean (`B19081`) or
+ * share of aggregate income (`B19082`) is computed from the amounts themselves and cannot.
+ */
+const INTERVAL_STATISTIC = /\b(?:medians?|quartiles?|quintile upper limits?)\b/i;
+
+/**
+ * A label segment that makes its cell a percent: a percent column ("Percent", "Percent Male",
+ * "Percent households receiving food stamps/SNAP", a profile's `…PE` column) or a row of allocation
+ * or imputation rates ("PERCENT ALLOCATED", "PERCENT IMPUTED"). On a median row such a cell is
+ * "(X)" or a rate. The housing tables' percent columns are the exception (`HOUSING_UNITS`).
+ */
+const PERCENT_SEGMENT = /^percent\b/i;
+
+/**
+ * The percent columns of the housing tables (`S2503`, `S2506`, `S2507`) — "Percent owner-occupied
+ * housing units" and the like — repeat the median on a median row, and their annotation cells mark
+ * open intervals ("4,000+").
+ */
+const HOUSING_UNITS = /\bhousing units\b/i;
+
+/**
+ * Map each requested ACS estimate that can stand for an open-ended interval to its annotation
+ * column (`QueryColumns.annotationColumns`), which writes the interval ("2,000,000+", "2,500-",
+ * "1939-"). A code qualifies when its label names an `INTERVAL_STATISTIC`, or, on a detailed (`B` or
+ * `C`) table, when its concept does: `B19080_005E` is labelled "Lower Limit of Top 5 Percent" in
+ * "Household Income Quintile Upper Limits". A profile or subject table's concept spans its count
+ * columns — `S1903`'s "Median Income…" covers `S1903_C01`, household counts — so it qualifies none.
+ *
+ * A code still does not qualify when its cell is a percent (`PERCENT_SEGMENT`) outside the housing
+ * tables' percent columns, or is a median of coefficients of variation (`S9801`), taken over tract
+ * values rather than interpolated in intervals. Their annotation cells hold "(X)" or nothing
+ * (api.census.gov, acs/acs5 2024, every ZCTA): annotating them would only spend the request's column
+ * budget. A code with no published annotation column (`annotationAttribute`) is left out.
+ */
+export function annotationColumnsFor(
+  codes: readonly string[],
+  metadata: ReadonlyMap<string, CensusVariable>,
+): Record<string, string> {
+  return Object.fromEntries(
+    codes.flatMap((code) => {
+      const variable = metadata.get(code);
+      const column = variable?.annotationAttribute;
+      if (!variable || !column) return [];
+      const named =
+        INTERVAL_STATISTIC.test(variable.label) ||
+        (DETAILED_TABLE.test(variable.group ?? '') &&
+          INTERVAL_STATISTIC.test(variable.concept ?? ''));
+      const percent = variable.label
+        .split('!!')
+        .some((segment) => PERCENT_SEGMENT.test(segment.trim()) && !HOUSING_UNITS.test(segment));
+      const ofVariation = /\bcoefficients? of variation\b/i.test(variable.label);
+      return named && !percent && !ofVariation ? [[code, column]] : [];
+    }),
+  );
+}
+
+/**
+ * The requested columns that hold codes (`isCodeColumn`), read as the text the dataset writes. A
+ * code with no variables.json entry (`B19013_001EA`) is not among them and is read per cell.
+ */
+export function codeColumnsFor(
+  codes: readonly string[],
+  metadata: ReadonlyMap<string, CensusVariable>,
+): string[] {
+  return codes.filter((code) => metadata.get(code)?.codeColumn);
+}
+
+/**
+ * The dimensions a query breaks down by category to label — a `"*"` or listed predicate, or a
+ * filter dimension named in get= without one (`splitUnsetDimensions`) — each with its own
+ * `_LABEL`/`_DESC` column when the dataset publishes one. A dimension that is already a record
+ * column is labelled that way and skipped.
  */
 export function wildcardColumnsFor(
   wildcards: readonly string[],
@@ -579,8 +739,11 @@ function splittingRecordColumns(
  * a record the query never asked for. The values observed in the response are what a caller pins
  * the record with.
  *
- * Wildcard and listed predicates can split rows as requested. Only the other record dimensions
- * are presented as choices the caller still needs to make.
+ * A breakdown splits rows as requested: a `"*"` predicate (`wildcards`), or a filter dimension the
+ * query named in variables without a predicate (`requested`, from `splitUnsetDimensions`), each
+ * worded by what asked for it, and so do listed predicates. Two breakdowns or more give one row per
+ * published combination of their categories, named in column order as the rows are sorted. Only
+ * the other record dimensions are presented as choices the caller still needs to make.
  *
  * Rows nothing in the response separates are pinned by a filter dimension when the dataset declares
  * one. One that declares none (`filterDimensions` empty) has no predicate to pick a record by, and
@@ -595,26 +758,33 @@ export function describeRecordRows(
   wildcards: readonly string[],
   filterDimensions: readonly string[],
   listedPredicates: readonly string[] = [],
+  requested: readonly string[] = [],
 ): string {
   const rows = rowsPerGeography.toLocaleString('en-US');
-  const breakdowns = Object.entries(observed).filter(([code]) => wildcards.includes(code));
+  const brokenDown = (code: string) => wildcards.includes(code) || requested.includes(code);
+  const breakdowns = Object.entries(observed)
+    .filter(([code]) => brokenDown(code))
+    .sort(([a], [b]) => a.localeCompare(b));
   const listed = Object.entries(observed).filter(([code]) => listedPredicates.includes(code));
   const splitting = splittingRecordColumns(
     Object.fromEntries(
       Object.entries(observed).filter(
-        ([code]) => !wildcards.includes(code) && !listedPredicates.includes(code),
+        ([code]) => !brokenDown(code) && !listedPredicates.includes(code),
       ),
     ),
   );
-  const wildcardNotice =
-    breakdowns.length > 0
-      ? `Each geography came back on ${rows} rows: ${breakdowns
-          .map(
-            ([code, values]) =>
-              `one row per category of ${code}, because predicates set it to "*" — the record field on each row names its category, taking ${quoteValues(values)}`,
-          )
-          .join('; ')}.`
-      : undefined;
+  const cause = (code: string) =>
+    requested.includes(code) ? 'variables named it' : 'predicates set it to "*"';
+  const [first] = breakdowns;
+  const inVariables = breakdowns.find(([code]) => requested.includes(code));
+  const pin = inVariables
+    ? ` Set ${inVariables[0]} in predicates to keep one category, e.g. {"${inVariables[0]}": "${inVariables[1][0]?.code ?? ''}"}.`
+    : '';
+  const wildcardNotice = !first
+    ? undefined
+    : breakdowns.length === 1
+      ? `Each geography came back on ${rows} rows: one row per category of ${first[0]}, because ${cause(first[0])} — the record field on each row names its category, taking ${quoteValues(first[1])}.${pin}`
+      : `Each geography came back on ${rows} rows, one per published combination of ${listCodes(breakdowns.map(([code]) => code))}, and the record field on each row names its categories: ${breakdowns.map(([code, values]) => `${code}, because ${cause(code)}, taking ${quoteValues(values)}`).join('; ')}.${pin}`;
   const listNotice =
     listed.length > 0
       ? `The query returns the published combinations for the listed predicates. The record field names the codes returned for ${listed.map(([code, values]) => `${code}: ${quoteValues(values)}`).join('; ')}.`
@@ -642,11 +812,15 @@ export function describeRecordRows(
  * observed in the response are what the caller pins it to. The row count is the diagnosis, which
  * the paired message states, so the hint carries only the pin and the values to pick from. Rows
  * nothing separates on a dataset that declares no filter dimension differ only in `GEO_ID`, as
- * `describeRecordRows` words for one geography.
+ * `describeRecordRows` words for one geography. A splitting dimension the comparison named in
+ * variables without a predicate (`requested`) is what broke each geography down, so the hint also
+ * offers dropping it, which ranks under the default the Census API applies to it, and an example
+ * that names it pins its first category, as `describeRecordRows` does.
  */
 export function describeAmbiguousRows(
   observed: Record<string, Array<{ code: string; label: string }>>,
   filterDimensions: readonly string[],
+  requested: readonly string[] = [],
 ): string {
   const splitting = splittingRecordColumns(observed);
   if (!splitting) {
@@ -657,7 +831,21 @@ export function describeAmbiguousRows(
   const named = splitting.entries
     .map(([code, values]) => `${code} took ${quoteValues(values)}`)
     .join('; ');
-  return `Add the record you want to predicates, e.g. ${splitting.example} — ${named} in this response. census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.`;
+  const inVariables = splitting.entries
+    .map(([code]) => code)
+    .filter((code) => requested.includes(code));
+  const one = inVariables.length === 1;
+  const drop =
+    inVariables.length > 0
+      ? ` Naming ${listCodes(inVariables)} in variables is what returned one row per category; drop ${one ? 'it' : 'them'} from variables to rank under the ${one ? 'default' : 'defaults'} the Census API applies instead.`
+      : '';
+  // A dimension named in variables is pinned to its first category, as describeRecordRows pins it.
+  const [first] = splitting.entries;
+  const example =
+    first && requested.includes(first[0])
+      ? `{"${first[0]}": "${first[1][0]?.code ?? ''}"}`
+      : splitting.example;
+  return `Add the record you want to predicates, e.g. ${example} — ${named} in this response.${drop} census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.`;
 }
 
 /**
@@ -699,24 +887,39 @@ export function describeUnsetPredicates(
   return `${dataset} (${year}) filters on dimensions this query left unset: ${named}. The Census API applied its own default to each rather than rejecting the query.${echo}${control}; census_list_predicate_values enumerates the codes each one accepts.`;
 }
 
-function pepEstimateYearDefault(dataset: string, year: number): '2020' | undefined {
-  return dataset === 'pep/charv' && year === 2023 ? '2020' : undefined;
-}
+/**
+ * The `pep/charv` vintages measured to answer an unset `YEAR` with estimate year 2020, on both
+ * the April 1 base row and the July 1 row (api.census.gov: 2023 and 2025, 2026-12-16). A vintage
+ * added to the registry stays out until it is measured, so its default is reported as unknown.
+ */
+const PEP_YEAR_2020_VINTAGES: ReadonlySet<number> = new Set([2023, 2025]);
 
-/** Selecting YEAR in get= enumerates estimates, so it must be excluded from default notices. */
-export function appliedDefaultDimensions(
-  unset: UnsetPredicate[],
-  dataset: string,
-  year: number,
-  columns: readonly string[],
-): UnsetPredicate[] {
-  return pepEstimateYearDefault(dataset, year) && columns.includes('YEAR')
-    ? unset.filter((predicate) => predicate.code !== 'YEAR')
-    : unset;
+function pepEstimateYearDefault(dataset: string, year: number): '2020' | undefined {
+  return dataset === 'pep/charv' && PEP_YEAR_2020_VINTAGES.has(year) ? '2020' : undefined;
 }
 
 /**
- * Defaults known for this request without an upstream label. The 2023 pep/charv vintage applies
+ * Split the filter dimensions a query left out of predicates by whether `columns`, the codes it
+ * sends in get=, names one. The Census API applies its default to a dimension get= leaves out. One
+ * whose bare code get= names gets no default: the API answers once per category of it, as a `"*"`
+ * predicate does (cbp `EMPSZES` returns a row per size class, pep/charv `YEAR` a row per estimate
+ * year), so it is a breakdown the caller asked for, labelled in `record` rather than reported in
+ * `applied_filters`. A dimension's label column alone (`EMPSZES_LABEL`) enumerates nothing, so the
+ * dimension stays defaulted.
+ */
+export function splitUnsetDimensions(
+  unset: readonly UnsetPredicate[],
+  columns: readonly string[],
+): { defaulted: UnsetPredicate[]; requested: string[] } {
+  const named = new Set(columns);
+  return {
+    defaulted: unset.filter((dimension) => !named.has(dimension.code)),
+    requested: unset.flatMap((dimension) => (named.has(dimension.code) ? [dimension.code] : [])),
+  };
+}
+
+/**
+ * Defaults known for this request without an upstream label. Both pep/charv vintages apply
  * YEAR=2020 only when YEAR is absent from both the predicate map and the selected columns.
  */
 export function knownAppliedFilterDefaults(
@@ -796,7 +999,9 @@ const EMPTYING_DEFAULTS: ReadonlyMap<string, RegExp> = new Map([
  * `POPGROUP` with one group — see `EMPTYING_DEFAULTS`); a two-digit NAICS code inside a sector the
  * business datasets publish only as a range (`48` for `48-49`); and a supplied value that does not
  * exist (an unknown `NAICS2017` value is a `204`, not a `400`) or is unpublished at the level or
- * beside the other predicates' values. `predicates` is the normalized map
+ * beside the other predicates' values. `unset` holds only the dimensions the API defaulted
+ * (`splitUnsetDimensions`): one the query named in variables took every category rather than a
+ * default, so setting it is no remedy. `predicates` is the normalized map
  * the query sent, read for its values as well as its keys. The sibling tables lead, since the
  * value is usually valid there. Returns `''` when none applies, so the caller falls back to its
  * own dataset-aware hint.
@@ -994,6 +1199,8 @@ interface CacheEntry {
   attributeNames: Set<string>;
   /** Attribute columns already resolved from the per-variable endpoint. */
   attributes: Map<string, CensusVariable>;
+  /** No variable carries a concept of its own, so a keyword search matches labels alone. */
+  conceptless: boolean;
   fetchedAt: number;
   /**
    * The dataset's spelling of each column name that is not all uppercase, keyed by its uppercase
@@ -1021,13 +1228,14 @@ function missingVariablesError(
 ) {
   const search = 'census_search_variables to find valid codes for this dataset and year.';
   // One probe runs per table, so a code whose table a probe placed in a sibling is pointed
-  // there too — never back at the dataset that cannot hold it.
+  // there too — never back at the dataset that cannot hold it. Text no column holds is in no
+  // table, so it keeps the search hint.
   const tableHolders = new Map([...holders].map(([code, sibling]) => [tableOfCode(code), sibling]));
   const sameTable = new Map<string, string[]>();
   const unplaced: string[] = [];
   for (const code of missing) {
     if (holders.has(code)) continue;
-    const sibling = tableHolders.get(tableOfCode(code));
+    const sibling = CODE_CHARACTERS.test(code) ? tableHolders.get(tableOfCode(code)) : undefined;
     if (sibling === undefined) {
       unplaced.push(code);
     } else {
@@ -1093,6 +1301,37 @@ export type CodeMiss =
   | { kind: 'sibling'; code: string; sibling: string }
   | { kind: 'absent'; code: string };
 
+/**
+ * A dictionary that gives no variable a concept of its own, so a keyword search over it matches
+ * labels alone, with the nearest vintage of the dataset measured to give its variables concepts
+ * (`CONCEPT_VINTAGES`) when one is recorded.
+ */
+export interface LabelsOnly {
+  conceptYear?: number;
+}
+
+/**
+ * Vintages measured to give variables a concept of their own (api.census.gov, 2026-12-16), for
+ * each dataset with a listed vintage measured to give none. `pep/charv` 2025 publishes no concept
+ * at all, while `ecnbasic` 2012 and `nonemp` 2012, 2013, 2016, 2020, and 2023 publish concepts
+ * only on columns shared across tables, whose joined concept describes none of them and is dropped
+ * (`isSharedAcrossTables`). Only vintages whose dictionary was read are listed, so one named here
+ * is known to carry concepts; a dictionary found to carry none at runtime with no year listed here
+ * still says that keywords match labels alone, without naming a vintage.
+ */
+export const CONCEPT_VINTAGES: Readonly<Record<string, readonly number[]>> = {
+  'pep/charv': [2023],
+  ecnbasic: [2017, 2022],
+  nonemp: [1997, 2002, 2007, 2024],
+};
+
+/** The vintage of `dataset` nearest `year` that `CONCEPT_VINTAGES` lists, the later on a tie. */
+function nearestConceptVintage(dataset: string, year: number): number | undefined {
+  return (CONCEPT_VINTAGES[dataset] ?? [])
+    .filter((listed) => listed !== year)
+    .sort((a, b) => Math.abs(a - year) - Math.abs(b - year) || b - a)[0];
+}
+
 export class VariableCacheService {
   private readonly cache = new Map<string, CacheEntry>();
 
@@ -1115,16 +1354,25 @@ export class VariableCacheService {
    * explains keeps those results, or is `absent` when there were none. Only this path sends a
    * request past variables.json, and a lookup that fails counts as no sibling rather than failing
    * the search.
+   *
+   * On a dictionary that gives no variable a concept of its own, every result carries `labelsOnly`,
+   * matched or not, read off the cached dictionary at no request.
    */
   async searchVariables(
     params: { query: string; dataset: string; year: number; limit: number; offset?: number },
     ctx: Context,
-  ): Promise<VariableSearchResult & { codeMiss?: CodeMiss }> {
+  ): Promise<VariableSearchResult & { codeMiss?: CodeMiss; labelsOnly?: LabelsOnly }> {
     const { dataset, year } = params;
     const entry = await this.getEntry(dataset, year, ctx);
     const token = codeToken(params.query);
     const code = token === undefined ? undefined : spellingIn(entry, token);
-    const result = rankVariables(entry.variables, params.query, params.limit, code, params.offset);
+    const conceptYear = entry.conceptless ? nearestConceptVintage(dataset, year) : undefined;
+    const result = {
+      ...rankVariables(entry.variables, params.query, params.limit, code, params.offset),
+      ...(entry.conceptless && {
+        labelsOnly: conceptYear === undefined ? {} : { conceptYear },
+      }),
+    };
     const unmatched = result.totalMatches === 0 || result.matchedTermCount < result.termCount;
     if (!unmatched || code === undefined || !looksLikeCode(code)) return result;
 
@@ -1328,6 +1576,7 @@ export class VariableCacheService {
   /**
    * Get metadata for specific variable codes, in the order given, with each one's table universe.
    * Report missing codes alongside the found variables, naming a sibling only on confirmation.
+   * Text holding a character no column holds is missing with no sibling lookup sent for it.
    * A wholly unknown batch, or any miss with partial lookup disabled, fails before enrichment.
    *
    * A code variables.json lists only inside an entry's `attributes` is resolved from the
@@ -1465,6 +1714,41 @@ export class VariableCacheService {
     return variables.get(code);
   }
 
+  /**
+   * How `numerator` sits under `denominator` (`ShareRelation`), judged from the label paths
+   * variables.json gives the lines of the denominator's table. A code the dataset does not list
+   * nests nothing. Reads the cached variables.json, so it sends no request once the comparison has
+   * loaded it.
+   */
+  async relateShareParts(
+    numerator: string,
+    denominator: string,
+    dataset: string,
+    year: number,
+    ctx: Context,
+  ): Promise<ShareRelation> {
+    const entry = await this.getEntry(dataset, year, ctx);
+    const total = entry.variables.get(denominator);
+    const table = total?.group;
+    if (!total || !table || !isAcsDataset(dataset) || !DETAILED_TABLE.test(table)) {
+      return { nested: false, notComputed: [] };
+    }
+    const totalPath = labelPath(total.label);
+    const lineUnder = (variable: CensusVariable | undefined): variable is CensusVariable =>
+      variable?.group === table && isUnder(labelPath(variable.label), totalPath);
+    const part = entry.variables.get(numerator);
+    const notComputed = (tablesOf(entry).get(table.toUpperCase())?.members ?? [])
+      .filter((code) => {
+        const line = entry.variables.get(code);
+        return lineUnder(line) && labelPath(line.label).at(-1)?.toLowerCase() === 'not computed';
+      })
+      .sort();
+    return {
+      nested: part?.group === table && (numerator === denominator || lineUnder(part)),
+      notComputed,
+    };
+  }
+
   /** The dataset's filter dimensions — every variable it marks required that changes the answer. */
   async getFilterDimensions(
     dataset: string,
@@ -1511,13 +1795,23 @@ export class VariableCacheService {
    * check probes one measure per table of the dataset's smallest family instead: each family
    * splits the same groups, so the one with the fewest tables is the cheapest complete union, at
    * one request per table per cache refresh.
+   *
+   * Some dictionaries file every column under `group: "N/A"` — `pep/charv` 2025, and `nonemp` 1997
+   * through 2007 — so no table holds a measure to read coverage from. There the probe is the first
+   * int column filed under no table (`POP`, `NESTAB`), which reads the same data file. A dataset
+   * with a measure in any table never falls back to one, and one with no int column at all gets no
+   * probe, which leaves the value map unchecked rather than checked against a guess.
    */
   async findPublicationProbes(dataset: string, year: number, ctx: Context): Promise<string[]> {
     const variables = await this.getVariables(dataset, year, ctx);
     const tables = new Map<string, string[]>();
+    const untabled: string[] = [];
     for (const v of variables.values()) {
-      // Geography and metadata columns carry `group: "N/A"` and measure nothing.
-      if (v.required || v.predicateType !== 'int' || !v.group || v.group === 'N/A') continue;
+      if (v.required || v.predicateType !== 'int') continue;
+      if (!v.group || v.group === 'N/A') {
+        untabled.push(v.code);
+        continue;
+      }
       const members = tables.get(v.group) ?? [];
       members.push(v.code);
       tables.set(v.group, members);
@@ -1526,7 +1820,7 @@ export class VariableCacheService {
     const [coarsest] = [...tables.keys()].sort(
       (a, b) => (tables.get(a)?.length ?? 0) - (tables.get(b)?.length ?? 0) || a.localeCompare(b),
     );
-    if (coarsest === undefined) return [];
+    if (coarsest === undefined) return untabled.sort().slice(0, 1);
 
     const families = POPGROUP_TABLE_FAMILIES[dataset] ?? [];
     if (!families.some((family) => family.includes(coarsest))) return firstMeasureOf(coarsest);
@@ -1836,6 +2130,8 @@ export class VariableCacheService {
       if (entry.required != null) variable.required = true;
       if (entry.values?.item) variable.values = entry.values.item;
       if (entry.group) variable.group = entry.group;
+      // From the raw entry: `predicateType` above reads a missing type as `string`.
+      if (isCodeColumn(code, entry, dataset)) variable.codeColumn = true;
 
       // `attributes` is a comma-separated list mixing flag columns with the label column
       // (e.g. "NAICS2017_F,NAICS2017_LABEL,NAICS2017_F").
@@ -1856,6 +2152,13 @@ export class VariableCacheService {
           (variable.required === true && name === `${code}_TTL`),
       );
       if (labelAttribute) variable.labelAttribute = labelAttribute;
+
+      // Every ACS dataset lists an estimate's annotation column beside it, from acs/acs1 2005 on; a
+      // column it does not list is a 400 when requested, so only a listed one is recorded.
+      const annotationAttribute = `${code}A`;
+      if (isAcsDataset(dataset) && code.endsWith('E') && attributes.includes(annotationAttribute)) {
+        variable.annotationAttribute = annotationAttribute;
+      }
 
       /**
        * Only nonemp 2002 returns all industries when NAICS is omitted. Its title is a
@@ -1938,6 +2241,7 @@ export class VariableCacheService {
       attributeLists,
       attributeNames,
       attributes: new Map(),
+      conceptless: ![...variables.values()].some((variable) => variable.concept?.trim()),
       fetchedAt: Date.now(),
       supportsUcgid: Object.hasOwn(rawVars, 'ucgid'),
       spellings,

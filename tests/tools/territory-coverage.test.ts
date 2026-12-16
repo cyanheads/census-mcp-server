@@ -20,9 +20,9 @@ const ISLAND_AREAS = ['60', '66', '69', '78'];
 const ALL = ['60', '66', '69', '72', '78'];
 
 /**
- * The vintages whose `for=state:*` listing, swept on 2026-12-03, holds more or less than Puerto
- * Rico alone, with the listed codes that answered a measure with nulls or no row. Every vintage not
- * named here listed Puerto Rico (72) alone, with values.
+ * The vintages whose `for=state:*` listing, swept on 2026-12-03 (pep/charv 2025 on 2026-12-16),
+ * holds more or less than Puerto Rico alone, with the listed codes that answered a measure with
+ * nulls or no row. Every vintage not named here listed Puerto Rico (72) alone, with values.
  */
 const EXCEPTIONS: Record<string, { listed: string[]; withoutValues: string[] }> = {
   'acs/acs5/subject 2011': { listed: ALL, withoutValues: ISLAND_AREAS },

@@ -97,6 +97,22 @@ describe('renderVariable gives content[] every digit structuredContent carries',
     expect(valueText({ estimate: null, suppressed: false })).toBe('N/A');
   });
 
+  /**
+   * #142: an open-ended figure stands for its interval, and is not promised to be its boundary
+   * (acs/acs5 2019 writes "1939-" as 0), nor to be a median — quartiles and quintiles land there too.
+   */
+  it('marks an open-ended figure as standing for its interval, with no margin', () => {
+    const open = (estimate: number) =>
+      valueText({ estimate, moe: null, suppressed: false, open_ended: true });
+    const marker =
+      ' (open-ended: it falls in the lowest or highest interval of its distribution, so this figure stands for that interval rather than an exact value)';
+
+    expect(open(2000001)).toBe(`2,000,001${marker}`);
+    expect(open(0)).toBe(`0${marker}`);
+    expect(open(0)).not.toMatch(/median|boundary|±/);
+    expect(valueText({ estimate: 2000001, moe: 0, suppressed: false })).toBe('2,000,001 ± 0');
+  });
+
   it.each(['en-US', 'de-DE', 'fr-FR', 'hi-IN'])(
     'renders the same text with %s as the host locale',
     (locale) => {

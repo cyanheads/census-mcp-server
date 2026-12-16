@@ -12,6 +12,7 @@ import {
   type CodeMiss,
   describeSiblingHolders,
   getVariableCacheService,
+  type LabelsOnly,
   latestYearOf,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
@@ -46,6 +47,22 @@ function codeMissNotice(
   }
 }
 
+/**
+ * The notice sentence for a dictionary that gives no variable a concept of its own, naming the
+ * nearest vintage measured to give its variables concepts when the service recorded one.
+ */
+function labelsOnlyNotice(
+  labelsOnly: LabelsOnly,
+  scope: { dataset: string; year: number },
+): string {
+  const { conceptYear } = labelsOnly;
+  const elsewhere =
+    conceptYear === undefined
+      ? ''
+      : ` ${scope.dataset} (${conceptYear}) does: search it with year: ${conceptYear} to match concepts too — codes can differ between vintages.`;
+  return `${scope.dataset} (${scope.year}) gives no variable a concept of its own, so keywords match variable labels alone.${elsewhere}`;
+}
+
 export const censusSearchVariables = tool('census_search_variables', {
   title: 'Search Census Variables',
   description:
@@ -63,7 +80,7 @@ export const censusSearchVariables = tool('census_search_variables', {
     query: z
       .string()
       .describe(
-        'Keywords to search (e.g., "median household income", "poverty", "bachelor\'s degree"), or one variable or table code (e.g., "B19013_001E", "B19013"). Each word must match a whole word of the label or of the concept, ignoring case and punctuation, so "rate" does not match "separated". A column shared across tables, such as GEO_ID, is matched on its label only, and a margin of error on its estimate\'s label. When no variable contains every word, the results are the variables containing the most words, and the notice says how many that was. A single token that equals a variable code or a table ID, ignoring case and any quotes or punctuation around it, returns those variables first; that table ID is also what census_query_data takes as group to retrieve the whole table. A token with no digit or underscore, such as "state", is read as a code when no keyword matched; ahead of keyword matches only when typed in the code\'s own uppercase ("STATE").',
+        'Keywords to search (e.g., "median household income", "poverty", "bachelor\'s degree"), or one variable or table code (e.g., "B19013_001E", "B19013"). Each word must match a whole word of the label or of the concept, ignoring case and punctuation, so "rate" does not match "separated". Singular, plural, and possessive forms of a word match one another — "household" finds "households", "bachelors degree" finds "Bachelor\'s degree" — except "means", "states", "news", and "Laos", which never match "mean", "state", "new", and "Lao"; a variable holding the word as typed ranks ahead of one matched only through another form of it, so "securities" leads with securities rows ahead of Social Security. A column shared across tables, such as GEO_ID, is matched on its label only, and a margin of error on its estimate\'s label. When no variable contains every word, the results are the variables containing the most words, and the notice says how many that was. A single token that equals a variable code or a table ID, ignoring case and any quotes or punctuation around it, returns those variables first; that table ID is also what census_query_data takes as group to retrieve the whole table. A token with no digit or underscore, such as "state", is read as a code when no keyword matched; ahead of keyword matches only when typed in the code\'s own uppercase ("STATE").',
       ),
     dataset: z
       .string()
@@ -115,7 +132,7 @@ export const censusSearchVariables = tool('census_search_variables', {
           .describe('A single matching Census variable entry.'),
       )
       .describe(
-        "Matching variables, best first: the variable whose code equals the query, or every variable of the table whose ID equals it, in code order; then a variable whose label's last !!-separated segment or whose whole concept equals the query, then the query as a phrase in both label and concept, in the label only, in the concept only, then every word present but not as a phrase; ties go to fewer !! segments in the label, then a table other than an ACS Puerto Rico–only table (ID ending in PR, such as B05012PR) or a B99 allocation table, which counts imputed answers, then a shorter concept, then the code, which puts an E estimate before its M margin of error. A query naming one of those tables, such as nativity in puerto rico, still returns it first. On ACS datasets, codes ending in E are estimates and M are their margins of error, except on the comparison profiles, which publish no M codes; on other datasets the suffix carries no such meaning.",
+        "Matching variables, best first: the variable whose code equals the query, or every variable of the table whose ID equals it, in code order; then the keyword matches, fewest words matched only through another form than the one typed first, and among those a variable whose label's last !!-separated segment or whose whole concept equals the query, then the query as a phrase in both label and concept, in the label only, in the concept only, then every word present but not as a phrase; ties go to fewer !! segments in the label, then a table other than an ACS Puerto Rico–only table (ID ending in PR, such as B05012PR) or a B99 allocation table, which counts imputed answers, then a shorter concept, then the code, which puts an E estimate before its M margin of error. A query naming one of those tables, such as nativity in puerto rico, still returns it first. On ACS datasets, codes ending in E are estimates and M are their margins of error, except on the comparison profiles, which publish no M codes; on other datasets the suffix carries no such meaning.",
       ),
   }),
 
@@ -147,7 +164,7 @@ export const censusSearchVariables = tool('census_search_variables', {
       .string()
       .optional()
       .describe(
-        'Guidance for no matches, partial-term matches, continuation, the final page or an offset past the end. For a code the dataset does not publish, names the confirmed sibling dataset or census_get_variable for an attribute column; for a table cut inside its code tier, names the last code shown and the next offset. A limit above 3,000 served at 3,000 is said so ahead of the paging guidance.',
+        'Guidance for no matches, partial-term matches, continuation, the final page or an offset past the end. For a code the dataset does not publish, names the confirmed sibling dataset or census_get_variable for an attribute column; for a table cut inside its code tier, names the last code shown and the next offset. A limit above 3,000 served at 3,000 is said so ahead of the paging guidance. On a dictionary that gives no variable a concept of its own (pep/charv 2025), every notice, with matches or without, ends by saying keywords match labels alone, and names the nearest vintage of the dataset known to publish concepts, when there is one.',
       ),
   },
   // The notice quotes the query.
@@ -198,8 +215,15 @@ export const censusSearchVariables = tool('census_search_variables', {
     ctx.log.info('Searching Census variables', { query: input.query, dataset, year, limit });
 
     const service = getVariableCacheService();
-    const { variables, totalMatches, codeMatches, matchedTermCount, termCount, codeMiss } =
-      await service.searchVariables({ query: input.query, dataset, year, limit, offset }, ctx);
+    const {
+      variables,
+      totalMatches,
+      codeMatches,
+      matchedTermCount,
+      termCount,
+      codeMiss,
+      labelsOnly,
+    } = await service.searchVariables({ query: input.query, dataset, year, limit, offset }, ctx);
 
     ctx.enrich.echo(input.query);
     const nextOffset = offset + variables.length;
@@ -214,24 +238,33 @@ export const censusSearchVariables = tool('census_search_variables', {
         : undefined;
 
     // A clamped limit is disclosed ahead of the paging sentence, after the partial-match warning,
-    // which says the page answers a different question.
+    // which says the page answers a different question. A dictionary without concepts is said last,
+    // on every notice, matched or not.
     const clamp = clampNotice ? `${clampNotice} ` : '';
+    const labels = labelsOnly ? labelsOnlyNotice(labelsOnly, { dataset, year }) : undefined;
+    const withLabels = (text: string) => (labels ? `${text} ${labels}` : text);
     const max = LIMIT.cap.toLocaleString('en-US');
     if (termCount === 0) {
       ctx.enrich.notice(
-        `${clamp}"${input.query}" has no letters or digits to match. Search with words from a variable's label or concept, such as "median household income".`,
+        withLabels(
+          `${clamp}"${input.query}" has no letters or digits to match. Search with words from a variable's label or concept, such as "median household income".`,
+        ),
       );
     } else if (totalMatches > 0 && variables.length === 0) {
       ctx.enrich.notice(
-        `${clamp}offset ${offset.toLocaleString('en-US')} is past the last of the ${matches} matching variables. Pass an offset below ${matches}, or offset: 0 to start again.${partial ? ` ${partial}` : ''}`,
+        withLabels(
+          `${clamp}offset ${offset.toLocaleString('en-US')} is past the last of the ${matches} matching variables. Pass an offset below ${matches}, or offset: 0 to start again.${partial ? ` ${partial}` : ''}`,
+        ),
       );
     } else if (totalMatches === 0) {
       ctx.enrich.notice(
-        `${clamp}${
-          codeMiss
-            ? codeMissNotice(input.query, codeMiss, { dataset, year })
-            : `No variables matched "${input.query}". Try broader keywords or a different dataset.`
-        }`,
+        withLabels(
+          `${clamp}${
+            codeMiss
+              ? codeMissNotice(input.query, codeMiss, { dataset, year })
+              : `No variables matched "${input.query}". Try broader keywords or a different dataset.`
+          }`,
+        ),
       );
     } else if (truncated) {
       const shown = `${matches} variables matched — ${(totalMatches - variables.length).toLocaleString('en-US')} not shown`;
@@ -244,16 +277,20 @@ export const censusSearchVariables = tool('census_search_variables', {
       ctx.enrich.truncated({
         shown: variables.length,
         cap: limit,
-        guidance: `${partial ? `${partial} ` : ''}${clamp}${truncation}`,
+        guidance: withLabels(`${partial ? `${partial} ` : ''}${clamp}${truncation}`),
       });
     } else if (offset > 0) {
       ctx.enrich.notice(
-        `${clamp}This is the last page of ${matches} matching variables; offset: 0 starts again.${partial ? ` ${partial}` : ''}`,
+        withLabels(
+          `${clamp}This is the last page of ${matches} matching variables; offset: 0 starts again.${partial ? ` ${partial}` : ''}`,
+        ),
       );
     } else if (partial) {
-      ctx.enrich.notice(clampNotice ? `${partial} ${clampNotice}` : partial);
+      ctx.enrich.notice(withLabels(clampNotice ? `${partial} ${clampNotice}` : partial));
     } else if (clampNotice) {
-      ctx.enrich.notice(clampNotice);
+      ctx.enrich.notice(withLabels(clampNotice));
+    } else if (labels) {
+      ctx.enrich.notice(labels);
     }
 
     return {

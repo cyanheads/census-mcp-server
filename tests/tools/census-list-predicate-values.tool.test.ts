@@ -893,11 +893,12 @@ describe('censusListPredicateValues — dimensions that separate records (#131)'
     });
 
     expect(result.isError).toBeFalsy();
+    // The vintage a call that omits year reads (#146).
     expect(result.structuredContent).toMatchObject({
       predicate: variable.code,
       predicate_label: variable.label,
       dataset: 'pep/charv',
-      year: 2023,
+      year: 2025,
       values: codes,
       source: 'live_query',
       geography_level: 'us',
@@ -905,7 +906,7 @@ describe('censusListPredicateValues — dimensions that separate records (#131)'
     expect(mockFetchPredicateValues).toHaveBeenCalledWith(
       expect.objectContaining({
         dataset: 'pep/charv',
-        year: 2023,
+        year: 2025,
         code: variable.code,
         geographyLevel: 'us',
         labelAttribute: variable.labelAttribute,
@@ -920,7 +921,7 @@ describe('censusListPredicateValues — dimensions that separate records (#131)'
   /**
    * The codes a dimension that separates records takes depend on the filter values the Census API
    * defaults when the call sets none: on pep/charv, MONTH takes 4 and 7 under the YEAR 2020 default
-   * and 7 alone under YEAR 2021 through 2023. The live notice says which defaults the list stands
+   * and 7 alone under each later YEAR. The live notice says which defaults the list stands
    * under, naming a value only where the server knows it, and how to check another.
    */
   describe('names the defaults the codes were listed under', () => {
@@ -1008,7 +1009,7 @@ describe('censusListPredicateValues — dimensions that separate records (#131)'
       dataset: 'pep/charv',
     });
 
-    const message = `"${code}" is not a dimension pep/charv (2023) filters on, nor one that separates several records for one geography.`;
+    const message = `"${code}" is not a dimension pep/charv (2025) filters on, nor one that separates several records for one geography.`;
     const hint =
       'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.';
     expect(result.isError).toBe(true);

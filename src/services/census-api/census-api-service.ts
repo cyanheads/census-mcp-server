@@ -13,14 +13,16 @@ import {
   listedForm,
   shortGeoidWidth,
 } from '@/mcp-server/tools/geoid-layout.js';
-import type { CensusGroup } from '@/services/variable-cache/types.js';
+import type { CensusGroup, CensusVariable } from '@/services/variable-cache/types.js';
 import {
+  annotationColumnsFor,
   DATASET_AVAILABLE_YEARS,
   describeSiblingHolders,
   getVariableCacheService,
   isAcsDataset,
   knownAppliedFilterDefaults,
 } from '@/services/variable-cache/variable-cache-service.js';
+import { CODE_CHARACTERS, stripAroundCode } from '@/services/variable-cache/variable-search.js';
 import {
   type CensusRequestContext as Context,
   isCensusCallDeadline,
@@ -39,6 +41,7 @@ import type {
 } from './types.js';
 import {
   ACS_CONTROLLED_MOE,
+  ACS_NOT_COMPUTABLE_MOE,
   ACS_OPEN_ENDED_MOE,
   ACS_SENTINEL_REASONS,
   CENSUS_FLAGS,
@@ -131,6 +134,142 @@ export function normalizeVariableCodes(codes: readonly string[]): string[] {
 }
 
 /**
+ * One item of a caller's `variables` list. An entry can hold several (`"B01003_001E, B19013_001E"`),
+ * so the tools read items, never entries.
+ *
+ * - `code`: a token of ASCII letters, digits, and underscores alone, as written.
+ * - `group`: a table in the Census API's whole-table syntax, `group(<ID>)` in any case; its ID.
+ * - `not_code`: text that names no column — a token holding any other character (`B01003-001E`),
+ *   or a piece or entry with no letter, digit, or underscore at all (`-`). No column of any dataset
+ *   and vintage the server lists holds a character outside ASCII letters, digits, and `_`, and the
+ *   Census API answers such a code with an empty 204 rather than an error.
+ */
+export type VariableItem =
+  | { kind: 'code'; code: string }
+  | { kind: 'group'; table: string }
+  | { kind: 'not_code'; text: string };
+
+/**
+ * A `group(<ID>)` item in any case, its ID captured. `[^()]` stops every attempt at the next
+ * parenthesis, so cutting the items out of an entry is linear in its length.
+ */
+const GROUP_ITEM = /group\(([^()]*)\)/i;
+
+/** What separates two codes inside one entry. */
+const CODE_SEPARATOR = /[\s,;]+/;
+
+/**
+ * The items a caller's `variables` entries hold, in input order. An entry's `group(<ID>)` items are
+ * cut out first, so a space inside one (`group( B01001 )`) splits nothing; the rest splits on commas,
+ * semicolons, and whitespace, and each piece drops the punctuation around it (`stripAroundCode`). A
+ * blank entry or piece holds nothing, as a blank scope input does. A nonblank entry left holding no
+ * item (`","`) is itself `not_code`, so nothing a caller wrote is passed over unread. Linear in the
+ * entries' total length.
+ */
+export function readVariableItems(entries: readonly string[]): VariableItem[] {
+  return entries.flatMap((entry) => {
+    const items: VariableItem[] = [];
+    // Split on a pattern with one capture group, so every odd part is a group ID.
+    entry.split(GROUP_ITEM).forEach((part, index) => {
+      if (index % 2 === 1) {
+        items.push({ kind: 'group', table: stripAroundCode(part) || part.trim() });
+        return;
+      }
+      for (const piece of part.split(CODE_SEPARATOR)) {
+        if (!piece) continue;
+        const token = stripAroundCode(piece);
+        items.push(
+          CODE_CHARACTERS.test(token)
+            ? { kind: 'code', code: token }
+            : { kind: 'not_code', text: token || piece },
+        );
+      }
+    });
+    const trimmed = entry.trim();
+    if (items.length === 0 && trimmed) items.push({ kind: 'not_code', text: trimmed });
+    return items;
+  });
+}
+
+/** A caller's `variables` as a data query reads them (`readVariableItems`). */
+export interface VariableEntries {
+  /** The codes, uppercased, each once, in input order (`normalizeVariableCodes`). */
+  codes: string[];
+  /** Text that names no column, uppercased, each once, in input order. */
+  notCodes: string[];
+  /** The IDs of the `group(<ID>)` items, uppercased, each once; a blank ID names no table. */
+  tables: string[];
+}
+
+/** Both data tools' reading of `variables`: each list deduplicated, each text uppercased. */
+export function readVariableEntries(entries: readonly string[]): VariableEntries {
+  const items = readVariableItems(entries);
+  return {
+    codes: normalizeVariableCodes(
+      items.flatMap((item) => (item.kind === 'code' ? [item.code] : [])),
+    ),
+    notCodes: normalizeVariableCodes(
+      items.flatMap((item) => (item.kind === 'not_code' ? [item.text] : [])),
+    ),
+    tables: normalizeVariableCodes(
+      items.flatMap((item) => (item.kind === 'group' ? [item.table] : [])),
+    ),
+  };
+}
+
+/**
+ * An input that names one column (`sort_by`), read by the rules a `variables` entry is
+ * (`readVariableItems`) — `"b19013_001e."` is B19013_001E. Text is uppercased, as codes are.
+ *
+ * - `omitted`: blank or absent.
+ * - `code`: one code.
+ * - `not_code`: one item that names no column, a table included (`group(B01001)`).
+ * - `several`: more than one item, given as the whole input.
+ */
+export type SingleVariableCode =
+  | { kind: 'omitted' }
+  | { kind: 'code'; code: string }
+  | { kind: 'not_code'; text: string }
+  | { kind: 'several'; text: string };
+
+/** Read a one-column input (`SingleVariableCode`); the caller decides what each kind fails as. */
+export function readVariableCode(value: string | undefined): SingleVariableCode {
+  const text = value?.trim() ?? '';
+  const [item, ...rest] = readVariableItems([text]);
+  if (item === undefined) return { kind: 'omitted' };
+  if (rest.length > 0) return { kind: 'several', text: text.toUpperCase() };
+  switch (item.kind) {
+    case 'code':
+      return { kind: 'code', code: item.code.toUpperCase() };
+    case 'group':
+      return { kind: 'not_code', text: `group(${item.table.toUpperCase()})` };
+    case 'not_code':
+      return { kind: 'not_code', text: item.text.toUpperCase() };
+  }
+}
+
+const CONJUNCTION = new Intl.ListFormat('en', { type: 'conjunction' });
+
+/**
+ * The message and recovery of the `variable_not_found` a data query fails with, before any request,
+ * when `variables` holds text that names no column (`VariableEntries.notCodes`): every such text,
+ * quoted, and what to send instead.
+ */
+export function describeNotVariableCodes(texts: readonly string[]): {
+  message: string;
+  hint: string;
+} {
+  const quoted = CONJUNCTION.format(texts.map((text) => `"${text}"`));
+  return {
+    message:
+      texts.length === 1
+        ? `${quoted} is not a variable code.`
+        : `${quoted} are not variable codes.`,
+    hint: 'A code holds only letters, digits, and underscores, as B01003_001E does. Send each code as its own entry, or several in one entry separated by commas, semicolons, or spaces; census_search_variables finds the code for a concept.',
+  };
+}
+
+/**
  * Canonicalize a caller's predicate map. Keys are uppercased, since no supported dataset defines a
  * lowercase variable and `naics2017` has exactly one meaning. Values are trimmed, and a blank value
  * is dropped: the Census API reads `NAICS2017=` as a group-by over every category, the same as
@@ -168,14 +307,34 @@ export interface WildcardColumn {
 
 /** Every family of column a data query can put in `get=`, beyond `NAME`. */
 export interface QueryColumns {
+  /**
+   * Annotation column per ACS median, quartile, or quintile upper limit (`openEndedColumnsFor`),
+   * read to tell an estimate standing for an open-ended interval ("2,000,000+") from an exact one,
+   * and never returned. Keyed by the estimate's code, or by its margin of error's when the margin
+   * was listed without it, since the margin beside such an estimate is no margin. A column a
+   * requested table already returns is read from the table rather than sent. Fitted in the order
+   * it lists codes.
+   */
+  annotationColumns?: Record<string, string>;
   /** Label attribute per filter dimension the query left unset, keyed by dimension code. */
   defaultLabelColumns?: Record<string, string>;
-  /** Flag column per measure, keyed by the measure's code (e.g. `{ RCPTOT: 'RCPTOT_F' }`). */
+  /**
+   * Flag column per measure, keyed by the measure's code (e.g. `{ RCPTOT: 'RCPTOT_F' }`), fitted
+   * in the order it lists codes.
+   */
   flagColumns?: Record<string, string>;
   /** A table requested whole, sent as one `group(<ID>)` item that returns all its columns. */
   group?: CensusGroup;
   /** Label column per record dimension, keyed by dimension code; both are requested. */
   recordColumns?: Record<string, string>;
+  /**
+   * The columns a comparison's share (`denominator`) reads: its denominator, which also sits in
+   * `variables` since every row returns it, and each part's margin of error (ACS) or flag column
+   * (cbp, ecnbasic, nonemp) where the dataset publishes one (`shareColumnsFor`). Required like the
+   * caller's codes, and counted as columns the server adds whether or not the caller names them. A
+   * margin column the caller did not name is read only to pair with its estimate, never returned.
+   */
+  shareColumns?: string[];
   /** The caller's variable codes. */
   variables: string[];
   /** Dimensions a predicate set to `*`; only their label columns are requested. */
@@ -221,22 +380,50 @@ export function rowCodesFor(columns: Pick<QueryColumns, 'group' | 'variables'>):
 }
 
 /**
+ * The annotation columns a query reads to tell an open-ended ACS estimate from an exact one
+ * (`QueryColumns.annotationColumns`), in the order `codes` lists them: each qualifying estimate's
+ * own (`annotationColumnsFor`), and for a margin of error listed without its estimate, the
+ * estimate's, keyed by the margin. The margin alone does not say: acs/acs5 2009 and acs/acs1
+ * 2005–2009 publish an open-ended estimate's margin as `0`, and acs/acs5 and acs/acs1 2010 as
+ * `"***"`, where later vintages write `-333333333`. `metadata` must hold such a margin's estimate
+ * (`CensusVariable.estimateCode`) for its column to be found; a margin listed beside its estimate
+ * adds nothing, since the estimate's own entry decides both.
+ */
+export function openEndedColumnsFor(
+  codes: readonly string[],
+  metadata: ReadonlyMap<string, CensusVariable>,
+): Record<string, string> {
+  const listed = new Set(codes);
+  return Object.fromEntries(
+    codes.flatMap((code) => {
+      const estimate = metadata.get(code)?.estimateCode;
+      const source = estimate === undefined || listed.has(estimate) ? code : estimate;
+      const column = annotationColumnsFor([source], metadata)[source];
+      return column ? [[code, column]] : [];
+    }),
+  );
+}
+
+/**
  * The `get=` list a query sends, in order. `queryData` builds its request from this and
  * `planQueryColumns` counts it, so the count cannot drift from what goes over the wire.
  *
  * Each column appears once. A caller can name a column the server adds anyway — `MONTH_DESC` on
  * `pep/charv`, a flag or label column — and sending it twice would spend a second slot of the
- * 50-column limit on nothing. A requested table goes last as its `group(<ID>)` item, and a code it
- * returns is not named again (`codesSentFor`).
+ * 50-column limit on nothing. A requested table goes last as its `group(<ID>)` item, and neither a
+ * code it returns (`codesSentFor`) nor an annotation column it returns is named again.
  */
 export function getColumnsFor(columns: QueryColumns, includeVtd = false): string[] {
+  const returned = new Set(columns.group?.columns);
   const sent = new Set([
     'NAME',
     ...codesSentFor(columns),
+    ...(columns.shareColumns ?? []),
     ...Object.values(columns.defaultLabelColumns ?? {}),
     ...Object.entries(columns.recordColumns ?? {}).flat(),
     ...(columns.wildcardColumns ?? []).flatMap((w) => (w.labelColumn ? [w.labelColumn] : [])),
     ...Object.values(columns.flagColumns ?? {}),
+    ...Object.values(columns.annotationColumns ?? {}).filter((column) => !returned.has(column)),
   ]);
   // VTD takes only a spare slot after the planned labels and flags. A group costs none.
   if (includeVtd && sent.size < GET_COLUMN_LIMIT && !columns.group?.columns.includes('VTD')) {
@@ -254,8 +441,13 @@ export type ColumnPlan =
       columnCount: number;
       /** Most variable codes this query can carry once the added columns are counted. */
       maxVariables: number;
-      /** The columns the server adds that count against the limit: NAME, label, and record columns. */
+      /**
+       * The columns the server adds that count against the limit: NAME, label, and record columns,
+       * and a share's columns.
+       */
       addedColumns: string[];
+      /** A share's columns (`QueryColumns.shareColumns`) among `addedColumns`, when it has any. */
+      shareColumns?: string[];
     }
   | {
       status: 'ok';
@@ -267,33 +459,53 @@ export type ColumnPlan =
       unlabelledWildcards: string[];
       /** Measures whose flag column did not fit — a withheld value among them cannot be told apart. */
       uncheckedFlags: string[];
+      /** Annotation columns that fit or a requested table returns, when any was asked for. */
+      annotationColumns?: Record<string, string>;
+      /**
+       * Codes whose annotation column did not fit, when any — an estimate among them that stands
+       * for an open-ended interval reads as an exact figure unless its margin of error says
+       * otherwise, and a margin listed without its estimate reads as the figure published there.
+       */
+      uncheckedAnnotations?: string[];
+      /**
+       * Columns a call like this one has for codes: the limit less NAME, the label, record, and
+       * share columns, and the wildcard label columns, whichever codes it carries. A code takes
+       * one, or two with the flag or annotation column it is checked by, so a call checks every
+       * code at up to half of it. The notices that name unchecked or unlabelled codes count from it.
+       */
+      codeRoom: number;
     };
 
 /**
  * Fit a query's columns under the Census API's 50-column `get=` limit.
  *
- * `NAME`, the caller's codes, and the default-label and record columns are sent whatever the
- * dataset, so they decide whether the query can run at all; past the limit, the plan says how many
- * codes it can carry instead. Wildcard label columns and then flag columns are extras: they take
- * whatever room is left, in that order, and the ones that do not fit are named rather than sent.
- * Adding them never turns a query that fit into one the API rejects.
+ * `NAME`, the caller's codes, the default-label and record columns, and a share's columns are sent
+ * whatever the dataset, so they decide whether the query can run at all; past the limit, the plan
+ * says how many codes it can carry instead. Every optional family is fitted after them: wildcard
+ * label columns, then flag columns, then annotation columns take whatever room is left, in that
+ * order, each family in the order its map lists codes, and the ones that do not fit are named
+ * rather than sent. Adding them never turns a query that fit into one the API rejects. A share's
+ * columns count as added ones even where the caller names them, so the maximum holds whichever
+ * codes the caller drops to fit.
  *
  * A requested table's `group(<ID>)` item is not counted: the Census API returns every column of
  * the table without charging any of them against the limit, so NAME and 49 codes still fit beside
- * it.
+ * it, and an annotation column the table returns fits whatever room is left.
  */
 export function planQueryColumns(columns: QueryColumns): ColumnPlan {
-  const { wildcardColumns = [], flagColumns = {}, ...fixed } = columns;
+  const { wildcardColumns = [], flagColumns = {}, annotationColumns = {}, ...fixed } = columns;
   const token = fixed.group && groupToken(fixed.group);
   const counted = (list: QueryColumns) => getColumnsFor(list).filter((column) => column !== token);
   const required = counted(fixed);
+  const addedColumns = counted({ ...fixed, variables: [] });
   if (required.length > GET_COLUMN_LIMIT) {
-    const addedColumns = counted({ ...fixed, variables: [] });
+    const shareColumns = [...new Set(fixed.shareColumns)];
     return {
       status: 'over_limit',
       columnCount: required.length,
       maxVariables: GET_COLUMN_LIMIT - addedColumns.length,
       addedColumns,
+      ...(shareColumns.length > 0 && { shareColumns }),
     };
   }
 
@@ -329,55 +541,95 @@ export function planQueryColumns(columns: QueryColumns): ColumnPlan {
     }
   }
 
+  const returned = new Set(fixed.group?.columns);
+  const fittedAnnotations: Record<string, string> = {};
+  const uncheckedAnnotations: string[] = [];
+  for (const [code, column] of Object.entries(annotationColumns)) {
+    if (returned.has(column) || fits(column)) {
+      fittedAnnotations[code] = column;
+    } else {
+      uncheckedAnnotations.push(code);
+    }
+  }
+
+  const added = new Set(addedColumns);
+  const labelColumns = new Set(
+    wildcardColumns.flatMap((wildcard) =>
+      wildcard.labelColumn && !added.has(wildcard.labelColumn) ? [wildcard.labelColumn] : [],
+    ),
+  );
+
   return {
     status: 'ok',
     wildcardColumns: fittedWildcards,
     flagColumns: fittedFlags,
     unlabelledWildcards,
     uncheckedFlags,
+    ...(Object.keys(fittedAnnotations).length > 0 && { annotationColumns: fittedAnnotations }),
+    ...(uncheckedAnnotations.length > 0 && { uncheckedAnnotations }),
+    codeRoom: GET_COLUMN_LIMIT - addedColumns.length - labelColumns.size,
   };
 }
 
 /**
  * Word a query that would exceed the column limit, naming the real per-call maximum and why.
  * `requested` counts the codes the request names one by one (`codesSentFor`); beside a table
- * (`group`), the codes it returns are not among them, and the wording says so.
+ * (`group`), the codes it returns are not among them, and the wording says so. A share's columns
+ * (`shareColumns`) are not among them either, wherever the caller lists them, and are named apart.
  */
 export function describeColumnLimit(
   requested: number,
-  plan: { maxVariables: number; addedColumns: string[] },
+  plan: { maxVariables: number; addedColumns: string[]; shareColumns?: string[] },
   group?: string,
 ): string {
-  const added = plan.addedColumns.filter((column) => column !== 'NAME');
+  const share = plan.shareColumns ?? [];
+  const added = plan.addedColumns.filter((column) => column !== 'NAME' && !share.includes(column));
   const addedPart =
     added.length > 0
       ? `, plus the ${added.length} label and record column${added.length === 1 ? '' : 's'} added for this dataset (${added.join(', ')})`
       : '';
-  const beside = group ? ` beside table ${group}` : '';
+  const sharePart =
+    share.length > 0
+      ? `, ${added.length > 0 ? 'and' : 'plus'} the ${share.length} column${share.length === 1 ? '' : 's'} the share reads (${share.join(', ')}): its denominator, and each part's margin of error or flag where the dataset publishes one, counted here whether or not variables names them`
+      : '';
+  const beside = `${group ? ` beside table ${group}` : ''}${share.length > 0 ? " besides the share's columns" : ''}`;
   const uncounted = group
     ? ' The table itself, and any code listed in variables that it returns, are not counted.'
     : '';
-  return `${requested} variable codes requested${beside}, but this query can carry at most ${plan.maxVariables}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request, and every query also sends NAME${addedPart}.${uncounted}`;
+  return `${requested} variable codes requested${beside}, but this query can carry at most ${plan.maxVariables}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request, and every query also sends NAME${addedPart}${sharePart}.${uncounted}`;
 }
 
 /**
  * Word what the column limit left out of a query that still ran, or `undefined` when nothing was.
  * A missing flag column is the serious one: a value the Census withheld reads as a real `0`
- * without it, so the codes it covers are named.
+ * without it, so the codes it covers are named. So are the codes whose annotation column did not
+ * fit, since an open-ended estimate among them can read as an exact figure. Each names how many
+ * codes a call like this one checks or labels (`codeRoom`), so one retry is enough.
  */
 export function describeColumnBudget(plan: {
   uncheckedFlags: string[];
   unlabelledWildcards: string[];
+  uncheckedAnnotations?: string[];
+  codeRoom: number;
 }): string | undefined {
+  // A checked code takes two columns, itself and the one it is checked by.
+  const recipe = (column: string) =>
+    `Query those codes in calls of at most ${Math.floor(plan.codeRoom / 2)} to check them: a call like this one has ${plan.codeRoom} of the ${GET_COLUMN_LIMIT} columns for codes, and each of those codes takes two, itself and ${column}, where any other code takes one.`;
   const parts: string[] = [];
   if (plan.uncheckedFlags.length > 0) {
     parts.push(
-      `Flags were not checked for ${plan.uncheckedFlags.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for their flag columns, so a value the Census withheld there reads as 0 rather than as withheld. Query those codes in a call with fewer variables to check them.`,
+      `Flags were not checked for ${plan.uncheckedFlags.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for their flag columns, so a value the Census withheld there reads as 0 rather than as withheld. ${recipe('its flag column')}`,
+    );
+  }
+  const unchecked = plan.uncheckedAnnotations ?? [];
+  if (unchecked.length > 0) {
+    parts.push(
+      `Open-ended intervals were not checked for ${unchecked.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for their annotation columns, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. ${recipe('an annotation column')}`,
     );
   }
   if (plan.unlabelledWildcards.length > 0) {
     parts.push(
-      `No room was left under the ${GET_COLUMN_LIMIT}-column limit for the label column of ${plan.unlabelledWildcards.join(', ')}, so each row's record carries that category's code as its label. Query fewer variables to get the labels.`,
+      `No room was left under the ${GET_COLUMN_LIMIT}-column limit for the label column of ${plan.unlabelledWildcards.join(', ')}, so each row's record carries that category's code as its label. Query at most ${plan.codeRoom} variables to get the labels.`,
     );
   }
   return parts.length > 0 ? parts.join(' ') : undefined;
@@ -410,6 +662,16 @@ export function observeRecordValues(
 }
 
 /**
+ * An ACS annotation naming the open-ended interval its estimate stands for: digits, with any
+ * thousands commas and decimal point, then `+` for the top interval or `-` for the bottom one —
+ * "2,000,000+", "2000000+" (the comparison profiles), "50.0+", "10.0-", "1939-". The other
+ * annotations ("-", "***", "(X)") mark a value not computed or not applicable, and an empty cell
+ * marks nothing. Anchored, with no nested quantifier, so a cell of any length is read in linear
+ * time.
+ */
+const OPEN_INTERVAL = /^\d[\d,]*(?:\.\d+)?[+-]$/;
+
+/**
  * Read one cell of a Census response into a value entry.
  *
  * Not every cell a caller can request is a number. `GEO_ID` carries `"0500000US53033"` on every
@@ -420,13 +682,16 @@ export function observeRecordValues(
  * is text, `suppressed` means the Census withheld the number, and a bare null means the cell was
  * empty.
  *
- * The read is per cell rather than per variable for two reasons. The dataset's own declared type
- * does not survive contact with the data: `variables.json` declares the ACS median-year-built
- * codes (`B25035_001E` and the `B25037`/`B25039` families) `predicateType: "string"`, and they
- * serve ordinary years like `"1983"` that callers rank and average. And text is not always a
- * property of the whole column — the older ACS profile vintages write "not applicable" as the
- * literal `"(X)"` in a column that is a number everywhere else, which reaches the caller as that
- * annotation rather than as an unexplained null.
+ * A code column (`isCodeColumn`, passed as `code`) is text in every cell: `Number` would read
+ * `pep/charv` `AGE` "0100" as 100 and `STATE` "01" as 1, and the stripped code matches nothing as
+ * a predicate or a join key. Every other column is read per cell rather than per variable, for two
+ * reasons. The dataset's own declared type does not survive contact with the data:
+ * `variables.json` declares the ACS median-year-built codes (`B25035_001E` and the
+ * `B25037`/`B25039` families) `predicateType: "string"`, and they serve ordinary years like
+ * `"1983"` that callers rank and average. And text is not always a property of the whole column —
+ * the older ACS profile vintages write "not applicable" as the literal `"(X)"` in a column that is
+ * a number everywhere else, which reaches the caller as that annotation rather than as an
+ * unexplained null.
  *
  * A number below −100,000,000 is a Census sentinel, never a measurement. On ACS it resolves by
  * numeric value against the Census table, so the float form the subject and profile percent
@@ -435,8 +700,15 @@ export function observeRecordValues(
  * withheld, but carries no reason: that table is ACS's, and the other families withhold through
  * flag columns instead.
  */
-function readValue(rawValue: string | null, acs: boolean): CensusVariableValue {
+function readValue(
+  rawValue: string | null,
+  column: { acs: boolean; code: boolean },
+): CensusVariableValue {
   const text = rawValue?.trim() ?? '';
+  if (column.code) {
+    return { estimate: null, suppressed: false, ...(text !== '' && { value: text }) };
+  }
+  const { acs } = column;
   const numValue = text === '' ? null : Number(text);
   const isNumber = numValue !== null && !Number.isNaN(numValue);
 
@@ -687,6 +959,11 @@ export class CensusApiService {
        * dimension can apply an upstream default, which varies by dataset and vintage.
        */
       predicates?: Readonly<Record<string, string | readonly string[]>>;
+      /**
+       * The requested columns that hold codes (`codeColumnsFor`), read as the text the dataset
+       * writes rather than as numbers. They change nothing in the request.
+       */
+      codeColumns?: readonly string[];
       dataset: string;
       year: number;
     },
@@ -700,7 +977,9 @@ export class CensusApiService {
      * from applying one default to enumerating every category); both columns of each record
      * dimension (`MONTH`, `MONTH_DESC`), which name the record a row is without changing which
      * rows come back; the label column of each wildcarded dimension, whose code the API already
-     * echoes; each measure's flag column; and `group(<ID>)` for a table requested whole.
+     * echoes; each measure's flag column; each ACS median's, quartile's, or quintile upper limit's
+     * annotation column a requested table does not already return; and `group(<ID>)` for a table
+     * requested whole.
      */
     const directVtd = needsDirectVtd(params.dataset, params.year, params.ucgid);
     const columns = getColumnsFor(params, directVtd && params.vtdPublished !== false);
@@ -1111,6 +1390,7 @@ export class CensusApiService {
     const defaultLabelColumns = params.defaultLabelColumns ?? {};
     const recordColumns = params.recordColumns ?? {};
     const flagColumns = params.flagColumns ?? {};
+    const codeColumns = new Set(params.codeColumns);
     const nameIdx = headers.indexOf('NAME');
     // The Census API echoes the level name in its own casing, so match it the way
     // checkGeography does rather than requiring the caller's exact spelling.
@@ -1147,9 +1427,22 @@ export class CensusApiService {
         ] as const;
       })
       .filter(([, idx]) => idx >= 0);
-    const appliedFilterIdxs = Object.entries(defaultLabelColumns)
-      .map(([code, column]) => [code, headers.indexOf(column)] as const)
-      .filter(([, idx]) => idx >= 0);
+    // A share's margin columns the caller did not name, read only to pair with their estimates.
+    // Its denominator is among the row codes and its flag columns are read as flags.
+    const flagged = new Set(Object.values(flagColumns));
+    const presentColumns = (columnByCode: Iterable<readonly [string, string]>) =>
+      [...columnByCode]
+        .map(([code, column]) => [code, headers.indexOf(column)] as const)
+        .filter(([, idx]) => idx >= 0);
+    const marginIdxs = presentColumns(
+      (params.shareColumns ?? [])
+        .filter((code) => !rowCodes.includes(code) && !flagged.has(code))
+        .map((code) => [code, code] as const),
+    );
+    const appliedFilterIdxs = presentColumns(Object.entries(defaultLabelColumns));
+    // The annotation column of each median, quartile, or quintile upper limit, sent or returned by
+    // a requested table, read only to tell an open-ended estimate from an exact one.
+    const annotationIdxs = presentColumns(Object.entries(params.annotationColumns ?? {}));
     const knownDefaults = knownAppliedFilterDefaults(
       params.dataset,
       params.year,
@@ -1225,25 +1518,73 @@ export class CensusApiService {
       for (const [varCode, idx, flagIdx] of variableIdxs) {
         const rawValue = row[idx] ?? null;
         rawValues.set(varCode, rawValue);
-        const value = readValue(rawValue, acs);
+        const value = readValue(rawValue, { acs, code: codeColumns.has(varCode) });
         variables[varCode] = flagIdx >= 0 ? applyFlag(value, row[flagIdx]) : value;
+      }
+      const margins = new Map<string, CensusVariableValue>();
+      for (const [code, idx] of marginIdxs) {
+        const rawValue = row[idx] ?? null;
+        rawValues.set(code, rawValue);
+        margins.set(code, readValue(rawValue, { acs, code: false }));
       }
 
       // Pair each requested estimate with its margin of error. Only ACS uses the E/M suffix
       // for that relationship — elsewhere an E-final code is just a code, so pairing two of
       // them would attach a margin of error to a value that has none.
       if (acs) {
+        const sentinel = (value: number) => readValue(String(value), { acs, code: false });
+        // acs/acs5 2009 writes a literal 0 for a margin the Census computed none of, where later
+        // vintages write a sentinel, so a 0 cell is read against what stands beside it.
+        const zero = (code: string) => {
+          const raw = rawValues.get(code)?.trim();
+          return raw !== undefined && raw !== '' && Number(raw) === 0;
+        };
+        // The annotation names the open-ended interval an estimate stands for, with or without
+        // its margin requested, and on the comparison profiles, which publish no margin at all.
+        for (const [code, idx] of annotationIdxs) {
+          const value = variables[code];
+          if (!value) continue;
+          const annotation = row[idx]?.trim() ?? '';
+          // An estimate's own annotation column is its code plus A.
+          if (headers[idx] === `${code}A`) {
+            if (value.estimate !== null && OPEN_INTERVAL.test(annotation)) value.openEnded = true;
+            continue;
+          }
+          // Any other is the estimate's, read for a margin listed without it
+          // (`openEndedColumnsFor`): beside an open-ended estimate, or as a 0 beside one annotated
+          // "-" (not computed), that margin is the sentinel its cell stands in for, as below.
+          if (OPEN_INTERVAL.test(annotation)) {
+            variables[code] = sentinel(ACS_OPEN_ENDED_MOE);
+          } else if (annotation === '-' && zero(code)) {
+            variables[code] = sentinel(ACS_NOT_COMPUTABLE_MOE);
+          }
+        }
         for (const varCode of rowCodes) {
           if (!varCode.endsWith('E')) continue;
           const moeCode = `${varCode.slice(0, -1)}M`;
           const est = variables[varCode];
-          const moe = variables[moeCode];
+          const moe = variables[moeCode] ?? margins.get(moeCode);
           if (!est || !moe) continue;
-          est.moe = moe.estimate;
-          // The open-ended MOE sentinel is the only signal that the estimate is a boundary.
+          // The -333333333 margin is the second signal, read where no annotation column was.
           if (est.estimate !== null && Number(rawValues.get(moeCode)) === ACS_OPEN_ENDED_MOE) {
             est.openEnded = true;
           }
+          // A withheld estimate has no margin either: acs/acs5 2009 writes 0 beside one it could
+          // not compute, where 2012 on write -222222222.
+          if (est.suppressed && zero(moeCode)) {
+            est.moe = null;
+            if (variables[moeCode]) variables[moeCode] = sentinel(ACS_NOT_COMPUTABLE_MOE);
+            continue;
+          }
+          if (!est.openEnded) {
+            est.moe = moe.estimate;
+            continue;
+          }
+          // An open-ended estimate has no margin, whatever is published beside it: acs/acs5 2009
+          // and acs/acs1 2005–2009 write 0, and acs/acs5 and acs/acs1 2010 "***", where later
+          // vintages write -333333333, so that cell reads as the sentinel it stands in for.
+          est.moe = null;
+          if (variables[moeCode]) variables[moeCode] = sentinel(ACS_OPEN_ENDED_MOE);
         }
       }
 

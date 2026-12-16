@@ -44,11 +44,12 @@ const NO_TERRITORY: TerritoryCoverage = { listed: [] };
 
 /**
  * Every registered dataset vintage, measured on 2026-12-03 with one `get=NAME&for=state:*` request
- * per vintage. The listed cells carrying no values were found with a measure requested for each
- * listed code: acs/acs5/subject 2011 answers the Island Areas with nulls, and acs/acs1/spp answers
- * Puerto Rico — and in 2016 and 2017 the Island Areas — with nulls (2009, 2011) or no row (from
- * 2012). Each vintage is spelled out rather than read from the dataset registry, so a vintage added
- * there has no entry until it is measured.
+ * per vintage, and pep/charv 2025 on 2026-12-16 with `POP` requested for every state. The listed
+ * cells carrying no values were found with a measure requested for each listed code:
+ * acs/acs5/subject 2011 answers the Island Areas with nulls, and acs/acs1/spp answers Puerto Rico —
+ * and in 2016 and 2017 the Island Areas — with nulls (2009, 2011) or no row (from 2012). Each
+ * vintage is spelled out rather than read from the dataset registry, so a vintage added there has
+ * no entry until it is measured.
  */
 const COVERAGE: ReadonlyArray<
   readonly [dataset: string, years: readonly number[], coverage: TerritoryCoverage]
@@ -69,7 +70,7 @@ const COVERAGE: ReadonlyArray<
     { listed: ['72'], withoutValues: ['72'] },
   ],
   ['acs/acs1/spp', [2016, 2017], { listed: ALL_TERRITORIES, withoutValues: ALL_TERRITORIES }],
-  ['pep/charv', [2023], PUERTO_RICO],
+  ['pep/charv', [2023, 2025], PUERTO_RICO],
   ['dec/pl', [2000, 2010, 2020], PUERTO_RICO],
   ['dec/dhc', [2020], PUERTO_RICO],
   ['dec/dp', [2020], PUERTO_RICO],

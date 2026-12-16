@@ -587,6 +587,145 @@ describe('census_search_variables on both surfaces', () => {
   });
 });
 
+describe('census_search_variables matches singular, plural, and possessive forms (#147)', () => {
+  const serveForms = () => {
+    const row = (label: string, concept: string) => ({
+      label,
+      concept,
+      predicateType: 'int',
+      group: label.includes('degree') ? 'B15003' : 'B08301',
+    });
+    routes['/data/2024/acs/acs5/variables.json'] = {
+      variables: {
+        B08301_001E: row('Estimate!!Total:', 'Means of Transportation to Work'),
+        B15003_022E: row(
+          "Estimate!!Total:!!Bachelor's degree",
+          'Educational Attainment for the Population 25 Years and Over',
+        ),
+      },
+    };
+  };
+
+  it('finds a possessive label for a query without the apostrophe, on both surfaces', async () => {
+    serveForms();
+
+    const result = await runToolContract(censusSearchVariables, { query: 'bachelors degree' });
+
+    const out = structured(result);
+    expect(out.variables.map((v) => v.variable_code)).toEqual(['B15003_022E', 'B15003_022M']);
+    expect(out.totalMatches).toBe(2);
+    expect(out.notice).toBeUndefined();
+    const text = textOf(result);
+    expect(text).toContain("### `B15003_022E`\n**Label:** Estimate!!Total:!!Bachelor's degree");
+    expect(text).not.toMatch(/every word/i);
+  });
+
+  it('keeps "mean" apart from "Means of Transportation" on both surfaces', async () => {
+    serveForms();
+
+    const result = await runToolContract(censusSearchVariables, { query: 'mean' });
+
+    expect(structured(result).variables).toEqual([]);
+    expect(structured(result).notice).toBe(
+      'No variables matched "mean". Try broader keywords or a different dataset.',
+    );
+    expect(textOf(result)).not.toContain('B08301');
+  });
+});
+
+describe('census_search_variables on a dictionary that gives no variable a concept of its own', () => {
+  /**
+   * pep/charv as published on each vintage: 2025 files every column under no table and gives none
+   * a concept; 2023 gives HISP and POPGROUP their table's concept, which holds "Race".
+   */
+  const servePep = () => {
+    const alldata =
+      'Vintage 2023 Annual Resident Population Estimates by Age, Sex, Race, and Hispanic Origin: April 1, 2020 to July 1, 2023';
+    const column = (label: string, concept?: string) => ({
+      label,
+      predicateType: 'string',
+      ...(concept ? { concept, group: 'PEP_ALLDATA' } : { group: 'N/A' }),
+    });
+    for (const [year, concept] of [
+      [2025, undefined],
+      [2023, alldata],
+    ] as const) {
+      routes[`/data/${year}/pep/charv/variables.json`] = {
+        variables: {
+          SEX: column('Sex Code'),
+          AGE: column('Age Group Code'),
+          SUMLEVEL: column('Summary Level code'),
+          POP: { label: 'Population Estimate', predicateType: 'int', group: 'N/A' },
+          HISP: column('Hispanic Origin Code', concept),
+          POPGROUP: column('Population Group', concept),
+        },
+      };
+    }
+  };
+  const LABELS_ONLY =
+    'pep/charv (2025) gives no variable a concept of its own, so keywords match variable labels alone. pep/charv (2023) does: search it with year: 2023 to match concepts too — codes can differ between vintages.';
+
+  it('says so on a zero-match result, naming the vintage that publishes concepts, on both surfaces', async () => {
+    servePep();
+
+    const result = await runToolContract(censusSearchVariables, {
+      query: 'race',
+      dataset: 'pep/charv',
+    });
+
+    const out = structured(result);
+    expect(out.variables).toEqual([]);
+    expect(out.notice).toBe(
+      `No variables matched "race". Try broader keywords or a different dataset. ${LABELS_ONLY}`,
+    );
+    expect(readNotice(result)).toBe(out.notice);
+  });
+
+  it('says so alone beside matches that need no other notice', async () => {
+    servePep();
+
+    const result = await runToolContract(censusSearchVariables, {
+      query: 'population',
+      dataset: 'pep/charv',
+    });
+
+    const out = structured(result);
+    expect(out.variables.map((v) => v.variable_code)).toEqual(['POP', 'POPGROUP']);
+    expect(out.notice).toBe(LABELS_ONLY);
+    expect(readNotice(result)).toBe(LABELS_ONLY);
+  });
+
+  it('ends the truncation guidance with it', async () => {
+    servePep();
+
+    const result = await runToolContract(censusSearchVariables, {
+      query: 'code',
+      dataset: 'pep/charv',
+      limit: 1,
+    });
+
+    const out = structured(result);
+    expect(out.truncated).toBe(true);
+    expect(out.notice).toMatch(/not shown/);
+    expect(out.notice?.endsWith(` ${LABELS_ONLY}`)).toBe(true);
+  });
+
+  it('says nothing of it on a vintage that publishes concepts', async () => {
+    servePep();
+
+    const result = await runToolContract(censusSearchVariables, {
+      query: 'race',
+      dataset: 'pep/charv',
+      year: 2023,
+    });
+
+    const out = structured(result);
+    expect(out.variables.map((v) => v.variable_code)).toEqual(['HISP', 'POPGROUP']);
+    expect(out.notice).toBeUndefined();
+    expect(textOf(result)).not.toContain('labels alone');
+  });
+});
+
 describe('census_search_variables matches a variable or table code (#63)', () => {
   const paths = () => calls.map((u) => u.pathname);
   const notHeld = () =>
@@ -951,6 +1090,96 @@ describe('census_get_variable on both surfaces', () => {
       '/data/2024/acs/acs5/variables/B19013_001EA.json',
       '/data/2024/acs/acs5/groups.json',
     ]);
+  });
+});
+
+describe('census_get_variable reads an entry as the codes it holds (#143)', () => {
+  const codesOf = (result: { structuredContent?: unknown }) =>
+    structured(result).variables.map((v) => v.variable_code);
+
+  /** Before, each entry was looked up whole and came back as one missing code. */
+  it.each([
+    'B19013_001E, B17001_002E',
+    'B19013_001E,B17001_002E',
+    'B19013_001E B17001_002E',
+    'b19013_001e; "B17001_002E".',
+  ])('looks up both codes of %j, in order', async (entry) => {
+    serveAcs();
+
+    const result = await runToolContract(censusGetVariable, { variables: [entry] });
+
+    expect(result.isError).toBeFalsy();
+    expect(codesOf(result)).toEqual(['B19013_001E', 'B17001_002E']);
+    expect(structured(result)).not.toHaveProperty('not_found');
+    const text = textOf(result);
+    expect(text).toContain('### `B19013_001E`');
+    expect(text).toContain('### `B17001_002E`');
+  });
+
+  it('keeps input order and repeats across entries, and ignores a blank entry', async () => {
+    serveAcs();
+
+    const result = await runToolContract(censusGetVariable, {
+      variables: ['B25077_001E;b19013_001e', '', '  ', 'B19013_001E.'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(codesOf(result)).toEqual(['B25077_001E', 'B19013_001E', 'B19013_001E']);
+    expect(result.structuredContent).not.toHaveProperty('not_found');
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each([[['']], [['', '  ']], [['\t\n']]])(
+    'answers an all-blank list %j with the empty-batch notice',
+    async (variables) => {
+      serveAcs();
+
+      const result = await runToolContract(censusGetVariable, { variables });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        variables: [],
+        notice: 'No variable codes were supplied.',
+      });
+      expect(textOf(result)).toContain('No variable codes were supplied.');
+    },
+  );
+
+  it('reports text that names no column as missing, in its place', async () => {
+    serveAcs();
+
+    const result = await runToolContract(censusGetVariable, {
+      variables: ['B01003-001E, B19013_001E', '-'],
+    });
+
+    expect(codesOf(result)).toEqual(['B19013_001E']);
+    expect(result.structuredContent).toMatchObject({
+      not_found: [{ code: 'B01003-001E' }, { code: '-' }],
+    });
+    expect(textOf(result)).toContain('B01003-001E');
+  });
+
+  it('sends no sibling lookup for text that names no column, and still sends one for a missing code', async () => {
+    serveAcs();
+    routes['/data/2024/acs/acs5/profile/variables/DP03_0062E.json'] = { name: 'DP03_0062E' };
+
+    // DP03_0062E-X shares DP03, the table of the missing code after it.
+    const result = await runToolContract(censusGetVariable, {
+      variables: ['DP03_0062E-X', 'DP03_0062E', 'B19013_001E'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(codesOf(result)).toEqual(['B19013_001E']);
+    expect((result.structuredContent as { not_found?: unknown }).not_found).toEqual([
+      { code: 'DP03_0062E-X' },
+      { code: 'DP03_0062E', dataset: 'acs/acs5/profile' },
+    ]);
+    const text = textOf(result);
+    expect(text).toContain('- DP03_0062E-X\n');
+    expect(text).toContain('- DP03_0062E — acs/acs5/profile');
+    expect(
+      calls.map((url) => url.pathname).filter((path) => /\/variables\/[^/]+\.json$/.test(path)),
+    ).toEqual(['/data/2024/acs/acs5/profile/variables/DP03_0062E.json']);
   });
 });
 
@@ -2019,26 +2248,27 @@ const invalidKeyPage = () =>
  * #131: pep/charv publishes an April estimates base and a July estimate for one geography, told
  * apart by MONTH, which the dataset does not mark required and labels with MONTH_DESC. The tool
  * enumerates it as it does a filter dimension with no value list: a wildcard group-by on the data
- * endpoint, labelled by that column. The variables.json shape is the live 2023 one, trimmed.
+ * endpoint, labelled by that column. The variables.json shape is the live 2025 one — the vintage a
+ * call that omits year reads (#146) — trimmed.
  */
 describe('census_list_predicate_values enumerates a dimension that separates records (#131)', () => {
-  const DATA = '/data/2023/pep/charv';
+  const DATA = '/data/2025/pep/charv';
 
   beforeEach(() => {
     routes[`${DATA}/variables.json`] = {
       variables: {
-        POP: { label: 'Population Estimate', predicateType: 'int', group: 'PEP_ALLDATA' },
+        POP: { label: 'Population Estimate', predicateType: 'int', group: 'N/A' },
         MONTH: {
           label: 'Vintage Month',
           predicateType: 'string',
-          group: 'PEP_ALLDATA',
+          group: 'N/A',
           attributes: 'MONTH_DESC',
         },
         YEAR: {
           label: 'Vintage Year',
           required: 'default displayed',
           predicateType: 'string',
-          group: 'PEP_ALLDATA',
+          group: 'N/A',
         },
         GEO_ID: { label: 'Geography', predicateType: 'string', group: 'N/A', attributes: 'NAME' },
         GEOCOMP: {
@@ -2482,6 +2712,66 @@ describe('the publication check stays one probe on every other dataset (characte
       '/data/2023/cbp',
     ]);
     expect(calls[1]?.searchParams.get('get')).toBe('EMP');
+  });
+});
+
+/**
+ * #146: the pep/charv 2025 dictionary files every column under group "N/A", so no table holds a
+ * measure to check POPGROUP's declared codes against, and they went back unchecked. POP, an int
+ * column filed under no table, answers the same national wildcard as 2023's tabled POP.
+ */
+describe('census_list_predicate_values checks pep/charv POPGROUP on both vintages (#146)', () => {
+  it.each([
+    [2023, 'PEP_SYASEX,PEP_AGESEX,PEP_ALLDATA', 'PEP_ALLDATA'],
+    [2025, 'N/A', 'N/A'],
+  ])('checks %i POPGROUP codes against POP, on both surfaces', async (year, shared, alldata) => {
+    routes[`/data/${year}/pep/charv/variables.json`] = {
+      variables: {
+        POP: { label: 'Population Estimate', predicateType: 'int', group: shared },
+        MEDAGE: { label: 'Median Age', predicateType: 'float', group: alldata },
+        POPGROUP: {
+          label: 'Population Group',
+          required: 'default displayed',
+          predicateType: 'string',
+          group: alldata,
+          attributes: 'POPGROUP_LABEL',
+          values: {
+            item: {
+              '001': 'Total population',
+              '002': 'White alone',
+              '1002': 'European alone',
+            },
+          },
+        },
+        YEAR: {
+          label: 'Vintage Year',
+          required: 'default displayed',
+          predicateType: 'string',
+          group: shared,
+        },
+        STATE: { label: 'State', group: 'N/A' },
+      },
+    };
+    routes[`/data/${year}/pep/charv`] = popgroupRows('POP', ['001', '002']);
+
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'POPGROUP',
+      dataset: 'pep/charv',
+      year,
+    });
+
+    const out = predicateValuesOut(result);
+    expect(out.values?.map((v) => v.code)).toEqual(['001', '002']);
+    expect(out.source).toBe('dataset_dictionary_verified');
+    expect(out.notice).toContain('declares 3 POPGROUP codes and publishes rows for 2');
+    const text = textOf(result);
+    expect(text).toContain('**source:** `dataset_dictionary_verified`');
+    expect(text).not.toContain('1002');
+    const [probe, ...more] = dataRequests(`/data/${year}/pep/charv`);
+    expect(more).toEqual([]);
+    expect(probe?.searchParams.get('get')).toBe('POP');
+    expect(probe?.searchParams.get('POPGROUP')).toBe('*');
+    expect(probe?.searchParams.get('for')).toBe('us:1');
   });
 });
 

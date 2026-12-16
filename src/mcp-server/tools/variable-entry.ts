@@ -96,7 +96,7 @@ export function renderVariable(code: string, entry: VariableEntry): string {
   } else {
     const moe = entry.moe != null ? ` ± ${formatNumber(entry.moe)}` : '';
     const openEnded = entry.open_ended
-      ? " (open-ended: the median falls in the lowest or highest interval, so this figure is that interval's boundary)"
+      ? ' (open-ended: it falls in the lowest or highest interval of its distribution, so this figure stands for that interval rather than an exact value)'
       : '';
     const flag = entry.flag ? ` [flag ${entry.flag.code}: ${entry.flag.meaning}]` : '';
     text = `${entry.estimate === null ? 'N/A' : formatNumber(entry.estimate)}${moe}${openEnded}${flag}`;

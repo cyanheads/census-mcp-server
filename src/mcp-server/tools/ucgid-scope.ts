@@ -4,7 +4,11 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { getCensusApiService } from '@/services/census-api/census-api-service.js';
+import {
+  getCensusApiService,
+  getColumnsFor,
+  type QueryColumns,
+} from '@/services/census-api/census-api-service.js';
 import type { CensusRequestContext } from '@/services/census-api/census-request.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
 import { getVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
@@ -61,12 +65,51 @@ export function renderGeographyCodes(
   return lines;
 }
 
-/** Only the current page needs follow-up instructions for the codes it displays. */
-export function directVtdNotices(rows: z.infer<typeof directGeographyFields>[]): string[] {
+/**
+ * Why a direct voting district query read no VTD column: the vintage's variables do not list it
+ * (`unpublished`), or the codes requested left it no spare column of the 50-column limit
+ * (`no_room`, with the most codes that leave it one).
+ */
+export type VtdGap = { reason: 'unpublished' } | { reason: 'no_room'; maxVariables: number };
+
+/**
+ * The gap, if any, in the request `queryData` sent. VTD takes the spare column left after every
+ * other one (`getColumnsFor`), and a requested table that returns it costs none. dec/pl, the only
+ * dataset with direct codes, publishes no flag, annotation, or label column, so each code takes
+ * one column of the call's `codeRoom` and VTD the one more it needs.
+ */
+export function vtdGapFor(
+  request: QueryColumns,
+  published: boolean,
+  codeRoom: number,
+): VtdGap | undefined {
+  if (!published) return { reason: 'unpublished' };
+  if (request.group?.columns.includes('VTD') || getColumnsFor(request, true).includes('VTD')) {
+    return;
+  }
+  return { reason: 'no_room', maxVariables: codeRoom - 1 };
+}
+
+const DIRECT_VTD_LISTING =
+  'call census_query_data in the same vintage without ucgid, using geography_level "voting district", geography_fips "*", parent_fips (state) and county_fips. Include GEO_ID to match the district. If the listing also lacks a code, keep using ucgid.';
+
+/**
+ * Only the current page needs follow-up instructions for the codes it displays. Fewer codes bring
+ * VTD back only when the limit left it out (`gap`); a code missing from a response that carried
+ * the column, or from a vintage that publishes none, needs the voting district listing instead.
+ */
+export function directVtdNotices(
+  rows: z.infer<typeof directGeographyFields>[],
+  gap?: VtdGap,
+): string[] {
   const notices: string[] = [];
   if (rows.some((row) => row.direct_geography_fips === undefined)) {
     notices.push(
-      'Direct voting district codes are unavailable for some rows on this page. Retry with fewer variables to leave room for VTD under the 50-column limit, or call census_query_data in the same vintage without ucgid, using geography_level "voting district", geography_fips "*", parent_fips (state) and county_fips. Include GEO_ID to match the district. If the listing also lacks a code, keep using ucgid.',
+      gap?.reason === 'no_room'
+        ? `Direct voting district codes are unavailable on this page: the codes requested left the VTD column that carries them no room under the 50-column limit. Retry with at most ${gap.maxVariables} variables to leave room for it, or ${DIRECT_VTD_LISTING}`
+        : gap?.reason === 'unpublished'
+          ? `Direct voting district codes are unavailable on this page: this vintage's variables do not list the VTD column that carries them. To find them, ${DIRECT_VTD_LISTING}`
+          : `Direct voting district codes are unavailable for some rows on this page: the response carried no VTD value for them. To find them, ${DIRECT_VTD_LISTING}`,
     );
   }
   if (rows.some(({ direct_geography_fips: code }) => code?.includes('.') || code?.includes('/'))) {

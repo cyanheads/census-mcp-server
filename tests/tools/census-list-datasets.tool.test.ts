@@ -160,19 +160,22 @@ describe('censusListDatasets', () => {
   );
 
   /**
-   * The Census API publishes one pep/charv vintage. Its 2020 through 2022 numbers are values of
-   * that vintage's own YEAR dimension, so advertising them as vintages sent a caller at a
-   * variables.json path that 404s.
+   * The Census API publishes two pep/charv vintages, 2023 and 2025, and no 2024. The estimate years
+   * in between are values of each vintage's own YEAR dimension, so advertising them as vintages sent
+   * a caller at a variables.json path that 404s (#28). A later vintage revises the whole series back
+   * to 2020, so the description says not to read two vintages as one trend (#146).
    */
-  it('advertises the single pep/charv vintage the API publishes', async () => {
+  it('advertises the pep/charv vintages the API publishes', async () => {
     const ctx = createMockContext();
     const result = await censusListDatasets.handler(censusListDatasets.input.parse({}), ctx);
     const pep = result.datasets.find((d) => d.dataset_id === 'pep/charv');
 
-    expect(pep?.available_years).toEqual([2023]);
+    expect(pep?.available_years).toEqual([2023, 2025]);
     // The years that are gone from the list have to be reachable some other way.
     expect(pep?.description).toContain('YEAR');
-    expect(pep?.description).toContain('2020 through 2023');
+    expect(pep?.description).toContain('2020 through 2025');
+    expect(pep?.description).toContain('replaces');
+    expect(pep?.description).toContain('not as a trend');
   });
 
   it('advertises exactly the years the query path serves', async () => {

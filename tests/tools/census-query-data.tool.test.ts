@@ -1652,8 +1652,8 @@ describe('censusQueryData', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: {
         reason: 'year_not_available',
-        availableYears: [2023],
-        recovery: { hint: expect.stringContaining('2023') },
+        availableYears: [2023, 2025],
+        recovery: { hint: expect.stringContaining('2023, 2025') },
       },
     });
     expect(mockCheckGeography).not.toHaveBeenCalled();
@@ -2028,14 +2028,8 @@ describe('censusQueryData', () => {
     expect(text).not.toMatch(/secret/i);
   });
 
-  it('injection attempt in variable codes is safely forwarded', async () => {
-    const { McpError, JsonRpcErrorCode: codes } = await import('@cyanheads/mcp-ts-core/errors');
-    mockQueryData.mockRejectedValue(
-      new McpError(codes.ValidationError, 'Invalid variable code', {
-        reason: 'variable_not_found',
-      }),
-    );
-
+  /** The entry splits into codes; the `--` among them names no column and stops the call. */
+  it('refuses an injection attempt in variable codes before any request', async () => {
     const ctx = createMockContext({ errors: censusQueryData.errors });
     const injectionPayload = "B19013_001E'; DROP TABLE vars; --";
     const input = censusQueryData.input.parse({
@@ -2044,8 +2038,11 @@ describe('censusQueryData', () => {
       geography_fips: '06',
     });
     await expect(censusQueryData.handler(input, ctx)).rejects.toMatchObject({
-      code: codes.ValidationError,
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'variable_not_found', missingCodes: ['--'] },
     });
+    expect(mockCheckGeography).not.toHaveBeenCalled();
+    expect(mockQueryData).not.toHaveBeenCalled();
   });
 
   it('accepts 49 variables, the most NAME leaves room for — boundary accepted', async () => {

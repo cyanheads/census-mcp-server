@@ -1973,7 +1973,7 @@ describe('censusCompareGeographies', () => {
 
     await expect(censusCompareGeographies.handler(input, ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
-      data: { reason: 'year_not_available', availableYears: [2023] },
+      data: { reason: 'year_not_available', availableYears: [2023, 2025] },
     });
     expect(mockCheckGeography).not.toHaveBeenCalled();
     expect(mockQueryData).not.toHaveBeenCalled();
@@ -2519,7 +2519,7 @@ describe('censusCompareGeographies — datasets that publish several records per
     )) as { message: string; data: { recovery: { hint: string } } };
 
     expect(error.message).toBe(
-      'pep/charv (2023) returned 2 rows for each state, so a ranking would list every one of them more than once with different values.',
+      'pep/charv (2025) returned 2 rows for each state, so a ranking would list every one of them more than once with different values.',
     );
     expect(error.data.recovery.hint).toBe(
       'Add the record you want to predicates, e.g. {"MONTH": "7"} — MONTH took "4" (April) and "7" (July) in this response. census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.',
@@ -2766,5 +2766,121 @@ describe('censusCompareGeographies — a blank geography_level', () => {
       });
       expect(mockQueryData).not.toHaveBeenCalled();
     });
+  });
+});
+
+/**
+ * #148: with a denominator, every rank comes from the share rather than sort_by's own value — the
+ * remainder rule, the subset rank, and the share a remainder row still carries. The share's values
+ * and the relation of its parts are tabled at their own seams (share-estimate, relateShareParts);
+ * these cases prove only that the ranking reads them.
+ */
+describe('censusCompareGeographies — ranking on a share (#148)', () => {
+  const mockRelateShareParts = vi.fn();
+
+  beforeEach(async () => {
+    const { getVariableCacheService } = await import(
+      '@/services/variable-cache/variable-cache-service.js'
+    );
+    const service = vi.mocked(getVariableCacheService)();
+    vi.mocked(getVariableCacheService).mockReturnValue({
+      ...service,
+      relateShareParts: mockRelateShareParts,
+    } as never);
+    mockRelateShareParts.mockResolvedValue({ nested: true, notComputed: [] });
+  });
+
+  /** A county subdivision row of households and of households with no internet access. */
+  const row = (geoid: string, part: number, total: number) => ({
+    geographyName: `Subdivision ${geoid}`,
+    geographyFips: geoid.slice(-5),
+    geographyGeoid: geoid,
+    variables: {
+      B28002_013E: { estimate: part, suppressed: false },
+      B28002_001E: { estimate: total, suppressed: false },
+    },
+  });
+  /** The placeholder 00000 holds the highest share and the most households of no internet access. */
+  const rows = () => [
+    row('2600100000', 9, 10),
+    row('2600112345', 50, 1000),
+    row('2600154321', 30, 100),
+    row('2600167890', 80, 400),
+  ];
+  const compare = (input: Record<string, unknown> = {}) =>
+    runToolContract(censusCompareGeographies, {
+      variables: ['B28002_013E'],
+      denominator: 'B28002_001E',
+      geography_level: 'county subdivision',
+      within: '26',
+      within_county: '*',
+      ...input,
+    });
+  type Ranked = {
+    rows: Array<{
+      geography_geoid: string;
+      rank: number;
+      scope_rank?: number;
+      share?: { percent: number | null };
+    }>;
+  };
+  const ranked = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as Ranked).rows.map((r) => [r.geography_geoid, r.rank, r.scope_rank]);
+
+  it('ranks the shares and keeps a placeholder last, in either direction', async () => {
+    mockQueryData.mockResolvedValue(rows());
+
+    const desc = await compare();
+    // The count alone would rank 2600167890 first.
+    expect(ranked(desc)).toEqual([
+      ['2600154321', 1, undefined],
+      ['2600167890', 2, undefined],
+      ['2600112345', 3, undefined],
+      ['2600100000', 4, undefined],
+    ]);
+    // The placeholder keeps its share, which ranks nothing.
+    expect((desc.structuredContent as Ranked).rows[3]?.share?.percent).toBe(90);
+    expect(mockRelateShareParts).toHaveBeenCalledWith(
+      'B28002_013E',
+      'B28002_001E',
+      'acs/acs5',
+      expect.any(Number),
+      expect.anything(),
+    );
+
+    const asc = await compare({ sort_dir: 'asc' });
+    expect(ranked(asc).map(([geoid, rank]) => [geoid, rank])).toEqual([
+      ['2600112345', 1],
+      ['2600167890', 2],
+      ['2600154321', 3],
+      ['2600100000', 4],
+    ]);
+  });
+
+  it('gives a subset its rank among the shares and scope_rank among the fetched scope', async () => {
+    mockQueryData.mockResolvedValue(rows());
+
+    const result = await compare({
+      geographies: ['2600112345', '2600100000'],
+      limit: 1,
+      offset: 1,
+    });
+
+    expect(ranked(result)).toEqual([['2600100000', 2, 4]]);
+    expect(result.structuredContent).toMatchObject({ totalCount: 2, scopeCount: 4 });
+  });
+
+  it('asks nothing of the relation without a denominator', async () => {
+    mockQueryData.mockResolvedValue(rows());
+
+    const result = await compare({ denominator: undefined });
+
+    expect(ranked(result).map(([geoid]) => geoid)).toEqual([
+      '2600167890',
+      '2600112345',
+      '2600154321',
+      '2600100000',
+    ]);
+    expect(mockRelateShareParts).not.toHaveBeenCalled();
   });
 });

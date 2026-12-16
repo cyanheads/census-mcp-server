@@ -6,6 +6,13 @@
 /** A single variable entry from Census variables.json. */
 export interface CensusVariable {
   /**
+   * Annotation column published beside this ACS estimate (e.g. "B25077_001EA"), as its
+   * variables.json `attributes` lists it. Beside a median, quartile, or quintile upper limit it
+   * writes the open-ended interval the estimate stands for ("2,000,000+", "1939-"). ACS estimates
+   * only.
+   */
+  annotationAttribute?: string;
+  /**
    * Column this attribute column annotates or flags, as the per-variable endpoint publishes it
    * (e.g. "B19013_001E" for `B19013_001EA`). Present on attribute columns and ACS margins of
    * error only.
@@ -19,6 +26,13 @@ export interface CensusVariable {
   attributeType?: string;
   /** Variable code (e.g., "B19013_001E"). */
   code: string;
+  /**
+   * True for a column of codes rather than measures (`isCodeColumn`): a geography code (`STATE`
+   * "01"), a category code (`pep/charv` `AGE` "0100", `cbp` `NAICS2017` "722511"), or an
+   * identifier (`GEO_ID`, `geoinfo` `STATENS` "01779804"). The data tools return its cells as the
+   * text the dataset writes, leading zeros included, so a code passes back as a predicate.
+   */
+  codeColumn?: true;
   /**
    * Concept of the table the variable belongs to (e.g., "Median Household Income in the Past 12
    * Months"). Absent on a column shared across tables (`GEO_ID`, the `ecnbasic` measures): its
@@ -37,9 +51,10 @@ export interface CensusVariable {
   flagAttribute?: string;
   /**
    * Table the variable belongs to, as variables.json names it (e.g. "T01001" on `dec/ddhca`,
-   * "CB2300CBP" on `cbp`), or `"N/A"` for the geography and metadata columns that belong to no
-   * table. Which table a query reads decides how many of a dimension's codes come back, so this
-   * is what picks the probe variables in `findPublicationProbes`.
+   * "CB2300CBP" on `cbp`), or `"N/A"` for a column in no table: the geography and metadata
+   * columns, and on dictionaries that file every column that way (`pep/charv` 2025, `nonemp`
+   * 1997–2007) the measures too. Which table a query reads decides how many of a dimension's codes
+   * come back, so this is what picks the probe variables in `findPublicationProbes`.
    */
   group?: string;
   /** Human-readable label (e.g., "Estimate!!Median household income in the past 12 months"). */
@@ -149,7 +164,8 @@ export interface RawVariableEntry {
   group?: string;
   label: string;
   limit?: number;
-  predicateType?: string;
+  /** Absent, or null, on the geography columns and some table columns (`dec/pl` 2010 `P001001`). */
+  predicateType?: string | null;
   /** Present (as "default displayed") when the API defaults this dimension instead of erroring. */
   required?: string;
   /** Published code→label map, on the few dimensions that carry one. */

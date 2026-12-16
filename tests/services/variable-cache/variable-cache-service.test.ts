@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusCallContext } from '@/services/census-api/census-request.js';
 import type { CensusVariable } from '@/services/variable-cache/types.js';
 import {
+  annotationColumnsFor,
+  CONCEPT_VINTAGES,
   DATASET_AVAILABLE_YEARS,
   DATASET_LATEST_YEARS,
   describeAmbiguousRows,
@@ -26,6 +28,7 @@ import {
   getVariableCacheService,
   initVariableCacheService,
   isAcsDataset,
+  isCodeColumn,
   isFilterDimension,
   isRecordDimension,
   KNOWN_DATASETS,
@@ -33,8 +36,11 @@ import {
   latestYearOf,
   resolveDataset,
   SIBLING_LOOKUP_DEADLINE_MS,
+  shareColumnsFor,
+  splitUnsetDimensions,
   VariableCacheService,
 } from '@/services/variable-cache/variable-cache-service.js';
+import { codeToken, rankVariables } from '@/services/variable-cache/variable-search.js';
 
 vi.mock('@/config/server-config.js', () => ({
   getDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
@@ -1122,6 +1128,175 @@ describe('VariableCacheService.findPublicationProbes', () => {
 
     expect(probes).toEqual([]);
   });
+
+  /**
+   * Characterization: pep/charv 2023 files POP under its three tables at once, so the comma-joined
+   * group is one table here and its only int column is the probe.
+   */
+  it('probes pep/charv 2023 with POP, filed under its three tables at once', async () => {
+    queue(pepCharvLiveJson);
+
+    const probes = await service.findPublicationProbes('pep/charv', 2023, createMockContext());
+
+    expect(probes).toEqual(['POP']);
+  });
+
+  /**
+   * Characterization, the side of the no-table rule it must leave alone: a dataset with a measure in
+   * a table keeps probing with that measure, even beside an int column filed under no table.
+   */
+  it('keeps a tabled measure ahead of an int column filed under no table', async () => {
+    queue({
+      variables: {
+        NRCPTOT: { label: 'Receipts', predicateType: 'int', group: 'N/A' },
+        NESTAB: { label: 'Establishments', predicateType: 'int' },
+        T01001_001N: { label: 'Total', predicateType: 'int', group: 'T01001' },
+      },
+    });
+
+    const probes = await service.findPublicationProbes('dec/ddhca', 2020, createMockContext());
+
+    expect(probes).toEqual(['T01001_001N']);
+  });
+
+  /**
+   * The 2025 vintage files every column under `group: "N/A"`, so no table holds POP. Finding no
+   * probe returned all 5,545 declared POPGROUP codes unchecked, where 2023 returns the ones the
+   * dataset publishes; POP, an int column filed under no table, answers the same wildcard.
+   */
+  it('probes pep/charv 2025 with POP, an int column filed under no table', async () => {
+    queue(pepCharv2025Json);
+
+    const probes = await service.findPublicationProbes('pep/charv', 2025, createMockContext());
+
+    expect(probes).toEqual(['POP']);
+  });
+
+  /**
+   * Characterization, the other side of the no-table rule: a required int and a float filed under no
+   * table are no probe, so nothing to check against stays nothing rather than a guess.
+   */
+  it('finds no probe when nothing filed under no table is an int measure', async () => {
+    queue({
+      variables: {
+        AGE: { label: 'Age', required: 'default displayed', predicateType: 'int', group: 'N/A' },
+        MEDAGE: { label: 'Median Age', predicateType: 'float', group: 'N/A' },
+        YEAR: { label: 'Vintage Year', predicateType: 'string', group: 'N/A' },
+      },
+    });
+
+    const probes = await service.findPublicationProbes('pep/charv', 2023, createMockContext());
+
+    expect(probes).toEqual([]);
+  });
+});
+
+/**
+ * pep/charv 2025 as variables.json publishes it (api.census.gov, 2026-12-16), POPGROUP's 5,545
+ * `values` trimmed to two: the 2023 vintage's 19 columns with the same types, required flags, and
+ * label attributes, but every one filed under `group: "N/A"` and none carrying a concept.
+ */
+const pepCharv2025Json = {
+  variables: {
+    AGE: {
+      label: 'Age Group Code',
+      required: 'default displayed',
+      predicateType: 'string',
+      group: 'N/A',
+      attributes: 'AGE_DESC',
+    },
+    CBSA: { label: 'Metropolitan/Micropolitan Statistical Area', group: 'N/A' },
+    COUNTY: { label: 'County', group: 'N/A' },
+    CSA: { label: 'Combined Statistical Area', group: 'N/A' },
+    GEOCOMP: {
+      label: 'GEO_ID Component',
+      required: 'default displayed',
+      predicateType: 'string',
+      group: 'N/A',
+    },
+    GEO_ID: { label: 'Geography', predicateType: 'string', group: 'N/A', attributes: 'NAME' },
+    HISP: {
+      label: 'Hispanic Origin Code',
+      required: 'default displayed',
+      predicateType: 'string',
+      group: 'N/A',
+      attributes: 'HISP_DESC',
+    },
+    MEDAGE: { label: 'Median Age', predicateType: 'float', group: 'N/A' },
+    METDIV: { label: 'Metropolitan Division', group: 'N/A' },
+    MONTH: {
+      label: 'Vintage Month',
+      predicateType: 'string',
+      group: 'N/A',
+      attributes: 'MONTH_DESC',
+    },
+    NATION: { label: 'Nation', group: 'N/A' },
+    POP: { label: 'Population Estimate', predicateType: 'int', group: 'N/A' },
+    POPGROUP: {
+      label: 'Population Group',
+      required: 'default displayed',
+      predicateType: 'string',
+      group: 'N/A',
+      attributes: 'POPGROUP_LABEL',
+      values: { item: { '001': 'Total population', '002': 'White alone' } },
+    },
+    REGION: { label: 'Region', group: 'N/A' },
+    SEX: {
+      label: 'Sex Code',
+      required: 'default displayed',
+      predicateType: 'string',
+      group: 'N/A',
+      attributes: 'SEX_DESC',
+    },
+    STATE: { label: 'State', group: 'N/A' },
+    SUMLEVEL: { label: 'Summary Level code', predicateType: 'string', group: 'N/A' },
+    UNIVERSE: {
+      label: 'Universe',
+      predicateType: 'string',
+      group: 'N/A',
+      attributes: 'UNIVERSE_DESC',
+    },
+    YEAR: {
+      label: 'Vintage Year',
+      required: 'default displayed',
+      predicateType: 'string',
+      group: 'N/A',
+    },
+    for: { label: "Census API FIPS 'for' clause", predicateType: 'fips-for', group: 'N/A' },
+    in: { label: "Census API FIPS 'in' clause", predicateType: 'fips-in', group: 'N/A' },
+    ucgid: {
+      label: 'Uniform Census Geography Identifier clause',
+      predicateType: 'ucgid',
+      group: 'N/A',
+    },
+  },
+};
+
+/**
+ * #146: the 2025 dictionary files its columns differently from 2023's, but the data tools read the
+ * same dimensions from it: the five filters 2023 declares, MONTH and UNIVERSE as the columns that
+ * separate records, and POP and MEDAGE as measures rather than code columns (#141).
+ */
+describe('VariableCacheService — the pep/charv 2025 dictionary (#146)', () => {
+  it('reads the filter and record dimensions 2023 declares, and POP and MEDAGE as measures', async () => {
+    queue(pepCharv2025Json);
+    const ctx = createMockContext();
+
+    const filters = await service.getFilterDimensions('pep/charv', 2025, ctx);
+    const records = await service.getRecordDimensions('pep/charv', 2025, ctx);
+    const measures = await service.getVariablesByCode(['POP', 'MEDAGE'], 'pep/charv', 2025, ctx);
+
+    expect(filters.map((d) => d.code)).toEqual(['AGE', 'HISP', 'POPGROUP', 'SEX', 'YEAR']);
+    expect(records).toEqual([
+      { code: 'MONTH', label: 'Vintage Month', labelAttribute: 'MONTH_DESC' },
+      { code: 'UNIVERSE', label: 'Universe', labelAttribute: 'UNIVERSE_DESC' },
+    ]);
+    expect(measures.variables.map((v) => [v.code, v.codeColumn ?? false])).toEqual([
+      ['POP', false],
+      ['MEDAGE', false],
+    ]);
+    expect(requestedUrls).toEqual(['https://api.census.gov/data/2025/pep/charv/variables.json']);
+  });
 });
 
 describe('describeUnsetPredicates', () => {
@@ -1235,6 +1410,20 @@ describe('describeUnsetPredicates', () => {
     expect(text).toContain('YEAR (Vintage Year) — the API applied "2020"');
     expect(text).toContain('{"YEAR": "2023"}');
     expect(text).toContain('applied_filters');
+  });
+
+  /** #146: the 2025 vintage applies the same 2020 default, and its own year is 2025. */
+  it('names the applied 2020 estimate year and the 2025 filter on the 2025 vintage', () => {
+    const text = describeUnsetPredicates(
+      [{ code: 'YEAR', label: 'Vintage Year' }],
+      'pep/charv',
+      2025,
+      { YEAR: '2020' },
+    );
+    expect(text).toContain('YEAR (Vintage Year) — the API applied "2020"');
+    expect(text).toContain(
+      `Set predicates {"YEAR": "2025"} to select the vintage's own estimate year`,
+    );
   });
 });
 
@@ -1567,14 +1756,21 @@ describe('describeUnmatchedPredicateValues (#114)', () => {
 });
 
 describe('knownAppliedFilterDefaults', () => {
-  it('reports YEAR only for the 2023 vintage while neither selected nor filtered', () => {
-    expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP'], { MONTH: '7' })).toEqual({
-      YEAR: '2020',
-    });
-    expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP', 'YEAR'])).toEqual({});
-    for (const YEAR of ['2023', '*', ['2020', '2023']]) {
-      expect(knownAppliedFilterDefaults('pep/charv', 2023, ['POP'], { YEAR })).toEqual({});
-    }
+  /** #146: the 2025 vintage applies the same YEAR 2020 default (api.census.gov, 2026-12-16). */
+  it.each([2023, 2025])(
+    'reports YEAR for the pep/charv %i vintage while neither selected nor filtered',
+    (vintage) => {
+      expect(knownAppliedFilterDefaults('pep/charv', vintage, ['POP'], { MONTH: '7' })).toEqual({
+        YEAR: '2020',
+      });
+      expect(knownAppliedFilterDefaults('pep/charv', vintage, ['POP', 'YEAR'])).toEqual({});
+      for (const YEAR of [String(vintage), '*', ['2020', String(vintage)]]) {
+        expect(knownAppliedFilterDefaults('pep/charv', vintage, ['POP'], { YEAR })).toEqual({});
+      }
+    },
+  );
+
+  it('reports nothing for a pep/charv year with no vintage, or another dataset', () => {
     expect(knownAppliedFilterDefaults('pep/charv', 2024, ['POP'])).toEqual({});
     expect(knownAppliedFilterDefaults('cbp', 2023, ['ESTAB'])).toEqual({});
   });
@@ -2293,7 +2489,10 @@ describe('VariableCacheService — a vintage the dataset does not serve', () => 
  * `year` to a different vintage, so the defaults are pinned rather than recomputed by the test.
  */
 describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
-  /** #91: the 2025 ACS 1-year vintages and nonemp 2024; #92: geoinfo's newest vintage. */
+  /**
+   * #91: the 2025 ACS 1-year vintages and nonemp 2024; #92: geoinfo's newest vintage; #146: the
+   * pep/charv 2025 vintage.
+   */
   it('defaults each dataset to its newest published vintage', () => {
     expect(DATASET_LATEST_YEARS).toEqual({
       'acs/acs5': 2024,
@@ -2306,7 +2505,7 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
       'acs/acs1/cprofile': 2025,
       'acs/acsse': 2025,
       'acs/acs1/spp': 2025,
-      'pep/charv': 2023,
+      'pep/charv': 2025,
       'dec/pl': 2020,
       'dec/dhc': 2020,
       'dec/dp': 2020,
@@ -2328,7 +2527,7 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
     ['acs/acs5', 2024],
     ['acs/acs1', 2025],
     ['dec/pl', 2020],
-    ['pep/charv', 2023],
+    ['pep/charv', 2025],
   ])('latestYearOf(%s) is %i', (dataset, year) => {
     expect(latestYearOf(dataset)).toBe(year);
   });
@@ -2384,9 +2583,14 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
       ],
     ],
     ['geoinfo', [2020, 2021, 2022, 2023, 2024, 2025]],
-  ])('serves %s for the vintages it can be queried for (#43, #52, #91, #92)', (dataset, years) => {
-    expect(DATASET_AVAILABLE_YEARS[dataset]).toEqual(years);
-  });
+    // #146: no 2024 vintage — variables.json answers 404 for it.
+    ['pep/charv', [2023, 2025]],
+  ])(
+    'serves %s for the vintages it can be queried for (#43, #52, #91, #92, #146)',
+    (dataset, years) => {
+      expect(DATASET_AVAILABLE_YEARS[dataset]).toEqual(years);
+    },
+  );
 
   /**
    * Checked against api.census.gov/data/<year>.json on 2026-11-15: these vintages are published and
@@ -2402,7 +2606,10 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
     ['nonemp', 2024],
     ['geoinfo', 2020],
     ['geoinfo', 2025],
-  ])('asks the Census API for %s %i (#91, #92)', async (dataset, year) => {
+    // #146, checked 2026-12-16.
+    ['pep/charv', 2023],
+    ['pep/charv', 2025],
+  ])('asks the Census API for %s %i (#91, #92, #146)', async (dataset, year) => {
     await service.checkPredicates({ dataset, year, supplied: [] }, createMockContext());
 
     expect(requestedUrls).toEqual([
@@ -2593,6 +2800,59 @@ describe('VariableCacheService.lookupVariables', () => {
     expect(found.get('B19013_001M')?.label).toContain('Margin of Error');
     expect(found.has('B19013_001EA')).toBe(false);
   });
+
+  /**
+   * #142: an estimate's annotation column, recorded only where variables.json lists it — the
+   * Census API answers a column it does not publish with a 400.
+   */
+  const entry = (label: string, code: string, attributes: string) => ({
+    [code]: { label, predicateType: 'int', group: code.split('_')[0], attributes },
+  });
+
+  it.each([
+    [
+      'an ACS estimate',
+      ['acs/acs5', 2024],
+      entry('Estimate!!Median value (dollars)', 'B25077_001E', 'B25077_001EA,B25077_001M'),
+      'B25077_001EA',
+    ],
+    [
+      'a comparison profile estimate, listed beside no margin',
+      ['acs/acs5/cprofile', 2024],
+      entry('Median household income (dollars)', 'CP03_2024_062E', 'CP03_2024_062EA'),
+      'CP03_2024_062EA',
+    ],
+    [
+      'an ACS estimate that lists no annotation column',
+      ['acs/acs5', 2024],
+      entry('Estimate!!Median value (dollars)', 'B25077_001E', 'B25077_001M,B25077_001MA'),
+      undefined,
+    ],
+    [
+      'a decennial count, whose annotation is no ACS one',
+      ['dec/dhc', 2020],
+      entry(' !!Median age --!!Total', 'P13_001N', 'P13_001NA'),
+      undefined,
+    ],
+  ] as const)(
+    'records the annotation column of %s',
+    async (_name, [dataset, year], variables, expected) => {
+      queue({ variables });
+      const [code = ''] = Object.keys(variables);
+      const margin = `${code.slice(0, -1)}M`;
+
+      const found = await service.lookupVariables(
+        [code, margin],
+        dataset,
+        year,
+        createMockContext(),
+      );
+
+      expect(found.get(code)?.annotationAttribute).toBe(expected);
+      // A margin of error is never an estimate with an annotation of its own.
+      expect(found.get(margin)?.annotationAttribute).toBeUndefined();
+    },
+  );
 });
 
 /**
@@ -2766,6 +3026,148 @@ describe('record-row notices over a wildcarded dimension', () => {
     expect(text).toContain('one row per category of SEX');
     expect(text).toContain('MONTH separates them');
     expect(text).toContain('{"MONTH": "7"}');
+  });
+});
+
+/**
+ * #140: a filter dimension whose bare code a request sends in get= comes back once per category, as
+ * a "*" predicate does, so it takes no default. The rule reads each dataset's declared dimensions
+ * against the columns sent, so it is tabled here once for every dataset that declares them.
+ */
+describe('a filter dimension named in variables is a breakdown, not a default (#140)', () => {
+  const unset = (...codes: string[]) =>
+    codes.map((code) => ({ code, label: `${code} label`, labelAttribute: `${code}_LABEL` }));
+  const cbp = ['EMPSZES', 'LFO', 'NAICS2017'];
+  const charv = ['AGE', 'HISP', 'POPGROUP', 'SEX', 'YEAR'];
+
+  it.each([
+    ['cbp', cbp, ['ESTAB', 'EMPSZES'], ['EMPSZES']],
+    ['cbp, two at once', cbp, ['ESTAB', 'LFO', 'EMPSZES'], ['EMPSZES', 'LFO']],
+    ['ecnbasic', ['NAICS2022', 'TAXSTAT', 'TYPOP'], ['ESTAB', 'NAICS2022'], ['NAICS2022']],
+    ['nonemp', ['LFO', 'NAICS2022', 'RCPSZES'], ['NESTAB', 'RCPSZES'], ['RCPSZES']],
+    ['pep/charv (either vintage) YEAR', charv, ['POP', 'YEAR'], ['YEAR']],
+    ['pep/charv (either vintage) AGE and SEX', charv, ['POP', 'SEX', 'AGE'], ['AGE', 'SEX']],
+    ['acs/acs1/spp', ['POPGROUP'], ['S0201_001E', 'POPGROUP'], ['POPGROUP']],
+    ['dec/ddhca', ['POPGROUP'], ['T02001_001N', 'POPGROUP'], ['POPGROUP']],
+    ['dec/ddhcb', ['POPGROUP'], ['T03001_001N', 'POPGROUP'], ['POPGROUP']],
+    // The other side: a label column, a measure alone, or no declared dimension enumerates nothing.
+    ['cbp, a label column alone', cbp, ['ESTAB', 'EMPSZES_LABEL'], []],
+    ['dec/ddhca, a measure alone', ['POPGROUP'], ['T02001_001N'], []],
+    ['acs/acs5, no dimension declared', [], ['B19013_001E'], []],
+  ])('%s: %j unset, %j sent, breaks down by %j', (_name, declared, columns, requested) => {
+    const dimensions = unset(...declared);
+
+    const split = splitUnsetDimensions(dimensions, columns);
+
+    expect(split.requested).toEqual(requested);
+    expect(split.defaulted).toEqual(dimensions.filter(({ code }) => !requested.includes(code)));
+  });
+
+  const sizes = [
+    { code: '001', label: 'All establishments' },
+    { code: '210', label: 'Establishments with less than 5 employees' },
+  ];
+  const sectors = [
+    { code: '00', label: 'Total for all sectors' },
+    { code: '722', label: 'Food services and drinking places' },
+  ];
+  const month = [
+    { code: '4', label: 'April' },
+    { code: '7', label: 'July' },
+  ];
+
+  it('describeRecordRows words a dimension named in variables as the breakdown it asked for', () => {
+    expect(describeRecordRows('cbp', 2023, 2, { EMPSZES: sizes }, [], cbp, [], ['EMPSZES'])).toBe(
+      'Each geography came back on 2 rows: one row per category of EMPSZES, because variables named it — the record field on each row names its category, taking "001" (All establishments) and "210" (Establishments with less than 5 employees). Set EMPSZES in predicates to keep one category, e.g. {"EMPSZES": "001"}.',
+    );
+  });
+
+  it('describeRecordRows names breakdowns in column order, each by what asked for it', () => {
+    expect(
+      describeRecordRows(
+        'cbp',
+        2023,
+        4,
+        { NAICS2017: sectors, EMPSZES: sizes },
+        ['NAICS2017'],
+        cbp,
+        [],
+        ['EMPSZES'],
+      ),
+    ).toBe(
+      'Each geography came back on 4 rows, one per published combination of EMPSZES and NAICS2017, and the record field on each row names its categories: EMPSZES, because variables named it, taking "001" (All establishments) and "210" (Establishments with less than 5 employees); NAICS2017, because predicates set it to "*", taking "00" (Total for all sectors) and "722" (Food services and drinking places). Set EMPSZES in predicates to keep one category, e.g. {"EMPSZES": "001"}.',
+    );
+    const starred = describeRecordRows(
+      'cbp',
+      2023,
+      4,
+      { NAICS2017: sectors, EMPSZES: sizes },
+      ['NAICS2017', 'EMPSZES'],
+      cbp,
+    );
+    expect(starred).toContain('one per published combination of EMPSZES and NAICS2017');
+    expect(starred).toContain('EMPSZES, because predicates set it to "*"');
+    expect(starred).not.toContain('variables named');
+    expect(starred).not.toContain('to keep one category');
+  });
+
+  it('describeRecordRows keeps a record split beside a dimension named in variables', () => {
+    const text = describeRecordRows(
+      'pep/charv',
+      2023,
+      4,
+      {
+        MONTH: month,
+        YEAR: [
+          { code: '2020', label: '2020' },
+          { code: '2021', label: '2021' },
+        ],
+      },
+      [],
+      charv,
+      [],
+      ['YEAR'],
+    );
+
+    expect(text).toContain('one row per category of YEAR, because variables named it');
+    expect(text).toContain('MONTH separates them');
+    expect(text).toContain('{"MONTH": "7"}');
+    expect(text).not.toContain('YEAR separates them');
+    expect(text).not.toContain('nothing in the response separates');
+  });
+
+  it('describeAmbiguousRows offers dropping a splitting dimension named in variables', () => {
+    expect(describeAmbiguousRows({ EMPSZES: sizes }, cbp, ['EMPSZES'])).toBe(
+      'Add the record you want to predicates, e.g. {"EMPSZES": "001"} — EMPSZES took "001" (All establishments) and "210" (Establishments with less than 5 employees) in this response. Naming EMPSZES in variables is what returned one row per category; drop it from variables to rank under the default the Census API applies instead. census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.',
+    );
+    // The example pins a dimension named in variables to its first category, as the query
+    // notice does; a record column ahead of it keeps its own example.
+    const years = [
+      { code: '2020', label: '2020' },
+      { code: '2021', label: '2021' },
+    ];
+    expect(describeAmbiguousRows({ YEAR: years, MONTH: month }, charv, ['YEAR'])).toMatch(
+      /^Add the record you want to predicates, e\.g\. \{"YEAR": "2020"\} — /,
+    );
+    expect(describeAmbiguousRows({ MONTH: month, YEAR: years }, charv, ['YEAR'])).toMatch(
+      /^Add the record you want to predicates, e\.g\. \{"MONTH": "7"\} — /,
+    );
+    expect(
+      describeAmbiguousRows({ EMPSZES: sizes, NAICS2017: sectors }, cbp, ['EMPSZES', 'NAICS2017']),
+    ).toContain(
+      'Naming EMPSZES and NAICS2017 in variables is what returned one row per category; drop them from variables to rank under the defaults the Census API applies instead.',
+    );
+  });
+
+  it('describeAmbiguousRows offers no drop for a named dimension that took one value', () => {
+    const text = describeAmbiguousRows(
+      { MONTH: month, YEAR: [{ code: '2020', label: '2020' }] },
+      charv,
+      ['YEAR'],
+    );
+
+    expect(text).toMatch(/^Add the record you want to predicates, e\.g\. \{"MONTH": "7"\} — /);
+    expect(text).not.toContain('variables');
   });
 });
 
@@ -4253,6 +4655,60 @@ describe('VariableCacheService.findSiblingDatasets (#65)', () => {
     expect(requestedUrls).toEqual([]);
   });
 
+  /** Each text opens with a prefix that has a sibling row, so only its other characters can stop it. */
+  it.each([
+    ['a hyphen', 'B01003-001E', 'variables'],
+    ['a period inside it', 'B01003_001E.1', 'variables'],
+    ['a slash', 'S1701_C03/001E', 'variables'],
+    ['a pipe between two codes', 'B01003_001E|B19013_001E', 'variables'],
+    ['a letter outside ASCII', 'B01003_001É', 'variables'],
+    ['a digit outside ASCII', 'B01003_00١E', 'variables'],
+    ['a combining mark', 'DP03_0062E\u0301', 'variables'],
+    ['a space', 'B01001 X', 'groups'],
+    ['a hyphen', 'S1701-X', 'groups'],
+    ['a parenthesis', 'B01001)', 'groups'],
+  ] as const)(
+    'sends nothing for text holding %s, which no column or table ID holds: %j',
+    async (_holding, text, kind) => {
+      serve({});
+
+      await expect(find([text], 'acs/acs5', 2024, createMockContext(), kind)).resolves.toEqual(
+        new Map(),
+      );
+      expect(requestedUrls).toEqual([]);
+    },
+  );
+
+  it('gives text no column holds no chain, so the codes of its table and the five-table cap go to codes', async () => {
+    const S1701 = '/data/2024/acs/acs5/subject/variables/S1701_C03_001E.json';
+    const DP03 = '/data/2024/acs/acs5/profile/variables/DP03_0062E.json';
+    serve({ [S1701]: held('S1701_C03_001E'), [DP03]: held('DP03_0062E') });
+
+    const found = await find(
+      [
+        // Its table, S1701, is the next code's.
+        'S1701_C03_001E-X',
+        'S1701_C03_001E',
+        // Five more tables, ahead of the code of a sixth.
+        'S0101-X',
+        'S0601-X',
+        'S0801-X',
+        'S1101-X',
+        'S1501-X',
+        'DP03_0062E',
+      ],
+      'acs/acs5',
+    );
+
+    expect(found).toEqual(
+      new Map([
+        ['S1701_C03_001E', 'acs/acs5/subject'],
+        ['DP03_0062E', 'acs/acs5/profile'],
+      ]),
+    );
+    expect(probes().sort()).toEqual([DP03, S1701].sort());
+  });
+
   it('probes one code per table and names only the code it confirmed', async () => {
     serve({ '/data/2024/acs/acs5/subject/variables/S1701_C03_001E.json': held('S1701_C03_001E') });
 
@@ -4513,6 +4969,55 @@ describe('VariableCacheService.getVariablesByCode — sibling recovery (#65)', (
       },
     });
     expect(requestedUrls).toEqual(['https://api.census.gov/data/2024/acs/acs5/variables.json']);
+  });
+
+  it('reports text no column holds as missing without a lookup', async () => {
+    serve({ '/data/2024/acs/acs5/variables.json': acsSearchVariablesJson });
+
+    await expect(
+      service.getVariablesByCode(
+        ['B01003-001E', 'B19013_001E'],
+        'acs/acs5',
+        2024,
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({
+      message: 'Variable codes not found in acs/acs5 (2024): B01003-001E',
+      data: {
+        missingCodes: ['B01003-001E'],
+        recovery: {
+          hint: 'Use census_search_variables to find valid codes for this dataset and year.',
+        },
+      },
+    });
+    expect(requestedUrls).toEqual(['https://api.census.gov/data/2024/acs/acs5/variables.json']);
+  });
+
+  it('leaves the lookup for a table to its code, and points only the code at the sibling', async () => {
+    serve({
+      '/data/2024/acs/acs5/variables.json': acsSearchVariablesJson,
+      '/data/2024/acs/acs5/subject/variables/S1701_C03_001E.json': { name: 'S1701_C03_001E' },
+    });
+
+    await expect(
+      service.getVariablesByCode(
+        ['S1701_C03_001E-X', 'S1701_C03_001E', 'B19013_001E'],
+        'acs/acs5',
+        2024,
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({
+      data: {
+        missingCodes: ['S1701_C03_001E-X', 'S1701_C03_001E'],
+        recovery: {
+          hint: 'S1701_C03_001E is in acs/acs5/subject — query that dataset instead. For S1701_C03_001E-X, use census_search_variables to find valid codes for this dataset and year.',
+        },
+      },
+    });
+    expect(requestedUrls.map((url) => new URL(url).pathname)).toEqual([
+      '/data/2024/acs/acs5/variables.json',
+      '/data/2024/acs/acs5/subject/variables/S1701_C03_001E.json',
+    ]);
   });
 });
 
@@ -4926,6 +5431,16 @@ describe('VariableCacheService.searchVariables — why a code matched nothing (#
     expect(paths()).toEqual(['/data/2024/acs/acs5/variables.json']);
   });
 
+  it('reports a code-shaped query holding a letter outside ASCII without sending a lookup', async () => {
+    serve({ '/data/2024/acs/acs5/variables.json': acsSearchVariablesJson });
+
+    await expect(search('B01003_001É')).resolves.toMatchObject({
+      variables: [],
+      codeMiss: { kind: 'absent', code: 'B01003_001É' },
+    });
+    expect(paths()).toEqual(['/data/2024/acs/acs5/variables.json']);
+  });
+
   it('answers a failed lookup with the empty result, once and unretried', async () => {
     serve({
       '/data/2024/acs/acs5/variables.json': acsSearchVariablesJson,
@@ -5131,30 +5646,28 @@ describe('VariableCacheService.searchVariables — a letter-only code leads its 
     },
   };
 
-  it('puts the column first when its own code is not among the keyword matches', async () => {
-    serve({ '/data/2022/ecnbasic/variables.json': ecnbasicBenefitJson });
+  /**
+   * BENEFIT's label says "benefits", which "benefit" matches only through the plural (#147), and
+   * BENPEB's says "benefit". Typed as the code is spelled, the column leads as a code; typed any
+   * other way, BENPEB's word as typed leads the column the fold reached.
+   */
+  it.each([
+    ['BENEFIT', ['BENEFIT', 'BENPEB'], 1],
+    ['benefit', ['BENPEB', 'BENEFIT'], 0],
+  ] as const)(
+    'answers %j with %j, %i of them matched as a code',
+    async (query, codes, codeMatches) => {
+      serve({ '/data/2022/ecnbasic/variables.json': ecnbasicBenefitJson });
 
-    const result = await service.searchVariables(
-      { query: 'BENEFIT', dataset: 'ecnbasic', year: 2022, limit: 20 },
-      createMockContext(),
-    );
+      const result = await service.searchVariables(
+        { query, dataset: 'ecnbasic', year: 2022, limit: 20 },
+        createMockContext(),
+      );
 
-    // "benefit" is a word of BENPEB's label only; BENEFIT's says "benefits".
-    expect(result.variables.map((v) => v.code)).toEqual(['BENEFIT', 'BENPEB']);
-    expect(result.totalMatches).toBe(2);
-  });
-
-  it('keeps a lowercase word that matched a keyword out of the code tier', async () => {
-    serve({ '/data/2022/ecnbasic/variables.json': ecnbasicBenefitJson });
-
-    const result = await service.searchVariables(
-      { query: 'benefit', dataset: 'ecnbasic', year: 2022, limit: 20 },
-      createMockContext(),
-    );
-
-    expect(result.variables.map((v) => v.code)).toEqual(['BENPEB']);
-    expect(result).toMatchObject({ totalMatches: 1, codeMatches: 0 });
-  });
+      expect(result.variables.map((v) => v.code)).toEqual(codes);
+      expect(result).toMatchObject({ totalMatches: 2, codeMatches });
+    },
+  );
 
   /** dec/dhc 2020 as published: STATE is labelled "Geography", so no keyword search reaches it. */
   const decDhcStateJson = {
@@ -5221,6 +5734,580 @@ describe('VariableCacheService.searchVariables — how many results the code mat
       codeMatches: 6,
     });
     await expect(search('income', 'acs/acs5')).resolves.toMatchObject({ codeMatches: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #147 — singular, plural, and possessive word forms
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Whether every word of `query` matches a variable whose only text is `label`, as `rankVariables`
+ * ranks it — a most-words fallback holding some of them does not count.
+ */
+const matchesLabel = (query: string, label: string) => {
+  const result = rankVariables(
+    new Map([['X_001E', { code: 'X_001E', label, predicateType: 'int' }]]),
+    query,
+    1,
+  );
+  return result.totalMatches === 1 && result.matchedTermCount === result.termCount;
+};
+
+describe('rankVariables — singular, plural, and possessive forms of a word match (#147)', () => {
+  it.each([
+    // A final s, read from the query and from the label.
+    ['households', 'Limited English speaking household'],
+    ['household', 'Population 5 Years and Over in Limited English Speaking Households'],
+    ['houses', 'Same house 1 year ago:'],
+    ['spouse', 'Both spouses worked'],
+    ['rates', 'Housing Unit Coverage Rate'],
+    // es after ss, x, ch, and sh, so the word keeps its own final letters.
+    ['businesses', 'County Business Patterns'],
+    ['real estate tax', 'Aggregate real estate taxes paid (dollars):'],
+    ['sex', 'Both sexes'],
+    ['church', 'Churches'],
+    ['dish', 'Satellite dishes'],
+    // A final ies read as y.
+    ['family', 'Poverty Status in the Past 12 Months of Families'],
+    ['families', 'Married-couple family:'],
+    // A possessive, written with either apostrophe or none.
+    ['bachelors degree', "Bachelor's degree"],
+    ['bachelor’s degree', "Bachelor's degree"],
+    ["master's degree", 'Masters degree'],
+    ['womens', "Women's clothing retailers"],
+    // children, also at the end of a word, and the whole words women and men.
+    ['child', 'Number of Own Children Under 18 Years'],
+    ['children', 'No own child of the householder'],
+    ['grandchild', 'Grandchildren under 6 years'],
+    ['grandchildren', 'Grandchild'],
+    ['childrens', 'Child'],
+    ['woman', 'Women who had a birth in the past 12 months:'],
+    ['man', 'Men'],
+    // An apostrophe after no letter or digit is not a possessive: "'s" is the word "s".
+    ["'s", 'U.S. citizen by naturalization'],
+  ])('matches %j to the label %j', (query, label) => {
+    expect(matchesLabel(query, label)).toBe(true);
+  });
+
+  it.each([
+    // Words a dropped s would turn into a different word, in each direction.
+    ['mean', 'Means of Transportation to Work'],
+    ['means', 'Mean usual hours--'],
+    ['state', 'Place of Birth for the Foreign-Born Population in the United States'],
+    ['states', 'State'],
+    ['new', 'Book retailers and news dealers'],
+    ['news', 'New accounts clerks'],
+    ['lao', 'Laos'],
+    ['laos', 'Thai, Lao, or other Tai-Kadai languages:'],
+    // A word of three letters or fewer keeps its s: "us" is not the "U" of "U.S.".
+    ['us', 'U.S. citizen by naturalization'],
+    // Still whole words.
+    ['rate', 'Separated'],
+    ['men', 'Women'],
+    ['child', 'Childcare'],
+  ])('keeps %j from matching the label %j (characterization)', (query, label) => {
+    expect(matchesLabel(query, label)).toBe(false);
+  });
+});
+
+/** Published acs/acs5 2024 rows — code, label, concept — as `rankVariables` reads them. */
+const publishedRows = (rows: ReadonlyArray<readonly [string, string, string]>) =>
+  new Map<string, CensusVariable>(
+    rows.map(([code, label, concept]) => [
+      code,
+      { code, label, concept, predicateType: 'int', group: code.replace(/_.*/, '') },
+    ]),
+  );
+
+const rankedCodes = (rows: ReadonlyMap<string, CensusVariable>, query: string) =>
+  rankVariables(rows, query, 20).variables.map((v) => v.code);
+
+describe('rankVariables — a word as typed ranks ahead of the same word reached through its fold (#147)', () => {
+  // The rows reached only through the fold are listed first, so a sort that leaves them there fails.
+  const socialSecurity = [
+    [
+      'B19055_002E',
+      'Estimate!!Total:!!With Social Security income',
+      'Social Security Income in the Past 12 Months for Households',
+    ],
+    [
+      'B19065_001E',
+      'Estimate!!Aggregate Social Security income in the past 12 months (in 2024 inflation-adjusted dollars)',
+      'Aggregate Social Security Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars) for Households',
+    ],
+  ] as const;
+  const securitiesRows = publishedRows([
+    ...socialSecurity,
+    [
+      'B24114_326E',
+      'Estimate!!Total:!!Securities, commodities, and financial services sales agents',
+      'Detailed Occupation for the Civilian Employed Population 16 Years and Over',
+    ],
+    [
+      'B24134_177E',
+      'Estimate!!Total!!Securities, commodities, funds, trusts, and other financial investments',
+      'Detailed Industry for the Civilian Employed Population 16 Years and Over',
+    ],
+  ]);
+  const timeRows = publishedRows([
+    ['B08303_001E', 'Estimate!!Total:', 'Travel Time to Work'],
+    [
+      'B08013_001E',
+      'Estimate!!Aggregate travel time to work (in minutes):',
+      'Aggregate Travel Time to Work (in Minutes) of Workers by Sex',
+    ],
+    [
+      'B12505_006E',
+      'Estimate!!Total:!!Male:!!Ever married:!!Two times',
+      'Number of Times Married by Sex by Marital Status for the Population 15 Years and Over',
+    ],
+  ]);
+
+  it.each([
+    ['securities', ['B24134_177E', 'B24114_326E', 'B19065_001E', 'B19055_002E'], securitiesRows],
+    ['times', ['B12505_006E', 'B08013_001E', 'B08303_001E'], timeRows],
+    // The other side: the singular leads with the rows that spell it (characterization).
+    ['security', ['B19065_001E', 'B19055_002E', 'B24134_177E', 'B24114_326E'], securitiesRows],
+    ['time', ['B08013_001E', 'B08303_001E', 'B12505_006E'], timeRows],
+  ] as const)('ranks %j as %j', (query, codes, rows) => {
+    expect(rankedCodes(rows, query)).toEqual(codes);
+  });
+
+  it('still finds the rows a word reaches only through its fold', () => {
+    const result = rankVariables(publishedRows(socialSecurity), 'securities', 20);
+
+    expect(result.variables.map((v) => v.code)).toEqual(['B19065_001E', 'B19055_002E']);
+    expect(result).toMatchObject({ totalMatches: 2, matchedTermCount: 1, termCount: 1 });
+  });
+
+  it('places the rows holding the word as typed on their words as written', () => {
+    // B29004's label says "household", its concept "Households"; B11009's label says "households".
+    const rows = publishedRows([
+      [
+        'B29004_001E',
+        'Estimate!!Median household income in the past 12 months (in 2024 inflation-adjusted dollars)',
+        'Median Household Income for Households With a Citizen, Voting-Age Householder (in 2024 Inflation-Adjusted Dollars)',
+      ],
+      ['B11009_002E', 'Estimate!!Total:!!Married couple households:', 'Coupled Households by Type'],
+    ]);
+
+    expect(rankedCodes(rows, 'households')).toEqual(['B11009_002E', 'B29004_001E']);
+    expect(rankedCodes(rows, 'household')).toEqual(['B29004_001E', 'B11009_002E']);
+  });
+});
+
+/**
+ * Checks that `run` takes thread CPU time linear in the length of its input: doubling `build`'s
+ * output from 5,000 to 320,000 characters, one call's time grows by no more than four times the
+ * growth in length, and no call takes 100 ms. Each size is checked before the next is built. The
+ * 5,000-character baseline is timed over `baseCalls` calls, since one alone is below the timer's
+ * resolution, and timed again beside each run at every size; the least of five runs is kept, since a
+ * pause or a slower core only ever adds time.
+ */
+const expectLinearCpuTime = (
+  run: (text: string) => unknown,
+  build: (chars: number) => string,
+  baseCalls: number,
+) => {
+  const BASE_CHARS = 5_000;
+  const MAX_CALL_MS = 100;
+  /** Thread CPU time of one call, in ms, averaged over `calls` calls. */
+  const cpuMs = (text: string, calls = 1) => {
+    const started = process.threadCpuUsage();
+    for (let call = 0; call < calls; call++) run(text);
+    const { user, system } = process.threadCpuUsage(started);
+    return (user + system) / 1000 / calls;
+  };
+
+  const base = build(BASE_CHARS);
+  for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
+    const large = build(chars);
+    let leastGrowth = Number.POSITIVE_INFINITY;
+    let leastMs = Number.POSITIVE_INFINITY;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const baseMs = cpuMs(base, baseCalls);
+      const largeMs = cpuMs(large);
+      leastMs = Math.min(leastMs, largeMs);
+      leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
+    }
+    expect(leastMs, `${chars} characters`).toBeLessThan(MAX_CALL_MS);
+    expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
+  }
+};
+
+/** Ranking takes thread CPU time linear in the length of the query: each word of it is read once. */
+describe('rankVariables — time linear in the length of the query (#147)', () => {
+  const variables = new Map<string, CensusVariable>(
+    (
+      [
+        ['B16003_004E', 'Estimate!!Total:!!5 to 17 years:!!Speak Spanish'],
+        ['B15003_022E', "Estimate!!Total:!!Bachelor's degree"],
+        ['B10001_002E', 'Estimate!!Total:!!Grandchildren under 6 years'],
+      ] as const
+    ).map(([code, label]) => [code, { code, label, predicateType: 'int' }]),
+  );
+
+  it.each([
+    ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    ['breaks throughout', (chars: number) => '  \r\n'.repeat(chars / 4)],
+    ['a possessive after every letter', (chars: number) => `x${"'s".repeat(chars / 2)}`],
+    ['apostrophes with no s', (chars: number) => `x${"'".repeat(chars)}s`],
+    ['one word ending in children', (chars: number) => `${'a'.repeat(chars)}children`],
+    [
+      'one word typed in several forms over and over',
+      (chars: number) => 'child children childs '.repeat(Math.ceil(chars / 22)).slice(0, chars),
+    ],
+    ['a digit run', (chars: number) => '1'.repeat(chars)],
+    [
+      'distinct plural words',
+      (chars: number) =>
+        Array.from({ length: chars / 10 }, (_, i) => `w${i.toString(36).padStart(4, '0')}ies `)
+          .join('')
+          .slice(0, chars),
+    ],
+  ])(
+    'grows linearly on %s, doubling from 5,000 to 320,000 characters',
+    (_shape, build) => {
+      expectLinearCpuTime((query) => rankVariables(variables, query, 20), build, 20);
+    },
+    0,
+  );
+});
+
+/** The single token a query reads as, for the code tier of census_search_variables. */
+describe('codeToken (characterization)', () => {
+  it.each([
+    ['B19013', 'B19013'],
+    ['b19013_001e', 'b19013_001e'],
+    ['  B19013_001E  ', 'B19013_001E'],
+    ['"B19013",', 'B19013'],
+    ['`B19013`', 'B19013'],
+    ['"b19013_001e".', 'b19013_001e'],
+    ['(B01003_001E)', 'B01003_001E'],
+    ['«B01003_001E»', 'B01003_001E'],
+    ['\u00a0\ufeffB19013\t\r\n', 'B19013'],
+    ['"B19013 "', 'B19013'],
+    // An underscore, and a letter or digit of any script, is kept at either end.
+    ['_B19013_', '_B19013_'],
+    ['B01003_001É.', 'B01003_001É'],
+    ['²B1', '²B1'],
+    ['٣B1٣', '٣B1٣'],
+    // A character outside the Basic Multilingual Plane, a combining mark, or a lone surrogate at
+    // either end is dropped whole.
+    ['😀B1😀', 'B1'],
+    ['B1\u0301', 'B1'],
+    ['\ud800B1', 'B1'],
+    ['B1\ud800', 'B1'],
+    // What sits between the first and last letter or digit is kept as written.
+    ['covid-19', 'covid-19'],
+    ['B19013,B01003', 'B19013,B01003'],
+    ['CP03_2024to2019_062SS', 'CP03_2024to2019_062SS'],
+    ['B1\u200bx', 'B1\u200bx'],
+  ])('reads %j as the token %j', (query, token) => {
+    expect(codeToken(query)).toBe(token);
+  });
+
+  it.each([
+    'median household income',
+    'B19013 B19013',
+    'x\ny',
+    'a\u3000b',
+    '',
+    '   ',
+    '---',
+    '"" ',
+    '\u200b',
+  ])('reads %j as no single token', (query) => {
+    expect(codeToken(query)).toBeUndefined();
+  });
+});
+
+/** Reading a query as a code takes thread CPU time linear in the length of the query. */
+describe('codeToken — time linear in the length of the query', () => {
+  it.each([
+    ['punctuation inside one token', (chars: number) => `a${'-'.repeat(chars - 2)}a`],
+    ['spaces inside the query', (chars: number) => `a${' '.repeat(chars - 2)}a`],
+    [
+      'punctuation around one token',
+      (chars: number) => `${'"'.repeat(chars / 2)}a${'.'.repeat(chars / 2)}`,
+    ],
+    [
+      'characters outside the Basic Multilingual Plane around one token',
+      (chars: number) => `${'😀'.repeat(chars / 4)}a${'😀'.repeat(chars / 4)}`,
+    ],
+    ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    ['breaks throughout', (chars: number) => `a${'  \r\n'.repeat(chars / 4)}x`],
+    ['a long digit run', (chars: number) => `B${'1'.repeat(chars - 1)}`],
+  ])(
+    'grows linearly on %s, doubling from 5,000 to 320,000 characters',
+    (_shape, build) => {
+      expectLinearCpuTime(codeToken, build, 32);
+    },
+    0,
+  );
+});
+
+/**
+ * A slice of acs/acs5 2024 whose labels and concepts spell a word of each query in another form.
+ * Labels and concepts are the published ones, and the rows a query should not rank first are
+ * listed before the ones it should.
+ */
+const acsWordFormsJson = {
+  variables: Object.fromEntries(
+    (
+      [
+        [
+          'B16003_004E',
+          'Estimate!!Total:!!5 to 17 years:!!Speak Spanish',
+          'Age by Language Spoken at Home for the Population 5 Years and Over in Limited English Speaking Households',
+        ],
+        [
+          'C16002_004E',
+          'Estimate!!Total:!!Spanish:!!Limited English speaking household',
+          'Household Language by Household Limited English Speaking Status',
+        ],
+        [
+          'B17023_004E',
+          'Estimate!!Total:!!Income in the past 12 months below poverty level:!!Married-couple family:!!No own child of the householder',
+          'Poverty Status in the Past 12 Months of Families by Household Type by Number of Own Children Under 18 Years',
+        ],
+        [
+          'B17023_001E',
+          'Estimate!!Total:',
+          'Poverty Status in the Past 12 Months of Families by Household Type by Number of Own Children Under 18 Years',
+        ],
+        ['B25102_001E', 'Estimate!!Total:', 'Mortgage Status by Real Estate Taxes Paid'],
+        [
+          'B25090_001E',
+          'Estimate!!Aggregate real estate taxes paid (dollars):',
+          'Mortgage Status by Aggregate Real Estate Taxes Paid (Dollars)',
+        ],
+        [
+          'C15010_001E',
+          'Estimate!!Total:',
+          "Field of Bachelor's Degree for First Major for the Population 25 Years and Over",
+        ],
+        [
+          'B15003_023E',
+          "Estimate!!Total:!!Master's degree",
+          'Educational Attainment for the Population 25 Years and Over',
+        ],
+        [
+          'B15003_022E',
+          "Estimate!!Total:!!Bachelor's degree",
+          'Educational Attainment for the Population 25 Years and Over',
+        ],
+        ['B25077_001E', 'Estimate!!Median value (dollars)', 'Median Value (Dollars)'],
+        [
+          'B25083_001E',
+          'Estimate!!Median value (dollars)',
+          'Median Value (Dollars) for Mobile Homes',
+        ],
+        [
+          'B10001_002E',
+          'Estimate!!Total:!!Grandchildren under 6 years',
+          'Grandchildren Under 18 Years Living With a Grandparent Householder by Age of Grandchild',
+        ],
+        [
+          'B09019_018E',
+          'Estimate!!Total:!!In households:!!Grandchild',
+          'Household Type (Including Living Alone) by Relationship',
+        ],
+      ] as const
+    ).map(([code, label, concept]) => [
+      code,
+      { label, concept, predicateType: 'int', group: code.split('_')[0] },
+    ]),
+  ),
+};
+
+describe('VariableCacheService.searchVariables — singular, plural, and possessive forms (#147)', () => {
+  beforeEach(() => serve({ '/data/2024/acs/acs5/variables.json': acsWordFormsJson }));
+
+  it('returns the same variables for "households" and "household", led by the form typed', async () => {
+    // C16002's label says "household", B16003's concept "Households".
+    expect(await codesFor('limited English speaking household Spanish')).toEqual([
+      'C16002_004E',
+      'C16002_004M',
+      'B16003_004E',
+      'B16003_004M',
+    ]);
+    expect(await codesFor('limited English speaking households Spanish')).toEqual([
+      'B16003_004E',
+      'B16003_004M',
+      'C16002_004E',
+      'C16002_004M',
+    ]);
+  });
+
+  it('leads "child poverty" with the row labelled "child", and "children poverty" with the table total', async () => {
+    // B17023_004E's label says "child" and the table's concept "Children".
+    expect(await codesFor('child poverty')).toEqual([
+      'B17023_004E',
+      'B17023_004M',
+      'B17023_001E',
+      'B17023_001M',
+    ]);
+    expect(await codesFor('children poverty')).toEqual([
+      'B17023_001E',
+      'B17023_001M',
+      'B17023_004E',
+      'B17023_004M',
+    ]);
+  });
+
+  it('matches every word of "real estate tax", as of "real estate taxes"', async () => {
+    for (const query of ['real estate tax', 'real estate taxes']) {
+      const result = await acs(query);
+      expect(result.variables.map((v) => v.code)).toEqual([
+        'B25090_001E',
+        'B25090_001M',
+        'B25102_001E',
+        'B25102_001M',
+      ]);
+      expect(result).toMatchObject({ matchedTermCount: 3, termCount: 3 });
+    }
+  });
+
+  it('places "bachelors degree" and "masters degree" where their possessive forms go', async () => {
+    const bachelor = ['B15003_022E', 'B15003_022M', 'C15010_001E', 'C15010_001M'];
+
+    expect(await codesFor("bachelor's degree")).toEqual(bachelor);
+    expect(await codesFor('bachelors degree')).toEqual(bachelor);
+    expect(await codesFor("master's degree")).toEqual(['B15003_023E', 'B15003_023M']);
+    expect(await codesFor('masters degree')).toEqual(['B15003_023E', 'B15003_023M']);
+  });
+
+  it('matches every word of "median home value" in the mobile homes table alone', async () => {
+    const result = await acs('median home value');
+
+    expect(result.variables.map((v) => v.code)).toEqual(['B25083_001E', 'B25083_001M']);
+    expect(result).toMatchObject({ totalMatches: 2, matchedTermCount: 3, termCount: 3 });
+  });
+
+  it('returns the same variables for "grandchild" and "grandchildren", led by the form typed', async () => {
+    // B09019_018E is labelled "Grandchild"; B10001's label and concept also say "Grandchildren".
+    expect(await codesFor('grandchild')).toEqual([
+      'B09019_018E',
+      'B09019_018M',
+      'B10001_002E',
+      'B10001_002M',
+    ]);
+    expect(await codesFor('grandchildren')).toEqual([
+      'B10001_002E',
+      'B10001_002M',
+      'B09019_018E',
+      'B09019_018M',
+    ]);
+  });
+
+  it('counts a word typed in two forms once', async () => {
+    const result = await acs('grandchild grandchildren');
+
+    expect(result).toMatchObject({ termCount: 1, matchedTermCount: 1, totalMatches: 4 });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// A dictionary that gives no variable a concept of its own
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The pep/charv 2023 slice that answers "race": HISP and POPGROUP each carry their own table's
+ * concept, and POP only the concept joined across its three tables, which search drops.
+ */
+const PEP_2023_ALLDATA =
+  'Vintage 2023 Annual Resident Population Estimates by Age, Sex, Race, and Hispanic Origin: April 1, 2020 to July 1, 2023';
+const pepCharv2023Json = {
+  variables: {
+    POP: {
+      label: 'Population Estimate',
+      concept: `${PEP_2023_ALLDATA};Vintage 2023 Annual Resident Population Estimates by Selected Age Groups and Sex: April 1, 2020 to July 1, 2023`,
+      predicateType: 'int',
+      group: 'PEP_ALLDATA,PEP_AGESEX',
+    },
+    POPGROUP: {
+      label: 'Population Group',
+      concept: PEP_2023_ALLDATA,
+      predicateType: 'string',
+      group: 'PEP_ALLDATA',
+    },
+    HISP: {
+      label: 'Hispanic Origin Code',
+      concept: PEP_2023_ALLDATA,
+      predicateType: 'string',
+      group: 'PEP_ALLDATA',
+    },
+  },
+};
+
+/** Concepts on shared columns only, as `ecnbasic` 2012 and `nonemp` 2012 publish them. */
+const sharedConceptsOnlyJson = {
+  variables: {
+    RCPTOT: {
+      label: 'Sales, value of shipments, or revenue ($1,000)',
+      concept: 'Construction: Geographic Area Series;Manufacturing: Geographic Area Series',
+      predicateType: 'int',
+      group: 'EC1223A1,EC1231A1',
+    },
+    ESTAB: { label: 'Number of establishments', predicateType: 'int', group: 'N/A' },
+  },
+};
+
+describe('VariableCacheService.searchVariables — a dictionary that gives no variable a concept of its own', () => {
+  const search = (query: string, dataset: string, year: number) =>
+    service.searchVariables({ query, dataset, year, limit: 20 }, createMockContext());
+
+  it.each([
+    ['pep/charv', 2025, 2023],
+    ['ecnbasic', 2012, 2017],
+    // The nearest vintage measured to carry concepts, on either side.
+    ['nonemp', 2012, 2007],
+    ['nonemp', 2016, 2024],
+    ['nonemp', 2023, 2024],
+  ])('marks %s %i as labels only, naming %i', async (dataset, year, conceptYear) => {
+    serve({ [`/data/${year}/${dataset}/variables.json`]: pepCharv2025Json });
+
+    expect((await search('population', dataset, year)).labelsOnly).toEqual({ conceptYear });
+  });
+
+  it('marks a dictionary whose concepts sit only on shared columns as labels only', async () => {
+    serve({ '/data/2012/ecnbasic/variables.json': sharedConceptsOnlyJson });
+
+    const result = await search('construction', 'ecnbasic', 2012);
+
+    expect(result).toMatchObject({ totalMatches: 0, labelsOnly: { conceptYear: 2017 } });
+  });
+
+  it('names no vintage where none was measured to carry concepts', async () => {
+    serve({ '/data/2023/cbp/variables.json': pepCharv2025Json });
+
+    expect((await search('population', 'cbp', 2023)).labelsOnly).toEqual({});
+  });
+
+  it('marks a zero-match search too, reading only variables.json', async () => {
+    serve({ '/data/2025/pep/charv/variables.json': pepCharv2025Json });
+
+    const result = await search('race', 'pep/charv', 2025);
+
+    expect(result).toMatchObject({ totalMatches: 0, labelsOnly: { conceptYear: 2023 } });
+    expect(requestedUrls).toEqual(['https://api.census.gov/data/2025/pep/charv/variables.json']);
+  });
+
+  it('leaves a dictionary with a concept of its own unmarked, finding "race" through it', async () => {
+    serve({ '/data/2023/pep/charv/variables.json': pepCharv2023Json });
+
+    const result = await search('race', 'pep/charv', 2023);
+
+    expect(result.variables.map((v) => v.code)).toEqual(['HISP', 'POPGROUP']);
+    expect(result).not.toHaveProperty('labelsOnly');
+  });
+
+  it('records only vintages the dataset lists', () => {
+    for (const [dataset, years] of Object.entries(CONCEPT_VINTAGES)) {
+      expect(DATASET_AVAILABLE_YEARS[dataset], dataset).toEqual(expect.arrayContaining([...years]));
+    }
   });
 });
 
@@ -5373,6 +6460,7 @@ describe('VariableCacheService.resolveGroup (#88)', () => {
   it.each([
     ['an unknown table', 'B99999', ['/data/2024/acs/acs1/groups/B99999.json']],
     ['the table-less N/A', 'n/a', []],
+    ['an ID holding a character no table ID holds', 'B01001-x', []],
   ])('fails %s as variable_not_found, pointing at search', async (_label, id, probes) => {
     serve({
       '/data/2024/acs/acs5/variables.json': acsGroupsJson,
@@ -5389,5 +6477,509 @@ describe('VariableCacheService.resolveGroup (#88)', () => {
       },
     });
     expect(requestedUrls.map((url) => new URL(url).pathname).slice(1)).toEqual(probes);
+  });
+});
+
+/**
+ * A code column — a geography, category, or identifier code — reads as the text the dataset writes,
+ * so `pep/charv` `AGE` "0100" keeps the zero that `Number` drops. The declared type alone cannot
+ * tell one apart (#29: `B25035_001E` is typed `string` and holds years), so the rule reads the type,
+ * the table, and on ACS the shape of the code. Entries are the published ones.
+ */
+describe('isCodeColumn (#141)', () => {
+  it.each([
+    ['pep/charv', 'AGE', { predicateType: 'string', group: 'PEP_SYASEX,PEP_AGESEX,PEP_ALLDATA' }],
+    ['pep/charv', 'YEAR', { predicateType: 'string', group: 'N/A' }],
+    ['pep/charv', 'STATE', { group: 'N/A' }],
+    ['cbp', 'EMPSZES', { predicateType: 'string', group: 'CB2300CBP' }],
+    ['cbp', 'NAICS2017', { predicateType: 'string', group: 'CB2300CBP' }],
+    ['cbp', 'GEO_ID_F', { predicateType: 'string', group: 'N/A' }],
+    ['nonemp', 'NESTAB_F', { predicateType: 'string', group: 'N/A' }],
+    ['nonemp', 'NAME', { group: 'N/A' }],
+    ['acs/acs5', 'STATE', { group: 'N/A' }],
+    ['acs/acs5', 'COUNTY', { group: 'N/A' }],
+    ['acs/acs1', 'CD115', { predicateType: 'string', group: 'N/A' }],
+    ['acs/acs5', 'GEO_ID', { predicateType: 'string', group: 'B01001,B19013' }],
+    // A table holds it, so the table alone cannot exclude it — only its shape does.
+    ['acs/acs1/spp', 'POPGROUP', { predicateType: 'string', group: 'S0201' }],
+    ['geoinfo', 'STATENS', { predicateType: 'string', group: 'N/A' }],
+    // Per-variable records and some fixtures write the missing type as null.
+    ['geoinfo', 'ZCTA', { predicateType: null, group: 'N/A' }],
+    ['dec/pl', 'VTD', { group: 'N/A' }],
+    // The table-line shape is read on ACS alone; elsewhere the type and table decide.
+    ['nonemp', 'NAICS2017_2', { predicateType: 'string', group: 'N/A' }],
+  ])('reads %s %s as a code column', (dataset, code, entry) => {
+    expect(isCodeColumn(code, entry, dataset)).toBe(true);
+  });
+
+  it.each([
+    ['pep/charv', 'POP', { predicateType: 'int', group: 'N/A' }],
+    ['pep/charv', 'MEDAGE', { predicateType: 'float', group: 'N/A' }],
+    ['cbp', 'ESTAB', { predicateType: 'int', group: 'CB2300CBP' }],
+    ['cbp', 'INDLEVEL', { predicateType: 'int', group: 'N/A' }],
+    ['geoinfo', 'AREALAND_SQMI', { predicateType: 'float', group: 'GEOINFO' }],
+    ['geoinfo', 'INTPTLAT', { predicateType: 'float', group: 'GEOINFO' }],
+    // No published type, but a table holds it: the total population of dec/pl 2010.
+    ['dec/pl', 'P001001', { group: 'P1' }],
+    ['acs/acs5', 'B00001_001E', { group: 'B00001' }],
+    // ACS table lines the dataset types `string` that hold numbers, in every line form.
+    ['acs/acs5', 'B25035_001E', { predicateType: 'string', group: 'B25035' }],
+    ['acs/acs1/spp', 'S0201_001E', { predicateType: 'string', group: 'S0201' }],
+    ['acs/acs1/profile', 'DP02PR_0015PE', { predicateType: 'string', group: 'DP02PR' }],
+    ['acs/acs5', 'B01001A_001E', { predicateType: 'string', group: 'B01001A' }],
+    ['acs/acs5/subject', 'S0101_C01_001E', { predicateType: 'string', group: 'S0101' }],
+    ['acs/acs5/cprofile', 'CP03_2024_062E', { predicateType: 'string', group: 'CP03' }],
+    ['acs/acs5/cprofile', 'CP03_2024to2019_062SS', { predicateType: 'string', group: 'CP03' }],
+    ['acs/acsse', 'K200101_001E', { predicateType: 'string', group: 'K200101' }],
+  ])('reads %s %s as a measure', (dataset, code, entry) => {
+    expect(isCodeColumn(code, entry, dataset)).toBe(false);
+  });
+
+  /**
+   * The flag is set from the raw entry, so a column published with no type still reads as `string`
+   * where the variable is described (census_get_variable's predicate_type), whichever way it goes.
+   */
+  it('marks the code columns of a dataset and leaves its predicate types as published', async () => {
+    queue({
+      variables: {
+        AGE: {
+          label: 'Age Group Code',
+          required: 'default displayed',
+          predicateType: 'string',
+          group: 'PEP_ALLDATA',
+        },
+        POP: { label: 'Population Estimate', predicateType: 'int', group: 'PEP_ALLDATA' },
+        STATE: { label: 'State', group: 'N/A' },
+      },
+    });
+    const found = await service.lookupVariables(
+      ['AGE', 'POP', 'STATE'],
+      'pep/charv',
+      2023,
+      createMockContext(),
+    );
+
+    expect(found.get('AGE')?.codeColumn).toBe(true);
+    expect(found.get('STATE')?.codeColumn).toBe(true);
+    expect(found.get('POP')?.codeColumn).toBeUndefined();
+    expect(found.get('STATE')?.predicateType).toBe('string');
+
+    queue({
+      variables: {
+        P001001: { label: 'Total', concept: 'RACE', group: 'P1' },
+        STATE: { label: 'State', group: 'N/A' },
+      },
+    });
+    const pl = await service.lookupVariables(
+      ['P001001', 'STATE'],
+      'dec/pl',
+      2010,
+      createMockContext(),
+    );
+
+    expect(pl.get('P001001')?.codeColumn).toBeUndefined();
+    expect(pl.get('P001001')?.predicateType).toBe('string');
+    expect(pl.get('STATE')?.codeColumn).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #148 — a share of two variables: which columns it reads, and how its parts relate
+// ---------------------------------------------------------------------------------------------
+
+describe('VariableCacheService.relateShareParts (#148)', () => {
+  /** Detailed-table lines as acs/acs5 2024 labels them, in the file's own unsorted order. */
+  const line = (label: string, group: string, concept = group) => ({
+    label,
+    concept,
+    predicateType: 'int',
+    group,
+  });
+  const detailedJson = {
+    variables: {
+      B28002_013E: line('Estimate!!Total:!!No Internet access', 'B28002'),
+      B28002_001E: line('Estimate!!Total:', 'B28002'),
+      B28002_002E: line('Estimate!!Total:!!With an Internet subscription', 'B28002'),
+      B28002_004E: line(
+        'Estimate!!Total:!!With an Internet subscription!!Broadband of any type',
+        'B28002',
+      ),
+      B11001_001E: line('Estimate!!Total:', 'B11001'),
+      C16002_001E: line('Estimate!!Total:', 'C16002'),
+      C16002_004E: line('Estimate!!Total:!!Spanish:!!Limited English speaking household', 'C16002'),
+      B25070_011E: line('Estimate!!Total:!!Not computed', 'B25070'),
+      B25070_001E: line('Estimate!!Total:', 'B25070'),
+      B25070_010E: line('Estimate!!Total:!!50.0 percent or more', 'B25070'),
+      B25072_001E: line('Estimate!!Total:', 'B25072'),
+      B25072_002E: line('Estimate!!Total:!!Householder 15 to 24 years:', 'B25072'),
+      B25072_007E: line(
+        'Estimate!!Total:!!Householder 15 to 24 years:!!35.0 percent or more',
+        'B25072',
+      ),
+      B25072_008E: line('Estimate!!Total:!!Householder 15 to 24 years:!!Not computed', 'B25072'),
+      B25072_015E: line('Estimate!!Total:!!Householder 25 to 34 years:!!Not computed', 'B25072'),
+      B25072_009E: line('Estimate!!Total:!!Householder 25 to 34 years:', 'B25072'),
+      GEO_ID: { label: 'Geography', predicateType: 'string', group: 'B28002,B25070,B25072' },
+      STATE: { label: 'Geography', predicateType: 'string', group: 'N/A' },
+    },
+  };
+
+  const relate = (numerator: string, denominator: string, dataset = 'acs/acs5', year = 2024) =>
+    service.relateShareParts(numerator, denominator, dataset, year, createMockContext());
+
+  beforeEach(() => {
+    serve({
+      '/data/2024/acs/acs5/variables.json': detailedJson,
+      // An older vintage writes the same paths without the colons.
+      '/data/2014/acs/acs5/variables.json': {
+        variables: {
+          B28002_001E: line('Estimate!!Total', 'B28002'),
+          B28002_013E: line('Estimate!!Total!!No Internet access', 'B28002'),
+        },
+      },
+      // Profile and subject paths look nested but lay out a table rather than nest its lines.
+      '/data/2024/acs/acs5/subject/variables.json': {
+        variables: {
+          S2801_C01_001E: line('Estimate!!Total!!Total households', 'S2801'),
+          S2801_C01_019E: line(
+            'Estimate!!Total!!Total households!!TYPE OF INTERNET SUBSCRIPTIONS!!Without an Internet subscription',
+            'S2801',
+          ),
+        },
+      },
+      '/data/2024/acs/acs5/profile/variables.json': {
+        variables: {
+          DP04_0001E: line('Estimate!!HOUSING OCCUPANCY!!Total housing units', 'DP04'),
+          DP04_0003E: line(
+            'Estimate!!HOUSING OCCUPANCY!!Total housing units!!Vacant housing units',
+            'DP04',
+          ),
+        },
+      },
+    });
+  });
+
+  it.each([
+    ['a line under its total', 'B28002_013E', 'B28002_001E'],
+    ['a line two levels under its total', 'B28002_004E', 'B28002_001E'],
+    ['a line under its parent', 'B28002_004E', 'B28002_002E'],
+    ['a collapsed (C) table', 'C16002_004E', 'C16002_001E'],
+    ['the same line', 'B28002_013E', 'B28002_013E'],
+  ])('reads %s as nested', async (_name, numerator, denominator) => {
+    await expect(relate(numerator, denominator)).resolves.toMatchObject({ nested: true });
+  });
+
+  it.each([
+    ['a sibling', 'B28002_013E', 'B28002_002E'],
+    ['the total over its line', 'B28002_001E', 'B28002_013E'],
+    ['another table', 'B28002_013E', 'B11001_001E'],
+    ['a code the dataset does not list', 'B28002_013E', 'B99999_001E'],
+    ['a geography column', 'B28002_013E', 'STATE'],
+  ])('reads %s as not nested', async (_name, numerator, denominator) => {
+    await expect(relate(numerator, denominator)).resolves.toEqual({
+      nested: false,
+      notComputed: [],
+    });
+  });
+
+  it('reads the colonless paths of an older vintage the same way', async () => {
+    await expect(relate('B28002_013E', 'B28002_001E', 'acs/acs5', 2014)).resolves.toMatchObject({
+      nested: true,
+    });
+  });
+
+  it.each([
+    ['acs/acs5/subject', 'S2801_C01_019E', 'S2801_C01_001E'],
+    ['acs/acs5/profile', 'DP04_0003E', 'DP04_0001E'],
+  ])('never nests %s lines, whose paths are layout', async (dataset, numerator, denominator) => {
+    await expect(relate(numerator, denominator, dataset)).resolves.toEqual({
+      nested: false,
+      notComputed: [],
+    });
+  });
+
+  it('names the "Not computed" line under a total', async () => {
+    await expect(relate('B25070_010E', 'B25070_001E')).resolves.toEqual({
+      nested: true,
+      notComputed: ['B25070_011E'],
+    });
+  });
+
+  it('names only the "Not computed" line under the denominator, not those beside it', async () => {
+    await expect(relate('B25072_007E', 'B25072_002E')).resolves.toEqual({
+      nested: true,
+      notComputed: ['B25072_008E'],
+    });
+    await expect(relate('B25072_007E', 'B25072_001E')).resolves.toEqual({
+      nested: true,
+      notComputed: ['B25072_008E', 'B25072_015E'],
+    });
+  });
+
+  it('names a "Not computed" line under the denominator even beside a numerator in another table', async () => {
+    await expect(relate('B11001_001E', 'B25070_001E')).resolves.toEqual({
+      nested: false,
+      notComputed: ['B25070_011E'],
+    });
+  });
+
+  it('reads the cached variables.json, sending one request for every lookup', async () => {
+    await relate('B28002_013E', 'B28002_001E');
+    await relate('B25070_010E', 'B25070_001E');
+    expect(requestedUrls).toHaveLength(1);
+  });
+});
+
+/**
+ * #142: the estimates whose annotation column says whether they stand for an open-ended interval.
+ * Labels and concepts as api.census.gov publishes them (2024 unless noted).
+ */
+describe('annotationColumnsFor (#142)', () => {
+  const variable = (
+    code: string,
+    label: string,
+    concept?: string,
+    annotated = true,
+  ): [string, CensusVariable] => [
+    code,
+    {
+      code,
+      label,
+      predicateType: 'int',
+      group: code.split('_')[0] ?? '',
+      ...(concept !== undefined && { concept }),
+      ...(annotated && { annotationAttribute: `${code}A` }),
+    },
+  ];
+
+  it.each([
+    variable('B25077_001E', 'Estimate!!Median value (dollars)', 'Median Value (Dollars)'),
+    variable('B25078_001E', 'Estimate!!Upper value quartile (dollars)', 'Upper Value Quartile'),
+    variable('B25035_001E', 'Estimate!!Median year structure built', 'MEDIAN YEAR STRUCTURE BUILT'),
+    variable(
+      'B25071_001E',
+      'Estimate!!Median gross rent as a percentage of household income',
+      'Median Gross Rent as a Percentage of Household Income in the Past 12 Months (Dollars)',
+    ),
+    variable(
+      'B19013_001E',
+      'Estimate!!Median household income in the past 12 months (in 2024 inflation-adjusted dollars)',
+      'Median Household Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars)',
+    ),
+    variable(
+      'B19080_001E',
+      'Estimate!!Quintile Upper Limits:!!Lowest Quintile',
+      'Household Income Quintile Upper Limits',
+    ),
+    // A detailed table's concept names the statistic its every line is.
+    variable(
+      'B19080_005E',
+      'Estimate!!Lower Limit of Top 5 Percent',
+      'Household Income Quintile Upper Limits',
+    ),
+    // A housing table's percent column repeats the median on a median row (live: "4,000+").
+    variable(
+      'S2503_C04_024E',
+      'Estimate!!Percent owner-occupied housing units!!Occupied housing units!!MONTHLY HOUSING COSTS!!Median (dollars)',
+      'Financial Characteristics',
+    ),
+    variable(
+      'S2507_C02_032E',
+      'Estimate!!Percent owner-occupied housing units without a mortgage!!Owner-occupied housing units without a mortgage!!MONTHLY HOUSING COSTS!!Median (dollars)',
+      'Financial Characteristics for Housing Units Without a Mortgage',
+    ),
+    variable(
+      'CP04_2024_089E',
+      '2020-2024 Estimates!!VALUE!!Owner-occupied units!!Median (dollars)',
+      'Comparative Housing Characteristics',
+    ),
+    variable(
+      'S1903_C03_001E',
+      'Estimate!!Median income (dollars)!!HOUSEHOLD INCOME BY RACE AND HISPANIC OR LATINO ORIGIN OF HOUSEHOLDER!!Households',
+      'Median Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars)',
+    ),
+    variable(
+      'S1903_C02_001E',
+      'Median income (dollars)!!Estimate!!Households',
+      'MEDIAN INCOME IN THE PAST 12 MONTHS (IN 2010 INFLATION-ADJUSTED DOLLARS)',
+    ),
+    variable(
+      'DP04_0089E',
+      'Estimate!!VALUE!!Owner-occupied units!!Median (dollars)',
+      'Selected Housing Characteristics',
+    ),
+    variable(
+      'CP03_2024_062E',
+      '2020-2024 Estimates!!INCOME AND BENEFITS (IN 2024 INFLATION-ADJUSTED DOLLARS)!!Total households!!Median household income (dollars)',
+      'Comparative Economic Characteristics',
+    ),
+    variable(
+      'S0201_214E',
+      'Estimate!!INCOME IN THE PAST 12 MONTHS (IN 2024 INFLATION-ADJUSTED DOLLARS)!!Households!!Median household income (dollars)',
+      'Selected Population Profile in the United States',
+    ),
+    variable(
+      'K201902_001E',
+      'Estimate!!Median household income in the past 12 months (in 2024 inflation-adjusted dollars)',
+      'Median Household Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars)',
+    ),
+  ])('checks %s', (code, entry) => {
+    expect(annotationColumnsFor([code], new Map([[code, entry]]))).toEqual({ [code]: `${code}A` });
+  });
+
+  it.each([
+    ['a count', variable('B01003_001E', 'Estimate!!Total', 'Total Population')],
+    // A subject table's concept spans its count columns.
+    [
+      'a subject count under a median concept',
+      variable(
+        'S1903_C01_001E',
+        'Estimate!!Number!!HOUSEHOLD INCOME BY RACE AND HISPANIC OR LATINO ORIGIN OF HOUSEHOLDER!!Households',
+        'Median Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars)',
+      ),
+    ],
+    [
+      'a profile count under a profile concept',
+      variable(
+        'DP03_0062E',
+        'Number!!Estimate!!INCOME AND BENEFITS (IN 2009 INFLATION-ADJUSTED DOLLARS)!!Total households!!$200,000 or more',
+        'Selected Economic Characteristics: 2005-2009',
+      ),
+    ],
+    [
+      'an aggregate',
+      variable('B19025_001E', 'Estimate!!Aggregate household income', 'Aggregate Household Income'),
+    ],
+    [
+      'a word that only contains "median"',
+      variable('B99999_001E', 'Estimate!!Intermedianate line', 'Test'),
+    ],
+    [
+      'a median with no annotation column published',
+      variable('B25077_001E', 'Estimate!!Median value (dollars)', 'Median Value (Dollars)', false),
+    ],
+    // Statistics whose annotation cells are "(X)" or empty at every ZCTA (acs/acs5 2024).
+    [
+      'a quintile mean',
+      variable(
+        'B19081_001E',
+        'Estimate!!Quintile Means:!!Lowest Quintile',
+        'Mean Household Income of Quintiles',
+      ),
+    ],
+    [
+      'the mean of the top 5 percent',
+      variable('B19081_006E', 'Estimate!!Top 5 Percent', 'Mean Household Income of Quintiles'),
+    ],
+    [
+      'a quintile share',
+      variable(
+        'B19082_001E',
+        'Estimate!!Quintile Share of Aggregate Income:!!Lowest Quintile',
+        'Shares of Aggregate Household Income by Quintile',
+      ),
+    ],
+    [
+      "a profile median's percent column",
+      variable(
+        'DP03_0062PE',
+        'Percent!!INCOME AND BENEFITS (IN 2024 INFLATION-ADJUSTED DOLLARS)!!Total households!!Median household income (dollars)',
+        'Selected Economic Characteristics',
+      ),
+    ],
+    [
+      "a subject median's percent column",
+      variable(
+        'S1501_C02_059E',
+        'Estimate!!Percent!!MEDIAN EARNINGS IN THE PAST 12 MONTHS (IN 2024 INFLATION-ADJUSTED DOLLARS)!!Population 25 years and over with earnings',
+        'Educational Attainment',
+      ),
+    ],
+    [
+      "a subject median's percent column for a group",
+      variable(
+        'S2201_C04_034E',
+        'Estimate!!Percent households receiving food stamps/SNAP!!Households!!HOUSEHOLD INCOME IN THE PAST 12 MONTHS (IN 2024 INFLATION-ADJUSTED DOLLARS)!!Median income (dollars)',
+        'Food Stamps/Supplemental Nutrition Assistance Program (SNAP)',
+      ),
+    ],
+    [
+      'an allocation rate under a median',
+      variable(
+        'S2002_C01_069E',
+        'Estimate!!Total!!Median earnings (dollars)!!PERCENT ALLOCATED!!Race',
+        "Median Earnings in the Past 12 Months (in 2024 Inflation-Adjusted Dollars) of Workers by Sex and Women's Earnings as a Percentage of Men's Earning by Selected Characteristics",
+      ),
+    ],
+    [
+      'an imputation rate under a median, as older vintages label it',
+      variable(
+        'S2002_C01_069E',
+        'Median earnings (dollars)!!Total!!Estimate!!PERCENT IMPUTED!!Race',
+        "Median Earnings in the Past 12 Months (in 2010 Inflation-Adjusted Dollars) of Workers by Sex and Women's Earnings as a Percentage of Men's Earning by Selected Characteristics",
+      ),
+    ],
+    [
+      'a median of coefficients of variation',
+      variable(
+        'S9801_C05_002E',
+        'Estimate!!Median coefficient of variation across tracts!!All persons',
+        'Quality Standards Metrics',
+      ),
+    ],
+  ])('leaves out %s', (_name, [code, entry]) => {
+    expect(annotationColumnsFor([code], new Map([[code, entry]]))).toEqual({});
+  });
+
+  it('leaves out a code with no entry, and keeps the order given', () => {
+    const metadata = new Map([
+      variable('B25078_001E', 'Estimate!!Upper value quartile (dollars)'),
+      variable('B25077_001E', 'Estimate!!Median value (dollars)'),
+    ]);
+    expect(
+      Object.keys(annotationColumnsFor(['B25077_001E', 'B19013_001EA', 'B25078_001E'], metadata)),
+    ).toEqual(['B25077_001E', 'B25078_001E']);
+  });
+});
+
+describe('shareColumnsFor (#148)', () => {
+  const variable = (
+    code: string,
+    extra: Partial<CensusVariable> = {},
+  ): [string, CensusVariable] => [code, { code, label: code, predicateType: 'int', ...extra }];
+
+  it("reads both parts' margins on ACS, the denominator first", () => {
+    const metadata = new Map([
+      variable('B28002_013E', { moeCode: 'B28002_013M' }),
+      variable('B28002_001E', { moeCode: 'B28002_001M' }),
+    ]);
+    expect(shareColumnsFor('B28002_013E', 'B28002_001E', metadata)).toEqual([
+      'B28002_001E',
+      'B28002_013M',
+      'B28002_001M',
+    ]);
+  });
+
+  it("reads both parts' flag columns on the business datasets", () => {
+    const metadata = new Map([
+      variable('EMP', { flagAttribute: 'EMP_F' }),
+      variable('ESTAB', { flagAttribute: 'ESTAB_F' }),
+    ]);
+    expect(shareColumnsFor('EMP', 'ESTAB', metadata)).toEqual(['ESTAB', 'EMP_F', 'ESTAB_F']);
+  });
+
+  it('reads the denominator alone where neither part publishes a margin or flag', () => {
+    const metadata = new Map([variable('P1_003N'), variable('P1_001N')]);
+    expect(shareColumnsFor('P1_003N', 'P1_001N', metadata)).toEqual(['P1_001N']);
+    // A code the dataset does not list carries none either.
+    expect(shareColumnsFor('B99999_001E', 'B99999_002E', new Map())).toEqual(['B99999_002E']);
+  });
+
+  it('reads one column once when both parts are the same code', () => {
+    const metadata = new Map([variable('B28002_001E', { moeCode: 'B28002_001M' })]);
+    expect(shareColumnsFor('B28002_001E', 'B28002_001E', metadata)).toEqual([
+      'B28002_001E',
+      'B28002_001M',
+    ]);
   });
 });

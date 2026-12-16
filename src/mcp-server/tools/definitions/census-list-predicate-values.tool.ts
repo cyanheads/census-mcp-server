@@ -54,7 +54,7 @@ const inProse = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' }
 /**
  * The defaults a dimension that separates records was enumerated under, or `''` when the call
  * left no filter dimension unset. Its codes depend on them: on pep/charv, MONTH takes 4 and 7
- * under the YEAR 2020 default and 7 alone under YEAR 2021 through 2023. A default is named the way
+ * under the YEAR 2020 default and 7 alone under each later YEAR. A default is named the way
  * the data tools' unset-dimension notice names one, and only where the server knows it without an
  * upstream label (`knownAppliedFilterDefaults`); the enumeration requests no other label column, so
  * the rest are said to be unseen rather than guessed. The check it suggests sets the dimensions

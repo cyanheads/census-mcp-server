@@ -17,6 +17,14 @@ import {
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
 import { describeRemainderRanks, isRemainderRow } from '@/mcp-server/tools/remainder-rows.js';
 import {
+  computeShare,
+  describeNotComputed,
+  describeShareDefinition,
+  describeUnsharedRows,
+  renderShare,
+  type ShareParts,
+} from '@/mcp-server/tools/share-estimate.js';
+import {
   describeTerritoryGap,
   explainTerritoryMisses,
   type TerritoryMisses,
@@ -30,6 +38,7 @@ import {
   resolveUcgidLevel,
   ucgidInput,
   ucgidScopeErrors,
+  vtdGapFor,
 } from '@/mcp-server/tools/ucgid-scope.js';
 import {
   renderVariable,
@@ -41,19 +50,23 @@ import {
 import {
   describeColumnBudget,
   describeColumnLimit,
+  describeNotVariableCodes,
   getCensusApiService,
   needsDirectVtd,
   normalizePredicates,
-  normalizeVariableCodes,
   observeRecordValues,
+  openEndedColumnsFor,
   padFips,
   planQueryColumns,
+  readVariableCode,
+  readVariableEntries,
+  readVariableItems,
 } from '@/services/census-api/census-api-service.js';
 import { censusCallContext } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
 import {
-  appliedDefaultDimensions,
+  codeColumnsFor,
   defaultLabelColumnsFor,
   describeAmbiguousRows,
   describeEmptyPredicatedResult,
@@ -65,6 +78,9 @@ import {
   latestYearOf,
   recordLabelColumnsFor,
   resolveDataset,
+  type ShareRelation,
+  shareColumnsFor,
+  splitUnsetDimensions,
   wildcardColumnsFor,
 } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -82,6 +98,27 @@ const OR = new Intl.ListFormat('en', { type: 'disjunction' });
 
 /** The input that supplies a parent this tool can scope by — it has none for a tract. */
 const scopeInput = (parent: string) => (parent === 'state' ? 'within' : 'within_county');
+
+/** An ACS detailed table line (`B28002_013E`, `B17001A_002E`): its table and line number. */
+const DETAILED_LINE = /^([BC]\d{5}[A-Z]*)_(\d{3})E$/;
+
+/** A decennial table line (`P1_003N`, `PCT12_004N`): its table and line number. */
+const DECENNIAL_LINE = /^([A-Z]+\d+[A-Z]*)_(\d{3})N$/;
+
+/**
+ * The first line of the table `code` is a later line of, read from the code alone: an ACS detailed
+ * table's (`B28002_013E` → `B28002_001E`) or a decennial table's (`P1_003N` → `P1_001N`). In a
+ * count table that line is the total the others count part of; a median or quintile table's is a
+ * statistic of its own. Undefined for the first line itself and for any other shape — a subject or
+ * profile column, a business measure — whose table has no line to name. Both patterns are anchored
+ * and backtrack over disjoint character runs, so the read is linear in the code's length.
+ */
+function firstLineOf(code: string): string | undefined {
+  const detailed = DETAILED_LINE.exec(code);
+  const [, table, line] = detailed ?? DECENNIAL_LINE.exec(code) ?? [];
+  if (table === undefined || line === '001') return;
+  return `${table}_001${detailed ? 'E' : 'N'}`;
+}
 
 /**
  * The Connecticut county codes a comparison names: within_county under a Connecticut within, the
@@ -114,13 +151,13 @@ function connecticutCountiesNamed(
 export const censusCompareGeographies = tool('census_compare_geographies', {
   title: 'Compare Census Geographies',
   description:
-    'Compare one or more variables across multiple geographies at the same level — all counties in a state, all states nationally, or a named set of specific geographies — ranked on the value of one of them. Covers queries like "compare median income across WA counties" or "which states have the most people below the poverty line." A count ranks geographies by size, not by rate, so to rank a rate, rank a published percentage: S1701_C03_001E (percent below the poverty level, dataset acs/acs5/subject), DP03_0128PE (the same percentage, acs/acs5/profile), or DP04_0047PE (percent of occupied housing units that are renter-occupied, acs/acs5/profile). Profile and subject tables reach tracts but not block groups. Omit within to compare all geographies nationally at the level. Suppressed values are decoded to human-readable labels rather than passed through as raw negative sentinels. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to rank within one industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, pin one industry to avoid ambiguous_rows, e.g. predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so a ranking on one of them leaves out the geographies whose group sits in a sibling table — the notice names those tables. A dataset that publishes several records per geography cannot be ranked until one is pinned: pep/charv publishes an April estimates base and a July estimate, so a comparison that pins neither fails with ambiguous_rows rather than giving every geography two ranks — pass predicates {"MONTH": "7"} for the July estimate.',
+    'Compare one or more variables across multiple geographies at the same level — all counties in a state, all states nationally, or a named set of specific geographies — ranked on the value of one of them, or on its share of another. Covers queries like "compare median income across WA counties" or "which states have the most people below the poverty line." A count ranks geographies by size, not by rate, so to rank a rate, rank a published percentage: S1701_C03_001E (percent below the poverty level, dataset acs/acs5/subject), DP03_0128PE (the same percentage, acs/acs5/profile), or DP04_0047PE (percent of occupied housing units that are renter-occupied, acs/acs5/profile). Profile and subject tables reach tracts but not block groups. Where the Census publishes no percentage for the share you need, or not at your level, set denominator: the rows then rank on 100 × sort_by ÷ denominator, a share this server computes, with a margin of error derived from the two parts\' margins — an approximation a published percentage\'s own margin does not need (e.g. B28002_013E over B28002_001E for households with no internet access). Omit within to compare all geographies nationally at the level. Suppressed values are decoded to human-readable labels rather than passed through as raw negative sentinels. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to rank within one industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, pin one industry to avoid ambiguous_rows, e.g. predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so a ranking on one of them leaves out the geographies whose group sits in a sibling table — the notice names those tables. A dataset that publishes several records per geography cannot be ranked until one is pinned: pep/charv publishes an April estimates base and a July estimate, so a comparison that pins neither fails with ambiguous_rows rather than giving every geography two ranks — pass predicates {"MONTH": "7"} for the July estimate.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     variables: z
       .array(z.string())
       .describe(
-        'Variable codes to compare (e.g., ["B19013_001E", "B19013_001M"]); the ranking is on one of them, set by sort_by. Codes are matched regardless of case and sent in the dataset\'s own spelling, which keys each row — uppercase everywhere except the comparison profiles\' significance columns (CP03_2024to2019_062SS). A code the dataset does not list is sent uppercased. At most 49 per call: the Census API accepts 50 columns per request and every query also sends NAME. On datasets where a label column is added for each filter dimension left unset, or record columns are added (cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp), the maximum is lower, and too_many_variables states the exact number for the comparison. On ACS datasets, add the margin-of-error counterpart of a code (same code, E suffix swapped for M) for reliability context. The ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the other dataset families (pep, dec, cbp, ecnbasic, nonemp, geoinfo) publish no margins of error.',
+        'Variable codes to compare (e.g., ["B19013_001E", "B19013_001M"]); the ranking is on one of them, set by sort_by, or on its share of denominator. An entry can hold several codes separated by commas, semicolons, or spaces, and punctuation around a code is dropped: "B19013_001E, B19013_001M" is two codes and "B19013_001E." is one. A code holding any character other than a letter, digit, or underscore fails as variable_not_found before any request, naming each such code, and so does a whole table written as group(<ID>), which a comparison does not take. Codes are matched regardless of case and sent in the dataset\'s own spelling, which keys each row — uppercase everywhere except the comparison profiles\' significance columns (CP03_2024to2019_062SS). A code the dataset does not list is sent uppercased. At most 49 codes per call, counted after entries are split: the Census API accepts 50 columns per request and every query also sends NAME. On datasets where a label column is added for each filter dimension left unset, or record columns are added (cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp), the maximum is lower, and too_many_variables states the exact number for the comparison. A denominator lowers it too: the denominator and each part\'s margin of error or flag are counted apart from the codes, listed or not. On ACS datasets, add the margin-of-error counterpart of a code (same code, E suffix swapped for M) for reliability context. The ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the other dataset families (pep, dec, cbp, ecnbasic, nonemp, geoinfo) publish no margins of error. A filter dimension named here with no predicate for it — cbp EMPSZES, pep/charv AGE or YEAR, POPGROUP — puts each geography on one row per category, as a "*" predicate does, which a ranking cannot hold: the comparison fails with ambiguous_rows naming it. Set it in predicates to rank one category.',
       ),
     ucgid: ucgidInput,
     geography_level: z
@@ -166,7 +203,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .record(z.string(), z.string())
       .optional()
       .describe(
-        'Filter values keyed by variable code, applied to every geography in the comparison — e.g. {"NAICS2017": "5112"} to rank counties by their software-publisher establishment count in cbp. The business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp declare filter dimensions such as industry (NAICS2017/NAICS2022), legal form (LFO), size class (EMPSZES/RCPSZES), tax status (TAXSTAT), operation type (TYPOP), sex (SEX), age (AGE), and population group (POPGROUP). For nonemp 2002, set NAICS2002 to select one industry. For defaulted dimensions the Census API substitutes its own value, which is the all-categories total on cbp NAICS2017 but a single population group on dec/ddhca and dec/ddhcb POPGROUP and a single sector on ecnbasic NAICS2022 — so a ranking can read like an overall one without being it. Every unset dimension is named in the response notice and its applied default is echoed per row in applied_filters. Keys are matched case-insensitively, and a blank value is treated as omitted. A value of "*" returns every geography once per category of that dimension, which a ranking cannot hold, so it fails with ambiguous_rows naming the dimension to pin — use census_query_data for a per-category breakdown. Code names vary by dataset and vintage — cbp 2023 uses NAICS2017 while nonemp 2023 uses NAICS2022 — so read them from the notice or from census_search_variables. Call census_list_predicate_values for the codes a dimension accepts; NAICS values are standard North American Industry Classification System codes (51 information, 5112 software publishers), except that cbp, ecnbasic, and nonemp publish three sectors only as ranges — 31-33 manufacturing, 44-45 retail trade, and 48-49 transportation and warehousing — so a two-digit code inside one, such as 48, returns no row.',
+        'Filter values keyed by variable code, applied to every geography in the comparison — e.g. {"NAICS2017": "5112"} to rank counties by their software-publisher establishment count in cbp. The business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp declare filter dimensions such as industry (NAICS2017/NAICS2022), legal form (LFO), size class (EMPSZES/RCPSZES), tax status (TAXSTAT), operation type (TYPOP), sex (SEX), age (AGE), and population group (POPGROUP). For nonemp 2002, set NAICS2002 to select one industry. For defaulted dimensions the Census API substitutes its own value, which is the all-categories total on cbp NAICS2017 but a single population group on dec/ddhca and dec/ddhcb POPGROUP and a single sector on ecnbasic NAICS2022 — so a ranking can read like an overall one without being it. Every dimension left unset here and not named in variables is named in the response notice and its applied default is echoed per row in applied_filters. Keys are matched case-insensitively, and a blank value is treated as omitted. A value of "*", or the dimension named in variables, returns every geography once per category of that dimension, which a ranking cannot hold, so it fails with ambiguous_rows naming the dimension to pin — use census_query_data for a per-category breakdown. Code names vary by dataset and vintage — cbp 2023 uses NAICS2017 while nonemp 2023 uses NAICS2022 — so read them from the notice or from census_search_variables. Call census_list_predicate_values for the codes a dimension accepts; NAICS values are standard North American Industry Classification System codes (51 information, 5112 software publishers), except that cbp, ecnbasic, and nonemp publish three sectors only as ranges — 31-33 manufacturing, 44-45 retail trade, and 48-49 transportation and warehousing — so a two-digit code inside one, such as 48, returns no row.',
       ),
     dataset: z
       .string()
@@ -182,7 +219,13 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .string()
       .optional()
       .describe(
-        "Variable code to rank on (default: the first code in variables), matched regardless of case like the variables. Must be one of the requested codes, or the call fails with sort_by_not_requested. Geographies rank on that code's own value, so a count ranks by size and only a published percentage such as S1701_C03_001E or DP03_0128PE ranks by rate.",
+        'Variable code to rank on (default: the first code in variables), read like a variables entry: matched regardless of case, with punctuation around it dropped ("b19013_001e." is B19013_001E). Must be one of the requested codes, and only one, or the call fails with sort_by_not_requested. Geographies rank on that code\'s own value, so a count ranks by size and only a published percentage such as S1701_C03_001E or DP03_0128PE ranks by rate — unless denominator is set, when they rank on the code\'s share of it. A code column such as COUNTY or NAICS2017 holds codes rather than numbers and ranks nothing.',
+      ),
+    denominator: z
+      .string()
+      .optional()
+      .describe(
+        "Variable code to divide sort_by by, read like sort_by (one code, matched regardless of case, punctuation around it dropped), usually the total sort_by counts part of — e.g. B28002_001E (households) for B28002_013E (households with no internet access). When set, the rows rank on each one's share, 100 × sort_by ÷ denominator, which each row carries in share with its margin of error, and share_of names the two codes. Prefer a published percentage where one answers the question at your level: this share is computed here, and its margin is derived from the two parts' margins by the Census formulas, a proportion when both codes are lines of one detailed (B or C) table and the denominator's line holds sort_by's, a ratio otherwise. The denominator need not be among variables: it is added, returned beside them, and counts toward the column limit with each part's margin-of-error column (ACS) or flag column (cbp, ecnbasic, nonemp). A zero denominator, or a part that holds text, was withheld, falls in an open-ended interval (open_ended), or is empty, leaves a row without a share, ranked after every share. Blank, empty or spaces only, is treated as omitted. Several codes or text that names no column fail with invalid_denominator before any request.",
       ),
     sort_dir: z
       .enum(['asc', 'desc'])
@@ -195,7 +238,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .min(0)
       .optional()
       .describe(
-        'Rows to skip in the sorted matched set (default: 0), not a rank. Equal numeric estimates share competition ranks and are ordered by GEOID. An offset at or past totalCount returns no rows.',
+        'Rows to skip in the sorted matched set (default: 0), not a rank. Equal numeric values — estimates, or shares when denominator is set — share competition ranks and are ordered by GEOID. An offset at or past totalCount returns no rows.',
       ),
   }),
   // The names census_list_datasets and census_resolve_geography return these values under, and
@@ -233,26 +276,26 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
               .object({})
               .passthrough()
               .describe(
-                'Map of variable code to value entry. Each key is a variable code from the variables input, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; the older ACS profile vintages write not-applicable as "(X)" in a column that is a number elsewhere), and neither is a cell with nothing in it — how a Puerto Rico–only table reads outside Puerto Rico and its national twin inside it; the notice names the table to use. suppression_reason carries the meaning the Census publishes for the sentinel or flag, and a suppressed value ranks after every number in either sort direction. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0. open_ended true marks an ACS median that falls in the lowest or highest interval of an open-ended distribution, so the estimate is that interval\'s boundary (250001 for "250,000+") — it ranks by that figure, so geographies sharing it are tied, and it appears only when the matching M code was requested. flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag comes with suppressed true, and so does a noise or data-quality band beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note keeps the estimate. Text has no ordering, so sorting on a column of it leaves every row tied and ranked in the order the Census returned them, and the notice says so.',
+                'Map of variable code to value entry. Each key is a variable code from the variables input, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; every cell of a code column comes back this way, leading zeros kept, as STATE "01", pep/charv AGE "0100", or cbp NAICS2017 "722511"; the older ACS profile vintages write not-applicable as "(X)" in a column that is a number elsewhere), and neither is a cell with nothing in it — how a Puerto Rico–only table reads outside Puerto Rico and its national twin inside it; the notice names the table to use. suppression_reason carries the meaning the Census publishes for the sentinel or flag, and a suppressed value ranks after every number in either sort direction. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0; the 0 acs/acs5 2009 publishes beside an estimate it could not compute is no margin, and reads suppressed with moe null. open_ended true marks an ACS median, quartile, or quintile upper limit that falls in the lowest or highest interval of an open-ended distribution, so the estimate stands for that interval ("250,000+", "1939-") rather than an exact value: usually the boundary (250001), though acs/acs5 2019 and 2021 write 0 for "1939-". It ranks by that figure, so geographies sharing it are tied; its moe is null, and a share of it has no percent. It is read from the code\'s annotation column, which the request adds while the column limit leaves room, sort_by\'s and then the denominator\'s first (the notice names any code it could not check), and from a margin of error of -333333333. An M code requested without its E code is read against the E code\'s annotation column the same way and reads suppressed beside an open-ended estimate, where acs/acs5 2009 and acs/acs1 2005–2009 publish 0 and acs/acs5 and acs/acs1 2010 "***". flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag comes with suppressed true, and so does a noise or data-quality band beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note keeps the estimate. Text has no ordering, so sorting on a column of it, a code column such as COUNTY or NAICS2017 included, leaves every row tied and ranked in the order the Census returned them, and the notice says so.',
               ),
             applied_filters: z
               .object({})
               .passthrough()
               .optional()
               .describe(
-                'Filter dimensions the comparison left unset, mapped to the defaults the Census API applied. A published label identifies the category (e.g. {"POPGROUP": "European alone"}); a verified default may be shown by code where there is no label (e.g. {"YEAR": "2020"} on pep/charv 2023). Set the dimension in predicates to choose it yourself.',
+                'Filter dimensions the comparison left unset, mapped to the defaults the Census API applied. A published label identifies the category (e.g. {"POPGROUP": "European alone"}); a verified default may be shown by code where there is no label (e.g. {"YEAR": "2020"} on pep/charv). Set the dimension in predicates to choose it yourself.',
               ),
             record: z
               .object({})
               .passthrough()
               .optional()
               .describe(
-                'Which record the ranking is over, for a dataset that publishes more than one per geography — keyed by the column that separates them, each value carrying a code and a label (e.g. {"MONTH": {"code": "7", "label": "July"}}). Present on every row whenever the dataset publishes such a column, whether predicates pinned it or another predicate narrowed the result to one record per geography. A comparison that would put each geography on several rows fails with ambiguous_rows instead of ranking it, so a ranking that returned at all is a ranking of the single record named here. Absent on the datasets that publish one record per geography.',
+                'Which record the ranking is over, for a dataset that publishes more than one per geography — keyed by the column that separates them, each value carrying a code and a label (e.g. {"MONTH": {"code": "7", "label": "July"}}). Present on every row whenever the dataset publishes such a column, whether predicates pinned it, variables named it, or another predicate narrowed the result to one record per geography. A comparison that would put each geography on several rows fails with ambiguous_rows instead of ranking it, so a ranking that returned at all is a ranking of the single record named here. Absent on the datasets that publish one record per geography.',
               ),
             rank: z
               .number()
               .describe(
-                'Competition rank in the matched set before paging (1 = highest when sort_dir is desc). Equal numeric estimates share a rank, with gaps after ties: 1, 2, 2, 4. Nonnumeric rows follow every number with sequential ordinals; an entirely nonnumeric comparison retains Census return order. Remainder rows, each standing for the part of a parent outside every geography at the level, follow every other row, nonnumeric ones included, with sequential ordinals in GEOID order, and keep their values. Placeholders stand for no geography of the level: geography_fips "00000" at the county subdivision level, the part of a county, and "ZZ" at congressional district and "ZZZ" at either state legislative district level, the part of a state. Residual rows hold the people of that part, who count toward the parent: "99999" at each school district level and "99997" and "99998" at school district (unified), the part of a state; "999" at tribal subdivision/remainder or american indian tribal subdivision (that level\'s name on most 2010–2019 ACS 5-year vintages), the part of an American Indian area; and a voting district named "Voting Districts not defined", whatever its code, the part of a county. On ecnbasic, an economic place, or a 2017 or 2012 place, whose place code is "98" plus its county\'s code is that county\'s balance, whose establishments count toward the county.',
+                'Competition rank in the matched set before paging (1 = highest when sort_dir is desc), on the value of sort_by, or on share.percent when denominator is set. Equal numeric values share a rank, with gaps after ties: 1, 2, 2, 4. Nonnumeric rows, a row with a null share among them, follow every number with sequential ordinals; an entirely nonnumeric comparison retains Census return order. Remainder rows, each standing for the part of a parent outside every geography at the level, follow every other row, nonnumeric ones included, with sequential ordinals in GEOID order, and keep their values. Placeholders stand for no geography of the level: geography_fips "00000" at the county subdivision level, the part of a county, and "ZZ" at congressional district and "ZZZ" at either state legislative district level, the part of a state. Residual rows hold the people of that part, who count toward the parent: "99999" at each school district level and "99997" and "99998" at school district (unified), the part of a state; "999" at tribal subdivision/remainder or american indian tribal subdivision (that level\'s name on most 2010–2019 ACS 5-year vintages), the part of an American Indian area; and a voting district named "Voting Districts not defined", whatever its code, the part of a county. On ecnbasic, an economic place, or a 2017 or 2012 place, whose place code is "98" plus its county\'s code is that county\'s balance, whose establishments count toward the county.',
               ),
             scope_rank: z
               .number()
@@ -260,10 +303,47 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
               .describe(
                 'Rank among all fetched geographies before the geographies filter, using the same competition rule as rank. Present only with a nonempty geographies filter; scopeCount gives the size of that fetched set.',
               ),
+            share: z
+              .object({
+                percent: z
+                  .number()
+                  .nullable()
+                  .describe(
+                    '100 × sort_by ÷ denominator, unrounded; rank and scope_rank are on it. Null when the denominator is 0 or either part holds text, was withheld, falls in an open-ended interval, or is empty, and reason says which.',
+                  ),
+                moe: z
+                  .number()
+                  .optional()
+                  .describe(
+                    "Margin of error of percent, in percentage points at the 90 percent level, derived from both parts' published margins by the formula share_of.margin_formula names. Present only where both parts publish one: on ACS, the comparison profiles excepted.",
+                  ),
+                reason: z.string().optional().describe('Why percent or moe is missing.'),
+              })
+              .optional()
+              .describe(
+                "This row's share of denominator, computed by this server from the two codes rather than published by the Census. Present on every row when denominator is set, absent otherwise.",
+              ),
           })
           .describe('One ranked geography row with variable values.'),
       )
-      .describe('Geographies sorted by the requested variable. Suppressed values are labeled.'),
+      .describe(
+        'Geographies sorted by the requested variable, or by its share of denominator. Suppressed values are labeled.',
+      ),
+    share_of: z
+      .object({
+        numerator: z.string().describe("sort_by, in the dataset's spelling."),
+        denominator: z.string().describe("denominator, in the dataset's spelling."),
+        margin_formula: z
+          .enum(['proportion', 'ratio'])
+          .optional()
+          .describe(
+            "The Census handbook formula each share's margin of error follows: proportion when numerator is denominator or a line under it in one ACS detailed (B or C) table, so it counts part of what denominator counts; ratio for every other pair, profile and subject lines included, whose label paths lay out a table rather than nest. A proportion row whose value under the square root is negative takes the ratio formula. Absent when the shares carry no margin.",
+          ),
+      })
+      .optional()
+      .describe(
+        "Present only when denominator is set: each row's share is 100 × numerator ÷ denominator, a figure this server computes from the two codes rather than one the Census publishes, and the rows rank on it.",
+      ),
   }),
 
   enrichment: {
@@ -290,7 +370,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     sortVariable: z
       .string()
       .describe(
-        "Variable code the rows are ranked on, in the dataset's spelling, as it keys each row's variables.",
+        "Variable code the rows are ranked on, in the dataset's spelling, as it keys each row's variables — by its share of denominator when one is set (share_of).",
       ),
     dataset: z.string().describe('Dataset queried.'),
     year: z.number().describe('Vintage year queried.'),
@@ -298,7 +378,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       .string()
       .optional()
       .describe(
-        "Guidance when results were truncated or a limit above 500 was served at 500, when the sort column holds no number on any row, saying whether its cells hold text, were withheld, or are empty (so the rows are in the order the Census returned them rather than ranked), when a geographies entry carrying a 6-digit tract was matched by its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way, when geographies entries matched no row, when a bare level code matched more than one geography, when matched geographies are remainder rows (listed under rank) — placeholders, or residual rows whose people (on ecnbasic, establishments) count toward the parent — each the part of a parent outside every geography at the level, with how many, the codes they carry (the name, at voting district), and the last ranks they take, when a requested code in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, reads as an empty cell on a row the table does not cover, judged by the row's own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an \"(or part)\" level), with the table's coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it, or when the dataset declares filter dimensions the comparison left unset — how to narrow scope, raise the limit, correct the FIPS codes, or add the predicates that pin what the ranking covers. Unmatched geographies include applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes. A geographies entry in a state the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp), at the state level or by its GEOID's state, is named with the datasets that publish values for it in place of the GEOID guidance and ACS coverage, which stay when another entry is unmatched. For an unset dimension it also quotes the label of the default the Census API applied, which is what says whether the ranking is on a total or on one category. On dec/ddhca and dec/ddhcb tables that split the population groups between them, it names the sibling tables a geography left out of the ranking may sit in. Also names any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 and ranks as one.",
+        "Guidance when results were truncated or a limit above 500 was served at 500, when the sort column holds no number on any row, saying whether its cells hold text, were withheld, or are empty, or with a denominator no row carries a share, saying whether a part held text, was withheld, fell in an open-ended interval, or was empty, or the denominator was 0 (so the rows are in the order the Census returned them rather than ranked), when a line the Census labels Not computed sits under the denominator's line in its detailed table, naming it, since each share is then out of a total that counts it, when a geographies entry carrying a 6-digit tract was matched by its first 4 digits because dec/pl 2000 lists a tract whose code ends in 00 that way, when geographies entries matched no row, when a bare level code matched more than one geography, when matched geographies are remainder rows (listed under rank) — placeholders, or residual rows whose people (on ecnbasic, establishments) count toward the parent — each the part of a parent outside every geography at the level, with how many, the codes they carry (the name, at voting district), and the last ranks they take, when a requested code in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, reads as an empty cell on a row the table does not cover, judged by the row's own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an \"(or part)\" level), with the table's coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it, or when the dataset declares filter dimensions the comparison left unset — how to narrow scope, raise the limit, correct the FIPS codes, or add the predicates that pin what the ranking covers. Unmatched geographies include applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes. A geographies entry in a state the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp), at the state level or by its GEOID's state, is named with the datasets that publish values for it in place of the GEOID guidance and ACS coverage, which stay when another entry is unmatched. For an unset dimension it also quotes the label of the default the Census API applied, which is what says whether the ranking is on a total or on one category. On dec/ddhca and dec/ddhcb tables that split the population groups between them, it names the sibling tables a geography left out of the ranking may sit in. Also names any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 and ranks as one — and, for the same reason, any ACS median, quartile, or quintile upper limit whose annotation column could not be read, or M code requested without its E code whose E code's could not, which can leave an open-ended estimate reading as an exact figure and its margin as a number; sort_by's and then the denominator's columns are fitted ahead of the rest, and each of these, and a category label left off for the same reason, says how many codes a call like this one checks or labels.",
       ),
   },
   // The notice quotes unmatched geographies entries and the labels of applied defaults.
@@ -365,7 +445,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     {
       reason: 'variable_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The Census API rejected a variable code as unknown for this dataset and year. It names only the first unknown code in a request.',
+      when: 'The Census API rejected a variable code as unknown for this dataset and year. It names only the first unknown code in a request. Text in variables that names no column — a code holding a character other than a letter, digit, or underscore, an entry with no code at all, or a whole table written as group(<ID>) — fails before any request, every such text named in missingCodes.',
       thrownBy: 'service',
       recovery:
         'When a lookup confirms a sibling dataset publishes the code, the error names it, so compare in that dataset instead. Otherwise use census_search_variables or census_get_variable to confirm codes for this dataset and year.',
@@ -373,9 +453,9 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     {
       reason: 'too_many_variables',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The variable codes plus NAME and the label and record columns added for the dataset exceed the 50 columns the Census API accepts per request.',
+      when: "The variable codes plus NAME, the label and record columns added for the dataset, and a denominator's columns (it and each part's margin of error or flag) exceed the 50 columns the Census API accepts per request.",
       recovery:
-        'Split the codes across several comparisons of at most the maximum the error states — 49 on ACS, fewer where label or record columns are added.',
+        'Split the codes across several comparisons of at most the maximum the error states — 49 on ACS, fewer where label or record columns or a denominator are added.',
     },
     {
       reason: 'variables_unavailable',
@@ -396,14 +476,21 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     {
       reason: 'sort_by_not_requested',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'sort_by names a code that is not among the requested variables, so no column exists to rank on.',
+      when: 'sort_by names a code that is not among the requested variables, or holds more than one code, so no single column exists to rank on.',
       recovery:
         'Set sort_by to one of the codes in variables, or add that code to variables and rank on it.',
     },
     {
+      reason: 'invalid_denominator',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'denominator holds more than one code, or text that names no column — a character other than a letter, digit, or underscore, or a whole table written as group(<ID>) — so there is no single column to divide by.',
+      recovery:
+        'Set denominator to one variable code, usually the total sort_by counts part of, or omit it to rank on the value of sort_by.',
+    },
+    {
       reason: 'ambiguous_rows',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The dataset publishes several records per geography and the comparison pinned none of them, so every geography would occupy several ranks with different values. A record column such as pep/charv MONTH or nonemp 2002 NAICS2002 separates them. On geoinfo 2020 only GEO_ID does, since a ZIP code tabulation area appears once per delineation.',
+      when: 'The dataset publishes several records per geography and the comparison pinned none of them, so every geography would occupy several ranks with different values. A record column such as pep/charv MONTH or nonemp 2002 NAICS2002 separates them, as does a filter dimension broken down by category — a "*" predicate, or a dimension named in variables with no predicate. On geoinfo 2020 only GEO_ID does, since a ZIP code tabulation area appears once per delineation.',
       recovery:
         'Add the record column named in the error to predicates to pin one record — on pep/charv that is MONTH, where "7" selects the July estimate and "4" the April estimates base. Where only GEO_ID tells the rows apart, no predicate pins one per geography, so compare a vintage that publishes one row per geography instead. census_query_data returns every record for a single geography if you need to see them first — with GEO_ID among the variables where nothing else labels them.',
     },
@@ -412,7 +499,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No geographies were returned for the query, or no row matched any entry in the geographies list.',
       recovery:
-        'Confirm the level is populated for this dataset and year with census_list_geographies, and that any geographies entries are valid FIPS codes from census_resolve_geography.',
+        'Confirm the level is populated for this dataset and year with census_list_geographies, and that any geographies entries are valid FIPS codes from census_resolve_geography, or for a district, urban area, or American Indian area it cannot name, from census_query_data with geography_fips "*".',
     },
     {
       reason: 'upstream_error',
@@ -427,7 +514,28 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
 
   async handler(input, ctx) {
     const upstream = censusCallContext(ctx);
-    const requestedCodes = normalizeVariableCodes(input.variables);
+    const entries = readVariableEntries(input.variables);
+    // Before any request: the Census API answers such a code with an empty 204, which would read as
+    // a level with no data. A comparison ranks columns, so a whole table names nothing it takes.
+    const notCodes = [...entries.notCodes, ...entries.tables.map((table) => `group(${table})`)];
+    if (notCodes.length > 0) {
+      const { message, hint } = describeNotVariableCodes(notCodes);
+      throw ctx.fail(
+        'variable_not_found',
+        message,
+        {
+          missingCodes: notCodes,
+          recovery: {
+            hint:
+              entries.tables.length > 0
+                ? `A comparison ranks single columns, not a whole table: list the table's codes instead. ${hint}`
+                : hint,
+          },
+        },
+        { literals: ['B01003_001E'] },
+      );
+    }
+    const requestedCodes = entries.codes;
     if (requestedCodes.length === 0) {
       throw ctx.fail('variables_required', 'At least one variable code is required.', {
         variableCount: 0,
@@ -446,9 +554,28 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     }
     const vintage: Vintage = { dataset, year };
     const sortDir = input.sort_dir ?? 'desc';
-    // Compared uppercased, as the variables are: a sort key in the caller's casing would match
-    // nothing and leave every row tied.
-    const sortKey = input.sort_by?.trim().toUpperCase() || (requestedCodes[0] as string);
+    // Read as a variables entry is, and compared uppercased as the variables are: a sort key in the
+    // caller's casing or punctuation would match nothing and leave every row tied.
+    const sortInput = readVariableCode(input.sort_by);
+    if (sortInput.kind === 'several') {
+      throw ctx.fail(
+        'sort_by_not_requested',
+        `sort_by "${sortInput.text}" holds more than one code, and a comparison ranks on one.`,
+        {
+          sortBy: sortInput.text,
+          variables: requestedCodes,
+          recovery: {
+            hint: 'Name one of the requested variables alone in sort_by, or omit sort_by to rank on the first.',
+          },
+        },
+      );
+    }
+    const sortKey =
+      sortInput.kind === 'omitted'
+        ? (requestedCodes[0] as string)
+        : sortInput.kind === 'code'
+          ? sortInput.code
+          : sortInput.text;
     // A sort key that names no requested column leaves every row tied, and the Census return order
     // would come back labelled as a ranking. Only the input is needed to tell, so no request is spent.
     if (!requestedCodes.includes(sortKey)) {
@@ -458,6 +585,42 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         { sortBy: sortKey, variables: requestedCodes },
       );
     }
+    // A share divides by one column, read as sort_by is. Text that names none fails here, before
+    // any request, as the Census API would answer it with an empty 204 that reads as no data.
+    const denominatorInput = readVariableCode(input.denominator);
+    if (denominatorInput.kind === 'several' || denominatorInput.kind === 'not_code') {
+      const { text } = denominatorInput;
+      // The example comes from the caller's own sort_by, never another table, which the dataset
+      // may not publish: its table's first line, when the code's shape names one.
+      const firstLine = firstLineOf(sortKey);
+      const total = `usually the total sort_by counts part of${firstLine ? ` (in a count table, its table's first line: ${firstLine} for ${sortKey})` : ''}`;
+      const [message, hint] =
+        denominatorInput.kind === 'several'
+          ? [
+              `denominator "${text}" holds more than one code, and a share divides by one.`,
+              `Name one code alone in denominator, ${total}, or omit it to rank on sort_by's own value.`,
+            ]
+          : text.startsWith('group(')
+            ? [
+                `denominator "${text}" names a whole table, and a share divides by one column.`,
+                `Name one column instead, ${total}.`,
+              ]
+            : [
+                `denominator "${text}" is not a variable code.`,
+                `A code holds only letters, digits, and underscores, as sort_by's ${sortKey} does; census_search_variables finds the code for a concept.`,
+              ];
+      // Every code the message and hint quote renders as code, so it can be copied back as sent.
+      const quoted = readVariableItems([text]).flatMap((item) =>
+        item.kind === 'code' ? [item.code] : [],
+      );
+      throw ctx.fail(
+        'invalid_denominator',
+        message,
+        { denominator: text, recovery: { hint } },
+        { literals: [...quoted, sortKey, ...(firstLine ? [firstLine] : [])] },
+      );
+    }
+    const denominatorKey = denominatorInput.kind === 'code' ? denominatorInput.code : undefined;
 
     const variableCacheService = getVariableCacheService();
     // Ahead of the geography check, which is the first request this handler makes. A vintage the
@@ -481,6 +644,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
 
     ctx.log.info('Comparing geographies', {
       variables: requestedCodes,
+      ...(denominatorKey !== undefined && { denominator: denominatorKey }),
       geographyLevel: level,
       within: input.within,
       dataset,
@@ -612,19 +776,34 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       );
     }
 
+    // Every row returns a share's denominator beside the caller's codes, after them unless they list
+    // it themselves.
+    const rowCodes =
+      denominatorKey === undefined || requestedCodes.includes(denominatorKey)
+        ? requestedCodes
+        : [...requestedCodes, denominatorKey];
     // The dataset's own spelling of each code, which the request sends and the rows are keyed by.
     // The predicate check has loaded variables.json, so this spends no request, and the mapping is
-    // one-to-one, so the sort key keeps its place among the codes.
+    // one-to-one, so the sort key and the denominator keep their places among the codes.
     const variables = await variableCacheService.resolveSpellings(
-      requestedCodes,
+      rowCodes,
       dataset,
       year,
       upstream,
     );
-    const sortBy = variables[requestedCodes.indexOf(sortKey)] as string;
+    const sortBy = variables[rowCodes.indexOf(sortKey)] as string;
+    const denominator =
+      denominatorKey === undefined
+        ? undefined
+        : (variables[rowCodes.indexOf(denominatorKey)] as string);
     const tableSplit = describeTableSplit(variables, dataset, false);
 
-    const unfiltered = appliedDefaultDimensions(predicateCheck.unset, dataset, year, variables);
+    // A filter dimension named in variables comes back once per category, as a "*" predicate does,
+    // so it is labelled like one and named by the ambiguous_rows hint rather than defaulted.
+    const { defaulted: unfiltered, requested: namedDimensions } = splitUnsetDimensions(
+      predicateCheck.unset,
+      variables,
+    );
     const defaultLabelColumns = defaultLabelColumnsFor(unfiltered);
 
     // A dataset that publishes several records per geography answers with one row each. The
@@ -646,18 +825,43 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       upstream,
     );
 
+    // A margin listed without its estimate is checked against the estimate's annotation column, so
+    // the estimate's entry is read too. variables.json is loaded, so this spends no request.
+    const estimates = await variableCacheService.lookupVariables(
+      variables.flatMap((code) => metadata.get(code)?.estimateCode ?? []),
+      dataset,
+      year,
+      upstream,
+    );
+
+    // A share reads its denominator and each part's margin or flag, all required: without a flag a
+    // withheld part reads as 0, and without a margin the share's own cannot be derived.
+    const shareColumns =
+      denominator === undefined ? [] : shareColumnsFor(sortBy, denominator, metadata);
+    // The rows rank on sort_by, and a share reads both its parts, so an optional column the limit
+    // leaves room for goes to them first: a value withheld or open-ended there misranks a row.
+    const fitOrder = [...new Set([sortBy, ...(denominator ? [denominator] : []), ...variables])];
     // Count every column the request will send against the Census API's 50-column limit before
-    // spending it. Label columns for "*" dimensions and flag columns are fitted into what is left.
+    // spending it. Label columns for "*" dimensions, flag columns, and annotation columns are
+    // fitted into what is left.
     const plan = planQueryColumns({
       variables,
       defaultLabelColumns,
       recordColumns,
-      wildcardColumns: wildcardColumnsFor(wildcards, recordColumns, metadata),
-      flagColumns: flagColumnsFor(variables, metadata),
+      ...(shareColumns.length > 0 && { shareColumns }),
+      wildcardColumns: wildcardColumnsFor(
+        [...wildcards, ...namedDimensions],
+        recordColumns,
+        metadata,
+      ),
+      flagColumns: flagColumnsFor(fitOrder, metadata),
+      annotationColumns: openEndedColumnsFor(fitOrder, new Map([...metadata, ...estimates])),
     });
     if (plan.status === 'over_limit') {
-      throw ctx.fail('too_many_variables', describeColumnLimit(variables.length, plan), {
-        requested: variables.length,
+      // A share's columns are counted apart from the codes, wherever the caller lists them.
+      const requested = variables.filter((code) => !shareColumns.includes(code)).length;
+      throw ctx.fail('too_many_variables', describeColumnLimit(requested, plan), {
+        requested,
         maxVariables: plan.maxVariables,
         addedColumns: plan.addedColumns,
         recovery: {
@@ -666,25 +870,28 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       });
     }
 
-    const rows = await apiService.queryData(
-      {
-        variables,
-        geographyLevel: level,
-        geographyFips,
-        ...(directVtd && { vtdPublished: metadata.has('VTD') }),
-        ...(ucgid !== undefined && { ucgid }),
-        ...(parentFips !== undefined && { parentFips }),
-        ...(countyFips !== undefined && { countyFips }),
-        ...(Object.keys(predicates).length > 0 && { predicates }),
-        ...(Object.keys(defaultLabelColumns).length > 0 && { defaultLabelColumns }),
-        ...(Object.keys(recordColumns).length > 0 && { recordColumns }),
-        ...(plan.wildcardColumns.length > 0 && { wildcardColumns: plan.wildcardColumns }),
-        ...(Object.keys(plan.flagColumns).length > 0 && { flagColumns: plan.flagColumns }),
-        dataset,
-        year,
-      },
-      upstream,
-    );
+    // A code column holds text, not a number, so sorting on one ranks nothing and says so.
+    const codeColumns = codeColumnsFor(variables, metadata);
+    const request = {
+      variables,
+      geographyLevel: level,
+      geographyFips,
+      ...(directVtd && { vtdPublished: metadata.has('VTD') }),
+      ...(ucgid !== undefined && { ucgid }),
+      ...(parentFips !== undefined && { parentFips }),
+      ...(countyFips !== undefined && { countyFips }),
+      ...(Object.keys(predicates).length > 0 && { predicates }),
+      ...(Object.keys(defaultLabelColumns).length > 0 && { defaultLabelColumns }),
+      ...(Object.keys(recordColumns).length > 0 && { recordColumns }),
+      ...(shareColumns.length > 0 && { shareColumns }),
+      ...(plan.wildcardColumns.length > 0 && { wildcardColumns: plan.wildcardColumns }),
+      ...(Object.keys(plan.flagColumns).length > 0 && { flagColumns: plan.flagColumns }),
+      ...(plan.annotationColumns && { annotationColumns: plan.annotationColumns }),
+      ...(codeColumns.length > 0 && { codeColumns }),
+      dataset,
+      year,
+    };
+    const rows = await apiService.queryData(request, upstream);
 
     if (rows.length === 0) {
       // Predicate publication and ACS coverage are possible causes alongside code errors.
@@ -757,7 +964,9 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
           geographyLevel: level,
           rowsPerGeography: maxRowsPerGeography,
           recordValues: observed,
-          recovery: { hint: describeAmbiguousRows(observed, predicateCheck.filterDimensions) },
+          recovery: {
+            hint: describeAmbiguousRows(observed, predicateCheck.filterDimensions, namedDimensions),
+          },
         },
       );
     }
@@ -769,12 +978,33 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     const remainder = (row: CensusDataRow) => remainders.has(row);
     const byGeoid = (a: CensusDataRow, b: CensusDataRow) =>
       a.geographyGeoid < b.geographyGeoid ? -1 : a.geographyGeoid > b.geographyGeoid ? 1 : 0;
+    // With a denominator each row ranks on its share of it, and a row whose share is null — a part
+    // with no number, or a zero denominator — follows every share as a nonnumeric value does.
+    const shareParts: (ShareParts & ShareRelation) | undefined =
+      denominator === undefined
+        ? undefined
+        : {
+            numerator: sortBy,
+            denominator,
+            marginless: [sortBy, denominator].filter((code) => !metadata.get(code)?.moeCode),
+            ...(await variableCacheService.relateShareParts(
+              sortBy,
+              denominator,
+              dataset,
+              year,
+              upstream,
+            )),
+          };
+    const shares =
+      shareParts && new Map(rows.map((row) => [row, computeShare(shareParts, row.variables)]));
+    const rankValue = (row: CensusDataRow) =>
+      shares ? shares.get(row)?.share.percent : row.variables[sortBy]?.estimate;
     const sortedScope = [...rows].sort((a, b) => {
       const aHolds = remainder(a);
       const bHolds = remainder(b);
       if (aHolds || bHolds) return aHolds && bHolds ? byGeoid(a, b) : aHolds ? 1 : -1;
-      const aVal = a.variables[sortBy]?.estimate;
-      const bVal = b.variables[sortBy]?.estimate;
+      const aVal = rankValue(a);
+      const bVal = rankValue(b);
       if (typeof aVal !== 'number') return typeof bVal === 'number' ? 1 : 0;
       if (typeof bVal !== 'number') return -1;
       if (aVal === bVal) return byGeoid(a, b);
@@ -787,7 +1017,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       let rank = 0;
       let previous: number | null | undefined;
       return ordered.map((row, index) => {
-        const value = row.variables[sortBy]?.estimate;
+        const value = rankValue(row);
         if (typeof value !== 'number' || value !== previous || remainder(row)) rank = index + 1;
         previous = value;
         return { row, rank };
@@ -902,6 +1132,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       for (const [code, val] of Object.entries(row.variables)) {
         enrichedVariables[code] = toVariableEntry(val);
       }
+      const share = shares?.get(row)?.share;
 
       return {
         ...geographyFields(row),
@@ -910,6 +1141,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         ...(row.record && { record: row.record }),
         rank,
         ...(hasSubset && { scope_rank: scopeRanks.get(row) }),
+        ...(share && { share }),
       };
     });
 
@@ -939,10 +1171,23 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     // out of the ranking, or has no row to match a `geographies` entry, with nothing in the rows
     // to say so.
     if (tableSplit) notices.push(tableSplit);
+    // A total that counts a "Not computed" line is wider than the lines a share is usually taken
+    // over, which nothing in the rows says.
+    if (shareParts && shareParts.notComputed.length > 0) {
+      notices.push(describeNotComputed(shareParts.denominator, shareParts.notComputed));
+    }
     // Text, a withheld number, and an empty cell have no ordering: every row ties and the ranks are
-    // just the order the rows arrived in. The notice says which of the three the column holds.
-    const ranked = filteredRows.some((row) => typeof row.variables[sortBy]?.estimate === 'number');
-    if (!ranked) {
+    // just the order the rows arrived in. The notice says which of the three the column holds, or
+    // with a denominator, what kept every row from a share.
+    const ranked = filteredRows.some((row) => typeof rankValue(row) === 'number');
+    if (!ranked && shares && shareParts) {
+      notices.push(
+        describeUnsharedRows(
+          shareParts,
+          new Set(filteredRows.flatMap((row) => shares.get(row)?.gaps ?? [])),
+        ),
+      );
+    } else if (!ranked) {
       const held = new Set(
         filteredRows.map((row) => {
           const cell = row.variables[sortBy];
@@ -1030,16 +1275,34 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
     }
     const budget = describeColumnBudget(plan);
     if (budget) notices.push(budget);
-    if (directVtd) notices.push(...directVtdNotices(resultRows));
+    if (directVtd) {
+      notices.push(
+        ...directVtdNotices(resultRows, vtdGapFor(request, metadata.has('VTD'), plan.codeRoom)),
+      );
+    }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
-    return { variable_labels: variableLabels(variables, metadata), rows: resultRows };
+    return {
+      variable_labels: variableLabels(variables, metadata),
+      rows: resultRows,
+      ...(shareParts && {
+        share_of: {
+          numerator: shareParts.numerator,
+          denominator: shareParts.denominator,
+          ...(shareParts.marginless.length === 0 && {
+            margin_formula: shareParts.nested ? ('proportion' as const) : ('ratio' as const),
+          }),
+        },
+      }),
+    };
   },
 
   format: (result) => {
     const lines: string[] = [`## Geography Comparison\n`];
     const legend = renderVariableLabels(result.variable_labels);
     if (legend.length > 0) lines.push(...legend, '');
+    // The share is this server's figure, not a published one, so content[] says so before any row.
+    if (result.share_of) lines.push(describeShareDefinition(result.share_of), '');
 
     for (const row of result.rows) {
       const record = Object.entries(row.record ?? {}) as Array<
@@ -1055,6 +1318,7 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       lines.push(`### ${row.rank}. ${row.geography_name}${recordSuffix}`);
       lines.push(...renderGeographyCodes(row));
       if (row.scope_rank !== undefined) lines.push(`**Scope rank:** ${row.scope_rank}`);
+      if (row.share) lines.push(renderShare(row.share));
       for (const [code, entry] of Object.entries(row.variables)) {
         lines.push(renderVariable(code, entry as VariableEntry));
       }

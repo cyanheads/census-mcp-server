@@ -13,19 +13,24 @@ import {
   codesSentFor,
   describeColumnBudget,
   describeColumnLimit,
+  describeNotVariableCodes,
   getCensusApiService,
   getColumnsFor,
   initCensusApiService,
   normalizePredicates,
   normalizeVariableCodes,
   observeRecordValues,
+  openEndedColumnsFor,
   padFips,
   planQueryColumns,
+  readVariableCode,
+  readVariableEntries,
+  readVariableItems,
   rowCodesFor,
 } from '@/services/census-api/census-api-service.js';
 import { censusCallContext } from '@/services/census-api/census-request.js';
 import type { SuppliedParent } from '@/services/census-api/types.js';
-import type { CensusGroup } from '@/services/variable-cache/types.js';
+import type { CensusGroup, CensusVariable } from '@/services/variable-cache/types.js';
 import {
   initVariableCacheService,
   VariableCacheService,
@@ -113,12 +118,17 @@ describe('direct VTD codes', () => {
       ['NAME', 'VTD', 'GEO_ID', 'ucgid'],
       ['Providence', '0010', '7000000US01013000010', '7000000US01013000010'],
     ]);
-    const [row] = await query('voting district', { ...scope, variables: ['VTD', 'GEO_ID'] });
+    // The tools mark VTD and GEO_ID as codes (codeColumnsFor): dec/pl lists both in no table.
+    const [row] = await query('voting district', {
+      ...scope,
+      variables: ['VTD', 'GEO_ID'],
+      codeColumns: ['VTD', 'GEO_ID'],
+    });
     expect(getColumns()).toEqual(['NAME', 'VTD', 'GEO_ID']);
     expect(row).toMatchObject({
       geographyFips: '000010',
       geographyGeoid: '01013000010',
-      variables: { VTD: { estimate: 10 }, GEO_ID: { value: '7000000US01013000010' } },
+      variables: { VTD: { value: '0010' }, GEO_ID: { value: '7000000US01013000010' } },
     });
     expect(row?.directGeography).toEqual({ fips: '0010', geoid: '010130010' });
   });
@@ -749,6 +759,66 @@ describe('CensusApiService.parseResponse — text values', () => {
     expect(rows[0]?.variables.UNIVERSE?.suppressed).toBe(false);
     expect(rows[0]?.variables.UNIVERSE?.suppressionReason).toBeUndefined();
     expect(rows[0]?.variables.UNIVERSE?.value).toBe('constructor');
+  });
+});
+
+/**
+ * A code column (`isCodeColumn`) passed in `codeColumns` reads as the text the dataset writes:
+ * `Number` would turn `pep/charv` `AGE` "0100" into 100, which matches nothing as a predicate.
+ */
+describe('CensusApiService.parseResponse — code columns (#141)', () => {
+  it.each([
+    ['pep/charv', 'AGE', '0100'],
+    ['pep/charv', 'YEAR', '2023'],
+    ['cbp', 'EMPSZES', '001'],
+    ['cbp', 'EMPSZES', '210'],
+    ['cbp', 'NAICS2017', '00'],
+    ['cbp', 'NAICS2017', '722511'],
+    ['cbp', 'NAICS2017', '31-33'],
+    ['acs/acs5', 'STATE', '01'],
+    ['acs/acs5', 'STATE', '53'],
+    ['acs/acs5', 'COUNTY', '001'],
+    ['acs/acs1/spp', 'POPGROUP', '001'],
+    ['geoinfo', 'STATENS', '01779804'],
+  ])('keeps %s %s "%s" as written', async (dataset, code, cell) => {
+    queue([
+      ['NAME', code, 'state'],
+      ['Washington', cell, '53'],
+    ]);
+
+    const rows = await query('state', { dataset, variables: [code], codeColumns: [code] });
+
+    expect(rows[0]?.variables[code]).toEqual({ estimate: null, suppressed: false, value: cell });
+  });
+
+  it('reads an empty code cell as missing, and every other column per cell', async () => {
+    queue([
+      ['NAME', 'POP', 'AGE', 'SEX', 'MEDAGE', 'state'],
+      ['Washington', '0', '', '0100', '38.1', '53'],
+      ['Washington', '589', null, '2', '', '53'],
+    ]);
+
+    const rows = await query('state', {
+      dataset: 'pep/charv',
+      variables: ['POP', 'AGE', 'SEX', 'MEDAGE'],
+      codeColumns: ['AGE'],
+    });
+
+    expect(rows.map((row) => row.variables)).toEqual([
+      {
+        POP: { estimate: 0, suppressed: false },
+        AGE: { estimate: null, suppressed: false },
+        // Not named a code column, so it is read as a number.
+        SEX: { estimate: 100, suppressed: false },
+        MEDAGE: { estimate: 38.1, suppressed: false },
+      },
+      {
+        POP: { estimate: 589, suppressed: false },
+        AGE: { estimate: null, suppressed: false },
+        SEX: { estimate: 2, suppressed: false },
+        MEDAGE: { estimate: null, suppressed: false },
+      },
+    ]);
   });
 });
 
@@ -2434,9 +2504,9 @@ describe('CensusApiService.parseResponse — ACS sentinel values', () => {
   });
 
   /**
-   * A median in an open-ended interval is published as the interval's boundary (`250001` for
-   * "250,000+", `9999` for "10,000-"), and only the `-333333333` MOE says so. The figure is kept —
-   * it is a bound on the true median and ranks correctly as one — and the estimate is flagged.
+   * A median in an open-ended interval is published as a figure standing for the interval — usually
+   * its boundary (`250001` for "250,000+", `9999` for "10,000-"). With no annotation column read, the
+   * `-333333333` MOE says so (#142 adds the annotation). The figure is kept and the estimate flagged.
    */
   it('keeps a top-coded median and marks it open-ended when its MOE is -333333333', async () => {
     const rows = await acs(
@@ -2544,6 +2614,404 @@ describe('CensusApiService.parseResponse — ACS sentinel values', () => {
       expect(v[code]?.suppressionReason).toBeUndefined();
       expect(v[code]?.estimate).toBeNull();
     }
+  });
+});
+
+/**
+ * #142: an ACS median, quartile, or quintile in an open-ended interval, read from its annotation
+ * column. The annotation table lives here once; the tools' tests prove the wiring.
+ */
+describe('CensusApiService.parseResponse — open-ended annotations (#142)', () => {
+  const tractOf = (
+    header: string[],
+    cells: Array<string | null>,
+    overrides: Partial<Parameters<CensusApiService['queryData']>[0]>,
+  ) => {
+    queue([
+      [...header, 'state', 'county', 'tract'],
+      [...cells, '53', '033', '005302'],
+    ]);
+    return query('tract', { parentFips: '53', countyFips: '033', ...overrides }).then(
+      (rows) => rows[0]?.variables ?? {},
+    );
+  };
+
+  it.each([
+    ['a top interval with commas', '2,000,000+'],
+    ['a comparison profile’s, without commas', '2000000+'],
+    ['a decimal top interval', '50.0+'],
+    ['a decimal bottom interval', '10.0-'],
+    ['a bottom year', '1939-'],
+    ['a top year', '2005+'],
+  ])('flags %s ("%s") with no margin requested', async (_name, annotation) => {
+    const v = await tractOf(['NAME', 'B25077_001E', 'B25077_001EA'], ['T', '2000001', annotation], {
+      variables: ['B25077_001E'],
+      annotationColumns: { B25077_001E: 'B25077_001EA' },
+    });
+
+    expect(v).toEqual({ B25077_001E: { estimate: 2000001, suppressed: false, openEnded: true } });
+  });
+
+  it.each([
+    ['a dash, the not-computed mark', '-'],
+    ['asterisks', '***'],
+    ['five asterisks', '*****'],
+    ['not applicable', '(X)'],
+    ['an empty cell', ''],
+    ['a null cell', null],
+    ['a bare number', '2000000'],
+    ['a sign before the number', '+2000000'],
+    ['text around the interval', '2,000,000+ (top-coded)'],
+  ])('leaves %s unflagged', async (_name, annotation) => {
+    const v = await tractOf(['NAME', 'B25077_001E', 'B25077_001EA'], ['T', '412300', annotation], {
+      variables: ['B25077_001E'],
+      annotationColumns: { B25077_001E: 'B25077_001EA' },
+    });
+
+    expect(v.B25077_001E).toEqual({ estimate: 412300, suppressed: false });
+  });
+
+  /** acs/acs5 2009 and acs/acs1 2005 publish an open-ended estimate's margin as 0. */
+  it('reads the 0 beside an open-ended estimate as no margin, on both cells', async () => {
+    const v = await tractOf(
+      ['NAME', 'B25077_001E', 'B25077_001M', 'B25077_001EA'],
+      ['T', '1000001', '0', '1,000,000+'],
+      {
+        variables: ['B25077_001E', 'B25077_001M'],
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+        year: 2009,
+      },
+    );
+
+    expect(v.B25077_001E).toEqual({
+      estimate: 1000001,
+      moe: null,
+      suppressed: false,
+      openEnded: true,
+    });
+    expect(v.B25077_001M).toMatchObject({ estimate: null, suppressed: true });
+    // The same reading the -333333333 later vintages write gets.
+    const sentinel = await tractOf(
+      ['NAME', 'B25077_001E', 'B25077_001M'],
+      ['T', '1000001', '-333333333'],
+      {
+        variables: ['B25077_001E', 'B25077_001M'],
+      },
+    );
+    expect(v.B25077_001M).toEqual(sentinel.B25077_001M);
+  });
+
+  /**
+   * A margin requested without its estimate is read against the estimate's annotation column,
+   * keyed by the margin's code: acs/acs5 2009 and acs/acs1 2005–2009 publish an open-ended
+   * estimate's margin as 0, and acs/acs5 and acs/acs1 2010 as "***" (api.census.gov).
+   */
+  it.each([
+    ['0', '0'],
+    ['"***"', '***'],
+    ['-333333333', '-333333333'],
+  ])(
+    'reads a margin published as %s, alone, as not computable beside an open-ended estimate',
+    async (_name, cell) => {
+      const v = await tractOf(['NAME', 'B25077_001M', 'B25077_001EA'], ['T', cell, '1,000,000+'], {
+        variables: ['B25077_001M'],
+        annotationColumns: { B25077_001M: 'B25077_001EA' },
+        year: 2009,
+      });
+
+      expect(Object.keys(v)).toEqual(['B25077_001M']);
+      expect(v.B25077_001M).toMatchObject({ estimate: null, suppressed: true });
+      expect(v.B25077_001M?.suppressionReason).toMatch(
+        /^Margin of error not computable: .*open-ended/,
+      );
+      expect(v.B25077_001M).not.toHaveProperty('openEnded');
+    },
+  );
+
+  it.each([
+    ['an ordinary margin', '30120', null, { estimate: 30120, suppressed: false }],
+    ['a 0 beside an exact estimate', '0', '', { estimate: 0, suppressed: false }],
+    ['a number beside a not-computed mark', '3', '-', { estimate: 3, suppressed: false }],
+  ])('keeps %s alone', async (_name, cell, annotation, expected) => {
+    const v = await tractOf(['NAME', 'B25077_001M', 'B25077_001EA'], ['T', cell, annotation], {
+      variables: ['B25077_001M'],
+      annotationColumns: { B25077_001M: 'B25077_001EA' },
+      year: 2009,
+    });
+
+    expect(v.B25077_001M).toEqual(expected);
+  });
+
+  /**
+   * acs/acs5 2009 publishes the margin of an estimate it could not compute as 0, where 2012 and
+   * 2024 write -222222222 (api.census.gov, King County tracts): B25035_001E for tract 032212 is
+   * -666666666, annotated "-", beside a margin of 0 annotated "**". That 0 is no margin either.
+   */
+  it.each([
+    ['alone, beside an estimate annotated "-"', ['B25035_001M'], { B25035_001M: 'B25035_001EA' }],
+    ['beside its withheld estimate', ['B25035_001E', 'B25035_001M'], {}],
+  ])('reads a 0 margin %s as not computable', async (_name, variables, annotationColumns) => {
+    for (const margin of ['0', '-222222222']) {
+      const v = await tractOf(
+        ['NAME', 'B25035_001E', 'B25035_001M', 'B25035_001EA'],
+        ['T', '-666666666', margin, '-'],
+        { variables, annotationColumns, year: 2009 },
+      );
+
+      expect(v.B25035_001M).toEqual({
+        estimate: null,
+        suppressed: true,
+        suppressionReason: 'Margin of error not computable: too few sample observations',
+      });
+      if (variables.includes('B25035_001E')) {
+        expect(v.B25035_001E).toMatchObject({ estimate: null, moe: null, suppressed: true });
+      }
+    }
+  });
+
+  it('keeps a margin sentinel of its own beside a withheld estimate', async () => {
+    const v = await tractOf(
+      ['NAME', 'B25035_001E', 'B25035_001M'],
+      ['T', '-888888888', '-888888888'],
+      { variables: ['B25035_001E', 'B25035_001M'] },
+    );
+
+    expect(v.B25035_001M).toEqual({
+      estimate: null,
+      suppressed: true,
+      suppressionReason: 'Not applicable or not available',
+    });
+  });
+
+  it('keeps an ordinary margin, and the controlled 0, beside an unannotated estimate', async () => {
+    const v = await tractOf(
+      ['NAME', 'B25077_001E', 'B25077_001M', 'B01003_001E', 'B01003_001M', 'B25077_001EA'],
+      ['T', '412300', '30120', '5112', '0', null],
+      {
+        variables: ['B25077_001E', 'B25077_001M', 'B01003_001E', 'B01003_001M'],
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+        year: 2009,
+      },
+    );
+
+    expect(v.B25077_001E).toEqual({ estimate: 412300, moe: 30120, suppressed: false });
+    expect(v.B01003_001E).toEqual({ estimate: 5112, moe: 0, suppressed: false });
+    expect(v.B01003_001M).toEqual({ estimate: 0, suppressed: false });
+  });
+
+  it('nulls the margin of a share part it reads but does not return', async () => {
+    const v = await tractOf(
+      ['NAME', 'B25077_001E', 'B19013_001E', 'B25077_001M', 'B19013_001M', 'B25077_001EA'],
+      ['T', '1000001', '90000', '0', '7000', '1,000,000+'],
+      {
+        variables: ['B25077_001E', 'B19013_001E'],
+        shareColumns: ['B19013_001E', 'B25077_001M', 'B19013_001M'],
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+        year: 2009,
+      },
+    );
+
+    expect(Object.keys(v)).toEqual(['B25077_001E', 'B19013_001E']);
+    expect(v.B25077_001E).toMatchObject({ moe: null, openEnded: true });
+    expect(v.B19013_001E).toEqual({ estimate: 90000, moe: 7000, suppressed: false });
+  });
+
+  it('never flags a withheld estimate, whatever its annotation', async () => {
+    const v = await tractOf(
+      ['NAME', 'B25077_001E', 'B25077_001EA'],
+      ['T', '-666666666', '2,000,000+'],
+      {
+        variables: ['B25077_001E'],
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+      },
+    );
+
+    expect(v.B25077_001E).toMatchObject({ estimate: null, suppressed: true });
+    expect(v.B25077_001E?.openEnded).toBeUndefined();
+  });
+
+  it('still flags from a -333333333 margin when no annotation column was read', async () => {
+    const v = await tractOf(['NAME', 'B19013_001E', 'B19013_001M'], ['T', '250001', '-333333333'], {
+      variables: ['B19013_001E', 'B19013_001M'],
+    });
+
+    expect(v.B19013_001E).toEqual({
+      estimate: 250001,
+      moe: null,
+      suppressed: false,
+      openEnded: true,
+    });
+  });
+
+  it('keeps an annotation column the caller named as its own text variable', async () => {
+    const v = await tractOf(['NAME', 'B19013_001E', 'B19013_001EA'], ['T', '250001', '250,000+'], {
+      variables: ['B19013_001E', 'B19013_001EA'],
+      annotationColumns: { B19013_001E: 'B19013_001EA' },
+    });
+
+    expect(getColumns()).toEqual(['NAME', 'B19013_001E', 'B19013_001EA']);
+    expect(v.B19013_001E).toMatchObject({ openEnded: true });
+    expect(v.B19013_001EA).toEqual({ estimate: null, suppressed: false, value: '250,000+' });
+  });
+
+  /** A code past the first row of a group response, read from the table's own annotation column. */
+  it('reads a table’s annotation columns from the group response, past its first line', async () => {
+    const b19080: CensusGroup = {
+      id: 'B19080',
+      columns: ['B19080_001E', 'B19080_001EA', 'B19080_005E', 'B19080_005EA', 'GEO_ID', 'NAME'],
+    };
+    queue([
+      ['NAME', ...b19080.columns, 'state', 'county', 'tract'],
+      [
+        'T',
+        '52000',
+        null,
+        '250001',
+        '250,000+',
+        '1400000US53033004101',
+        'T',
+        '53',
+        '033',
+        '004101',
+      ],
+    ]);
+    const [row] = await query('tract', {
+      variables: [],
+      group: b19080,
+      parentFips: '53',
+      countyFips: '033',
+      geographyFips: '004101',
+      annotationColumns: { B19080_001E: 'B19080_001EA', B19080_005E: 'B19080_005EA' },
+    });
+
+    expect(getColumns()).toEqual(['NAME', 'group(B19080)']);
+    expect(row?.geographyGeoid).toBe('53033004101');
+    expect(row?.variables).toEqual({
+      B19080_001E: { estimate: 52000, suppressed: false },
+      B19080_005E: { estimate: 250001, suppressed: false, openEnded: true },
+    });
+  });
+
+  it('reads no annotation outside ACS', async () => {
+    queue([
+      ['NAME', 'P13_001N', 'P13_001NA', 'state'],
+      ['Washington', '85', '85.0+', '53'],
+    ]);
+    const [row] = await service.queryData(
+      {
+        variables: ['P13_001N'],
+        annotationColumns: { P13_001N: 'P13_001NA' },
+        geographyLevel: 'state',
+        geographyFips: '53',
+        dataset: 'dec/dhc',
+        year: 2020,
+      },
+      createMockContext(),
+    );
+
+    expect(row?.variables).toEqual({ P13_001N: { estimate: 85, suppressed: false } });
+  });
+});
+
+/**
+ * The annotation columns a data query reads (`openEndedColumnsFor`): each median's own, and for a
+ * margin of error requested without its estimate, the estimate's, keyed by the margin's code.
+ * Which estimates qualify is `annotationColumnsFor`'s rule and tabled at its own seam.
+ */
+describe('openEndedColumnsFor', () => {
+  /** acs/acs5 entries as the variable cache records them, the margin synthesized. */
+  const metadata = new Map<string, CensusVariable>([
+    [
+      'B25077_001E',
+      {
+        code: 'B25077_001E',
+        label: 'Estimate!!Median value (dollars)',
+        concept: 'Median Value (Dollars)',
+        group: 'B25077',
+        predicateType: 'int',
+        annotationAttribute: 'B25077_001EA',
+        moeCode: 'B25077_001M',
+      },
+    ],
+    [
+      'B25077_001M',
+      {
+        code: 'B25077_001M',
+        label: 'Margin of Error!!Median value (dollars)',
+        group: 'B25077',
+        predicateType: 'int',
+        estimateCode: 'B25077_001E',
+      },
+    ],
+    [
+      'B01003_001E',
+      {
+        code: 'B01003_001E',
+        label: 'Estimate!!Total',
+        concept: 'Total Population',
+        group: 'B01003',
+        predicateType: 'int',
+        annotationAttribute: 'B01003_001EA',
+        moeCode: 'B01003_001M',
+      },
+    ],
+    [
+      'B01003_001M',
+      {
+        code: 'B01003_001M',
+        label: 'Margin of Error!!Total',
+        group: 'B01003',
+        predicateType: 'int',
+        estimateCode: 'B01003_001E',
+      },
+    ],
+  ]);
+
+  it('keys a margin listed without its estimate to the estimate’s annotation column', () => {
+    expect(openEndedColumnsFor(['B25077_001M'], metadata)).toEqual({
+      B25077_001M: 'B25077_001EA',
+    });
+  });
+
+  it('reads an estimate’s own column, and adds nothing for a margin listed beside it', () => {
+    expect(openEndedColumnsFor(['B25077_001E', 'B25077_001M'], metadata)).toEqual({
+      B25077_001E: 'B25077_001EA',
+    });
+    expect(openEndedColumnsFor(['B25077_001M', 'B25077_001E'], metadata)).toEqual({
+      B25077_001E: 'B25077_001EA',
+    });
+  });
+
+  it('adds nothing for the margin of a count, nor for a margin the metadata does not list', () => {
+    expect(openEndedColumnsFor(['B01003_001M', 'B19013_001M'], metadata)).toEqual({});
+  });
+
+  it('keeps the order the codes are listed in', () => {
+    expect(Object.keys(openEndedColumnsFor(['B25077_001M', 'B01003_001E'], metadata))).toEqual([
+      'B25077_001M',
+    ]);
+    const twoMedians = new Map([
+      ...metadata,
+      [
+        'B19013_001E',
+        {
+          code: 'B19013_001E',
+          label: 'Estimate!!Median household income in the past 12 months',
+          concept: 'Median Household Income in the Past 12 Months',
+          group: 'B19013',
+          predicateType: 'int',
+          annotationAttribute: 'B19013_001EA',
+        },
+      ],
+    ]);
+    expect(Object.keys(openEndedColumnsFor(['B19013_001E', 'B25077_001M'], twoMedians))).toEqual([
+      'B19013_001E',
+      'B25077_001M',
+    ]);
+    expect(Object.keys(openEndedColumnsFor(['B25077_001M', 'B19013_001E'], twoMedians))).toEqual([
+      'B25077_001M',
+      'B19013_001E',
+    ]);
   });
 });
 
@@ -3097,13 +3565,15 @@ describe('planQueryColumns', () => {
       flagColumns: { ESTAB: 'ESTAB_F', EMP: 'EMP_F', PAYANN: 'PAYANN_F' },
     });
 
-    // NAME + 47 codes + LFO_LABEL = 49, so one optional column fits.
+    // NAME + 47 codes + LFO_LABEL = 49, so one optional column fits. NAME, LFO_LABEL, and the
+    // label column leave 47 for codes.
     expect(plan).toEqual({
       status: 'ok',
       wildcardColumns: [{ code: 'NAICS2017', labelColumn: 'NAICS2017_LABEL' }],
       flagColumns: {},
       unlabelledWildcards: [],
       uncheckedFlags: ['ESTAB', 'EMP', 'PAYANN'],
+      codeRoom: 47,
     });
   });
 
@@ -3120,7 +3590,52 @@ describe('planQueryColumns', () => {
       flagColumns: { ESTAB: 'ESTAB_F', EMP: 'EMP_F' },
       unlabelledWildcards: [],
       uncheckedFlags: [],
+      codeRoom: 48,
     });
+  });
+
+  /**
+   * The columns a call like this one has for codes (`codeRoom`): the limit less NAME, the label,
+   * record, and share columns, and the wildcard label columns — whichever codes it carries. The
+   * notices that name unchecked or unlabelled codes count from it.
+   */
+  it.each([
+    ['NAME alone', {}, 49],
+    [
+      'the default-label and record columns',
+      {
+        defaultLabelColumns: { POPGROUP: 'POPGROUP_LABEL' },
+        recordColumns: { MONTH: 'MONTH_DESC' },
+      },
+      46,
+    ],
+    [
+      'a share’s columns, wherever the caller lists them',
+      { shareColumns: ['B01001_002E', 'B01001_001M', 'B01001_002M'] },
+      46,
+    ],
+    [
+      'each wildcard label column, but not a dimension without one',
+      {
+        wildcardColumns: [{ code: 'NAICS2017', labelColumn: 'NAICS2017_LABEL' }, { code: 'YEAR' }],
+      },
+      48,
+    ],
+    [
+      'no table requested whole, nor its annotation columns',
+      {
+        group: { id: 'B25077', columns: ['B25077_001E', 'B25077_001EA', 'GEO_ID', 'NAME'] },
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+      },
+      49,
+    ],
+  ])('counts the room for codes beside %s', (_name, columns, room) => {
+    for (const variables of [codes(2), [...codes(40), 'B01001_002E']]) {
+      expect(planQueryColumns({ variables, ...columns })).toMatchObject({
+        status: 'ok',
+        codeRoom: room,
+      });
+    }
   });
 
   it('builds the same get= list queryData sends', () => {
@@ -3158,6 +3673,82 @@ describe('planQueryColumns', () => {
     ]);
   });
 
+  /**
+   * #148: a share's denominator and its parts' margin or flag columns are required, so they decide
+   * whether the query runs at all, and they count as added columns whether or not the caller names
+   * them — so the maximum holds whichever codes the caller drops to fit.
+   */
+  describe('share columns (#148)', () => {
+    const share = ['B28002_001E', 'B28002_013M', 'B28002_001M'];
+
+    it('sends them after the caller codes, each once, the denominator beside its own listing', () => {
+      expect(
+        getColumnsFor({
+          variables: ['B28002_013E', 'B28002_013M', 'B28002_001E'],
+          shareColumns: share,
+        }),
+      ).toEqual(['NAME', 'B28002_013E', 'B28002_013M', 'B28002_001E', 'B28002_001M']);
+    });
+
+    it('counts them against the limit ahead of any optional column', () => {
+      // NAME + 46 codes + 3 share columns = 50: full, so no flag column fits.
+      expect(
+        planQueryColumns({
+          variables: codes(46),
+          shareColumns: share,
+          flagColumns: { B01001_001E: 'B01001_001E_F' },
+        }),
+      ).toEqual({
+        status: 'ok',
+        wildcardColumns: [],
+        flagColumns: {},
+        unlabelledWildcards: [],
+        uncheckedFlags: ['B01001_001E'],
+        codeRoom: 46,
+      });
+      expect(planQueryColumns({ variables: codes(47), shareColumns: share })).toEqual({
+        status: 'over_limit',
+        columnCount: 51,
+        maxVariables: 46,
+        addedColumns: ['NAME', ...share],
+        shareColumns: share,
+      });
+    });
+
+    it('charges a share column the caller also lists once, and still counts it as added', () => {
+      // The caller names all three: 47 of their 50 codes are their own, one more than fits.
+      const plan = planQueryColumns({ variables: [...codes(47), ...share], shareColumns: share });
+      expect(plan).toMatchObject({ status: 'over_limit', columnCount: 51, maxVariables: 46 });
+      // 46 of their own beside the three fits, wherever the three are listed.
+      expect(
+        planQueryColumns({ variables: [...codes(46), ...share], shareColumns: share }),
+      ).toMatchObject({ status: 'ok' });
+    });
+
+    it('keeps a share flag column as required, so the flag loop never drops it', () => {
+      const plan = planQueryColumns({
+        variables: [...codes(45), 'EMP', 'ESTAB'],
+        shareColumns: ['ESTAB', 'EMP_F', 'ESTAB_F'],
+        flagColumns: { EMP: 'EMP_F', ESTAB: 'ESTAB_F', B01001_001E: 'B01001_001E_F' },
+      });
+      // NAME + 47 codes + 2 share flags = 50.
+      expect(plan).toMatchObject({
+        status: 'ok',
+        flagColumns: { EMP: 'EMP_F', ESTAB: 'ESTAB_F' },
+        uncheckedFlags: ['B01001_001E'],
+      });
+    });
+
+    it('leaves a plan without a share as it was', () => {
+      expect(planQueryColumns({ variables: codes(50), shareColumns: [] })).toEqual({
+        status: 'over_limit',
+        columnCount: 51,
+        maxVariables: 49,
+        addedColumns: ['NAME'],
+      });
+    });
+  });
+
   it('does not charge a record, label, or flag column the caller already requested', () => {
     // NAME + MONTH + MONTH_DESC leaves 47 codes; naming MONTH_DESC among them costs nothing.
     expect(
@@ -3180,7 +3771,220 @@ describe('planQueryColumns', () => {
       flagColumns: { EMP: 'EMP_F' },
       unlabelledWildcards: [],
       uncheckedFlags: [],
+      codeRoom: 48,
     });
+  });
+
+  /**
+   * #142: annotation columns are an optional family, fitted last — after wildcard labels and flags,
+   * and after a share's required columns — at the 50-column limit, with and without a table.
+   */
+  describe('annotation columns (#142)', () => {
+    const annotated = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => {
+          const code = `B25077_${String(i + 1).padStart(3, '0')}E`;
+          return [code, `${code}A`];
+        }),
+      );
+
+    it('fits one into the last spare column and names the next as unchecked', () => {
+      // NAME + 48 codes leaves one column.
+      expect(planQueryColumns({ variables: codes(48), annotationColumns: annotated(2) })).toEqual({
+        status: 'ok',
+        wildcardColumns: [],
+        flagColumns: {},
+        unlabelledWildcards: [],
+        uncheckedFlags: [],
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+        uncheckedAnnotations: ['B25077_002E'],
+        codeRoom: 49,
+      });
+    });
+
+    it('checks none at NAME + 49 codes, and never turns the query away', () => {
+      expect(planQueryColumns({ variables: codes(49), annotationColumns: annotated(1) })).toEqual({
+        status: 'ok',
+        wildcardColumns: [],
+        flagColumns: {},
+        unlabelledWildcards: [],
+        uncheckedFlags: [],
+        uncheckedAnnotations: ['B25077_001E'],
+        codeRoom: 49,
+      });
+    });
+
+    /**
+     * Each family is fitted in the order its map lists codes, so a caller that lists one code first
+     * — the comparison its ranked code and its share's parts — gives it the free column.
+     */
+    it('fits a family in the order its map lists codes, not the order of variables (characterization)', () => {
+      const variables = codes(48);
+      const plan = planQueryColumns({
+        variables,
+        annotationColumns: { B25077_002E: 'B25077_002EA', B25077_001E: 'B25077_001EA' },
+      });
+      expect(plan).toMatchObject({
+        annotationColumns: { B25077_002E: 'B25077_002EA' },
+        uncheckedAnnotations: ['B25077_001E'],
+      });
+      expect(
+        planQueryColumns({
+          variables: [...variables.slice(1), 'EMP'],
+          flagColumns: { EMP: 'EMP_F', B01001_002E: 'B01001_002E_F' },
+        }),
+      ).toMatchObject({ flagColumns: { EMP: 'EMP_F' }, uncheckedFlags: ['B01001_002E'] });
+    });
+
+    it('reads the ones a table returns for nothing, even at the limit', () => {
+      const b25077: CensusGroup = {
+        id: 'B25077',
+        columns: ['B25077_001E', 'B25077_001EA', 'B25077_001M', 'B25077_001MA', 'GEO_ID', 'NAME'],
+      };
+      const columns = {
+        variables: codes(49),
+        group: b25077,
+        annotationColumns: { ...annotated(1), B19013_001E: 'B19013_001EA' },
+      };
+
+      expect(planQueryColumns(columns)).toMatchObject({
+        status: 'ok',
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+        uncheckedAnnotations: ['B19013_001E'],
+      });
+      // Read from the table, so never named in get=.
+      const sent = getColumnsFor({
+        ...columns,
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+      });
+      expect(sent).not.toContain('B25077_001EA');
+      expect(sent.at(-1)).toBe('group(B25077)');
+    });
+
+    it('takes a column only after the wildcard labels and flags', () => {
+      // NAME + 46 codes + POPGROUP_LABEL (unset default) = 48: two optional columns fit.
+      const plan = planQueryColumns({
+        variables: ['EMP', ...codes(45)],
+        defaultLabelColumns: { POPGROUP: 'POPGROUP_LABEL' },
+        wildcardColumns: [{ code: 'NAICS2017', labelColumn: 'NAICS2017_LABEL' }],
+        flagColumns: { EMP: 'EMP_F' },
+        annotationColumns: annotated(1),
+      });
+
+      expect(plan).toMatchObject({
+        status: 'ok',
+        wildcardColumns: [{ code: 'NAICS2017', labelColumn: 'NAICS2017_LABEL' }],
+        flagColumns: { EMP: 'EMP_F' },
+        uncheckedAnnotations: ['B25077_001E'],
+      });
+      expect(plan).not.toHaveProperty('annotationColumns');
+    });
+
+    it('takes a column only after a share’s required columns', () => {
+      // NAME + 45 codes + 3 share columns = 49: one annotation fits.
+      const plan = planQueryColumns({
+        variables: codes(45),
+        shareColumns: ['B28002_001E', 'B28002_013M', 'B28002_001M'],
+        annotationColumns: annotated(2),
+      });
+
+      expect(plan).toMatchObject({
+        status: 'ok',
+        annotationColumns: { B25077_001E: 'B25077_001EA' },
+        uncheckedAnnotations: ['B25077_002E'],
+      });
+    });
+
+    it('charges nothing for an annotation column the caller already requested', () => {
+      expect(
+        planQueryColumns({
+          variables: [...codes(48), 'B25077_001EA'],
+          annotationColumns: annotated(1),
+        }),
+      ).toMatchObject({ status: 'ok', annotationColumns: { B25077_001E: 'B25077_001EA' } });
+    });
+
+    it('sends them after the flag columns, each once', () => {
+      expect(
+        getColumnsFor({
+          variables: ['B25077_001E', 'B25077_001EA'],
+          flagColumns: { EMP: 'EMP_F' },
+          annotationColumns: { B25077_001E: 'B25077_001EA', B19013_001E: 'B19013_001EA' },
+        }),
+      ).toEqual(['NAME', 'B25077_001E', 'B25077_001EA', 'EMP_F', 'B19013_001EA']);
+    });
+  });
+});
+
+describe('CensusApiService.queryData — share columns (#148)', () => {
+  const shareColumns = ['B28002_001E', 'B28002_013M', 'B28002_001M'];
+
+  it('pairs an unlisted share margin with its estimate and returns no variable for it', async () => {
+    queue([
+      ['NAME', 'B28002_013E', 'B28002_001E', 'B28002_013M', 'B28002_001M', 'state', 'county'],
+      ['Summers County, West Virginia', '1186', '4509', '286', '-555555555', '54', '089'],
+    ]);
+
+    const rows = await query('county', {
+      variables: ['B28002_013E', 'B28002_001E'],
+      shareColumns,
+      parentFips: '54',
+      year: 2024,
+    });
+
+    expect(getColumns()).toEqual([
+      'NAME',
+      'B28002_013E',
+      'B28002_001E',
+      'B28002_013M',
+      'B28002_001M',
+    ]);
+    expect(rows[0]?.geographyGeoid).toBe('54089');
+    // The controlled-estimate sentinel is the margin zero, read the same way unlisted.
+    expect(rows[0]?.variables).toEqual({
+      B28002_013E: { estimate: 1186, moe: 286, suppressed: false },
+      B28002_001E: { estimate: 4509, moe: 0, suppressed: false },
+    });
+  });
+
+  it('returns a share margin the caller listed as its own variable too', async () => {
+    queue([
+      ['NAME', 'B28002_013E', 'B28002_013M', 'B28002_001E', 'B28002_001M', 'state'],
+      ['West Virginia', '76000', '1500', '700000', '2100', '54'],
+    ]);
+
+    const rows = await query('state', {
+      variables: ['B28002_013E', 'B28002_013M', 'B28002_001E'],
+      shareColumns,
+      year: 2024,
+    });
+
+    expect(Object.keys(rows[0]?.variables ?? {})).toEqual([
+      'B28002_013E',
+      'B28002_013M',
+      'B28002_001E',
+    ]);
+    expect(rows[0]?.variables.B28002_013M).toEqual({ estimate: 1500, suppressed: false });
+    expect(rows[0]?.variables.B28002_001E?.moe).toBe(2100);
+  });
+
+  it('reads a share flag column as the flag of its measure, not as a variable', async () => {
+    queue([
+      ['NAME', 'EMP', 'ESTAB', 'EMP_F', 'ESTAB_F', 'state'],
+      ['Wyoming', '0', '20', 'D', '', '56'],
+    ]);
+
+    const rows = await query('state', {
+      dataset: 'cbp',
+      year: 2023,
+      variables: ['EMP', 'ESTAB'],
+      shareColumns: ['ESTAB', 'EMP_F', 'ESTAB_F'],
+      flagColumns: { EMP: 'EMP_F', ESTAB: 'ESTAB_F' },
+    });
+
+    expect(Object.keys(rows[0]?.variables ?? {})).toEqual(['EMP', 'ESTAB']);
+    expect(rows[0]?.variables.EMP).toMatchObject({ estimate: null, suppressed: true });
+    expect(rows[0]?.variables.ESTAB).toEqual({ estimate: 20, suppressed: false });
   });
 });
 
@@ -3191,6 +3995,230 @@ describe('normalizeVariableCodes', () => {
       'GEO_ID',
     ]);
   });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #143 — a variables entry holding several codes, or punctuation around one
+// ---------------------------------------------------------------------------------------------
+
+describe('readVariableItems', () => {
+  const code = (value: string) => ({ kind: 'code', code: value });
+  const notCode = (text: string) => ({ kind: 'not_code', text });
+  const group = (table: string) => ({ kind: 'group', table });
+  const pair = [code('B01003_001E'), code('B19013_001E')];
+
+  it.each([
+    'B01003_001E,B19013_001E',
+    'B01003_001E, B19013_001E',
+    'B01003_001E;B19013_001E',
+    'B01003_001E; B19013_001E',
+    'B01003_001E B19013_001E',
+    'B01003_001E\tB19013_001E',
+    'B01003_001E\r\nB19013_001E',
+    'B01003_001E\u00a0B19013_001E',
+    ' , B01003_001E ,; ,B19013_001E;, ',
+    '["B01003_001E","B19013_001E"]',
+    "'B01003_001E', 'B19013_001E'.",
+  ])('splits %j into its two codes', (entry) => {
+    expect(readVariableItems([entry])).toEqual(pair);
+  });
+
+  it.each([
+    '"B01003_001E"',
+    "'B01003_001E'",
+    '`B01003_001E`',
+    '(B01003_001E)',
+    '[B01003_001E]',
+    'B01003_001E.',
+    '«B01003_001E»',
+    '-B01003_001E-',
+  ])('drops the punctuation around %j', (entry) => {
+    expect(readVariableItems([entry])).toEqual([code('B01003_001E')]);
+  });
+
+  /** Every form a column takes upstream reads as written, for the tools to canonicalize. */
+  it.each([
+    'cp03_2024to2019_062ss',
+    'CP03_2024to2019_062SS',
+    'B19013_001EA',
+    'b19013_001e',
+    'GEO_ID',
+    'NAME',
+    'ucgid',
+    'NAICS2017',
+    'EMP_F',
+    'P1_001N',
+  ])('leaves %j alone', (entry) => {
+    expect(readVariableItems([entry])).toEqual([code(entry)]);
+  });
+
+  it.each([
+    ['B01003-001E', [notCode('B01003-001E')]],
+    ['"B01003-001E".', [notCode('B01003-001E')]],
+    ['-', [notCode('-')]],
+    ['""', [notCode('""')]],
+    [',', [notCode(',')]],
+    [' ,; ', [notCode(',;')]],
+    ['x/y', [notCode('x/y')]],
+    ['B01003_001É', [notCode('B01003_001É')]],
+    ['B01003_001E - B19013_001E', [code('B01003_001E'), notCode('-'), code('B19013_001E')]],
+    ['B01003_001E|B19013_001E', [notCode('B01003_001E|B19013_001E')]],
+    ['group(B01001', [notCode('group(B01001')]],
+  ])('reads %j as text that names no column', (entry, items) => {
+    expect(readVariableItems([entry])).toEqual(items);
+  });
+
+  it.each([[['']], [['  ']], [['\t\r\n']], [[]]])('reads %j as nothing', (entries) => {
+    expect(readVariableItems(entries)).toEqual([]);
+  });
+
+  it.each([
+    ['group(B01001)', [group('B01001')]],
+    ['Group( b01001 )', [group('b01001')]],
+    ['GROUP("B01001")', [group('B01001')]],
+    ['group()', [group('')]],
+    ['group(-)', [group('-')]],
+    [
+      'B19013_001E group(B01001), b01003_001e',
+      [code('B19013_001E'), group('B01001'), code('b01003_001e')],
+    ],
+    ['group(B01001);group(B19013)', [group('B01001'), group('B19013')]],
+  ])('cuts the group(<ID>) items out of %j first', (entry, items) => {
+    expect(readVariableItems([entry])).toEqual(items);
+  });
+
+  it('keeps every item in input order across entries, repeats included', () => {
+    expect(
+      readVariableItems(['B19013_001E; B01003_001E', '', 'b19013_001e', 'x-y, group(B01001)']),
+    ).toEqual([
+      code('B19013_001E'),
+      code('B01003_001E'),
+      code('b19013_001e'),
+      notCode('x-y'),
+      group('B01001'),
+    ]);
+  });
+});
+
+describe('readVariableEntries', () => {
+  it('uppercases each list and keeps the first of every repeat, in input order', () => {
+    expect(
+      readVariableEntries([
+        'b19013_001e, B01003_001E',
+        'B19013_001E',
+        'b01003-001e; B01003-001E',
+        '-',
+        'group(b01001), GROUP(B01001)',
+        'group()',
+      ]),
+    ).toEqual({
+      codes: ['B19013_001E', 'B01003_001E'],
+      notCodes: ['B01003-001E', '-'],
+      tables: ['B01001'],
+    });
+  });
+
+  it('reads blank entries as nothing', () => {
+    expect(readVariableEntries(['', '  '])).toEqual({ codes: [], notCodes: [], tables: [] });
+  });
+});
+
+describe('readVariableCode', () => {
+  it.each([undefined, '', '   '])('reads %j as omitted', (value) => {
+    expect(readVariableCode(value)).toEqual({ kind: 'omitted' });
+  });
+
+  it.each(['b19013_001e.', '"B19013_001E"', ' B19013_001E '])('reads %j as one code', (value) => {
+    expect(readVariableCode(value)).toEqual({ kind: 'code', code: 'B19013_001E' });
+  });
+
+  it.each([
+    ['b01003-001e', 'B01003-001E'],
+    ['-', '-'],
+    ['group(b01001)', 'group(B01001)'],
+  ])('reads %j as one item that names no column', (value, text) => {
+    expect(readVariableCode(value)).toEqual({ kind: 'not_code', text });
+  });
+
+  it.each([
+    ['b01003_001e, B19013_001E', 'B01003_001E, B19013_001E'],
+    ['B01003_001E B19013_001E', 'B01003_001E B19013_001E'],
+    [' B01003_001E - ', 'B01003_001E -'],
+  ])('reads %j as several items', (value, text) => {
+    expect(readVariableCode(value)).toEqual({ kind: 'several', text });
+  });
+});
+
+describe('describeNotVariableCodes', () => {
+  it('quotes every text, in one sentence, and says what a code holds', () => {
+    expect(describeNotVariableCodes(['B01003-001E'])).toEqual({
+      message: '"B01003-001E" is not a variable code.',
+      hint: expect.stringContaining('letters, digits, and underscores'),
+    });
+    expect(describeNotVariableCodes(['B01003-001E', '-', 'X/Y']).message).toBe(
+      '"B01003-001E", "-", and "X/Y" are not variable codes.',
+    );
+  });
+});
+
+/**
+ * Reading `variables` takes thread CPU time linear in the length of the entry: from 5,000 to
+ * 320,000 characters, a call's time grows by no more than four times the growth in length, and no
+ * call takes 100 ms.
+ */
+describe('readVariableEntries — time linear in the length of an entry', () => {
+  const BASE_CHARS = 5_000;
+  const MAX_CALL_MS = 100;
+  /** Calls the 5,000-character baseline is timed over: one alone costs below the timer's resolution. */
+  const BASE_BATCH = 32;
+
+  /** Thread CPU time of one read, in ms, averaged over `calls` reads. */
+  const cpuMs = (entry: string, calls = 1) => {
+    const started = process.threadCpuUsage();
+    for (let call = 0; call < calls; call++) readVariableEntries([entry]);
+    const { user, system } = process.threadCpuUsage(started);
+    return (user + system) / 1000 / calls;
+  };
+
+  it.each([
+    ['a long digit run', (chars: number) => `B${'1'.repeat(chars - 1)}`],
+    ['punctuation inside one piece', (chars: number) => `a${'-'.repeat(chars - 2)}a`],
+    [
+      'punctuation around one piece',
+      (chars: number) => `${'"'.repeat(chars / 2)}a${'.'.repeat(chars / 2)}`,
+    ],
+    ['repeated group( openers', (chars: number) => 'group('.repeat(chars / 6)],
+    ['one unclosed group(', (chars: number) => `group(${'x'.repeat(chars - 6)}`],
+    ['overlapping group prefixes', (chars: number) => `${'grou'.repeat(chars / 4)}p(x)`],
+    ['separator runs', (chars: number) => `a${', ;'.repeat(chars / 3)}b`],
+    ['many codes', (chars: number) => 'B1,'.repeat(chars / 3)],
+    ['many group items', (chars: number) => 'group(B1)'.repeat(chars / 9)],
+    ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    ['breaks throughout', (chars: number) => `a${'  \r\n'.repeat(chars / 4)}x`],
+  ])(
+    'grows linearly on %s, doubling from 5,000 to 320,000 characters',
+    (_shape, build) => {
+      const base = build(BASE_CHARS);
+      for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
+        const large = build(chars);
+        /**
+         * The baseline is timed again beside each run at this size, and the least of the runs is
+         * kept: a pause or a slower core only ever adds time.
+         */
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        let leastMs = Number.POSITIVE_INFINITY;
+        for (let run = 0; run < 5; run++) {
+          const baseMs = cpuMs(base, BASE_BATCH);
+          const largeMs = cpuMs(large);
+          leastMs = Math.min(leastMs, largeMs);
+          leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
+        }
+        expect(leastMs, `${chars} characters`).toBeLessThan(MAX_CALL_MS);
+        expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
+      }
+    },
+    0,
+  );
 });
 
 describe('column-limit wording', () => {
@@ -3206,19 +4234,132 @@ describe('column-limit wording', () => {
     ).toContain('at most 46');
   });
 
+  it('counts the share columns apart from the codes and names them (#148)', () => {
+    const share = ['B28002_001E', 'B28002_013M', 'B28002_001M'];
+    expect(
+      describeColumnLimit(47, {
+        maxVariables: 46,
+        addedColumns: ['NAME', ...share],
+        shareColumns: share,
+      }),
+    ).toBe(
+      "47 variable codes requested besides the share's columns, but this query can carry at most 46: the Census API accepts 50 columns per request, and every query also sends NAME, plus the 3 columns the share reads (B28002_001E, B28002_013M, B28002_001M): its denominator, and each part's margin of error or flag where the dataset publishes one, counted here whether or not variables names them.",
+    );
+    expect(
+      describeColumnLimit(45, {
+        maxVariables: 44,
+        addedColumns: ['NAME', 'LFO_LABEL', 'ESTAB', 'EMP_F', 'ESTAB_F'],
+        shareColumns: ['ESTAB', 'EMP_F', 'ESTAB_F'],
+      }),
+    ).toContain(
+      'every query also sends NAME, plus the 1 label and record column added for this dataset (LFO_LABEL), and the 3 columns the share reads (ESTAB, EMP_F, ESTAB_F)',
+    );
+    expect(
+      describeColumnLimit(49, {
+        maxVariables: 48,
+        addedColumns: ['NAME', 'P1_001N'],
+        shareColumns: ['P1_001N'],
+      }),
+    ).toContain('plus the 1 column the share reads (P1_001N)');
+  });
+
   it('names the codes whose flags went unchecked and the dimensions left unlabelled', () => {
     const text = describeColumnBudget({
       uncheckedFlags: ['EMP', 'PAYANN'],
       unlabelledWildcards: ['NAICS2017'],
+      codeRoom: 47,
     });
 
-    expect(text).toContain('Flags were not checked for EMP, PAYANN');
-    expect(text).toContain('reads as 0');
-    expect(text).toContain('label column of NAICS2017');
+    expect(text).toBe(
+      "Flags were not checked for EMP, PAYANN: the Census API accepts 50 columns per request and this one had no room left for their flag columns, so a value the Census withheld there reads as 0 rather than as withheld. Query those codes in calls of at most 23 to check them: a call like this one has 47 of the 50 columns for codes, and each of those codes takes two, itself and its flag column, where any other code takes one. No room was left under the 50-column limit for the label column of NAICS2017, so each row's record carries that category's code as its label. Query at most 47 variables to get the labels.",
+    );
   });
 
   it('says nothing when every optional column fit', () => {
-    expect(describeColumnBudget({ uncheckedFlags: [], unlabelledWildcards: [] })).toBeUndefined();
+    expect(
+      describeColumnBudget({ uncheckedFlags: [], unlabelledWildcards: [], codeRoom: 49 }),
+    ).toBeUndefined();
+    expect(
+      describeColumnBudget({
+        uncheckedFlags: [],
+        unlabelledWildcards: [],
+        uncheckedAnnotations: [],
+        codeRoom: 49,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('names the estimates whose open-ended interval went unchecked (#142)', () => {
+    expect(
+      describeColumnBudget({
+        uncheckedFlags: [],
+        unlabelledWildcards: [],
+        uncheckedAnnotations: ['B25077_001E', 'B19080_005E'],
+        codeRoom: 49,
+      }),
+    ).toBe(
+      'Open-ended intervals were not checked for B25077_001E, B19080_005E: the Census API accepts 50 columns per request and this one had no room left for their annotation columns, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. Query those codes in calls of at most 24 to check them: a call like this one has 49 of the 50 columns for codes, and each of those codes takes two, itself and an annotation column, where any other code takes one.',
+    );
+  });
+
+  /**
+   * The number is the planner's: half the room for codes, rounded down, since a checked code takes
+   * two columns. 49 codes that each need one fit in three calls (24 + 24 + 1), and a call of 25
+   * leaves one unchecked; a share's or a dataset's added columns lower it.
+   */
+  it.each([
+    [49, 24],
+    [48, 24],
+    [46, 23],
+    [41, 20],
+  ])('states the per-call number from a room of %i columns: %i', (codeRoom, perCall) => {
+    for (const plan of [
+      { uncheckedFlags: ['EMP'], unlabelledWildcards: [] },
+      { uncheckedFlags: [], unlabelledWildcards: [], uncheckedAnnotations: ['B25077_001E'] },
+    ]) {
+      const text = describeColumnBudget({ ...plan, codeRoom }) ?? '';
+      expect(text).toContain(`Query those codes in calls of at most ${perCall} to check them`);
+      expect(text).toContain(`has ${codeRoom} of the 50 columns for codes`);
+      expect(text).not.toContain('fewer variables');
+    }
+  });
+
+  it('states the room for codes when a label column is left out', () => {
+    expect(
+      describeColumnBudget({ uncheckedFlags: [], unlabelledWildcards: ['YEAR'], codeRoom: 41 }),
+    ).toContain('Query at most 41 variables to get the labels.');
+  });
+
+  /** The two agree: a call of the stated size checks every code the notice named. */
+  it('states a number at which the planner checks every code', () => {
+    const medians = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => {
+          const code = `B25077_${String(i + 1).padStart(3, '0')}E`;
+          return [code, `${code}A`];
+        }),
+      );
+    const crowded = planQueryColumns({
+      variables: Object.keys(medians(49)),
+      annotationColumns: medians(49),
+    });
+    if (crowded.status !== 'ok') throw new Error('expected a plan that runs');
+    const perCall = Number(
+      describeColumnBudget(crowded)?.match(/calls of at most (\d+)/)?.[1] ?? Number.NaN,
+    );
+    expect(perCall).toBe(24);
+
+    const fits = planQueryColumns({
+      variables: Object.keys(medians(perCall)),
+      annotationColumns: medians(perCall),
+    });
+    expect(fits).toMatchObject({ status: 'ok' });
+    expect(fits).not.toHaveProperty('uncheckedAnnotations');
+    const over = planQueryColumns({
+      variables: Object.keys(medians(perCall + 1)),
+      annotationColumns: medians(perCall + 1),
+    });
+    expect(over).toMatchObject({ uncheckedAnnotations: [`B25077_0${perCall + 1}E`] });
   });
 });
 

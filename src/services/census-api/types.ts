@@ -121,10 +121,11 @@ export interface CensusVariableValue {
   /** Margin of error if the corresponding MOE variable was requested. */
   moe?: number | null;
   /**
-   * True on an ACS estimate whose requested margin of error is `-333333333`: the median falls in
-   * the lowest or highest interval of an open-ended distribution, so the figure is that interval's
-   * boundary (`250001` for "250,000+", `9999` for "10,000-"). Which end it is, the MOE code does
-   * not say.
+   * True on an ACS median, quartile, or quintile upper limit in the lowest or highest interval of
+   * an open-ended distribution, so the figure stands for that interval rather than an exact value —
+   * usually its boundary (`250001` for "250,000+", `9999` for "10,000-"), though acs/acs5 2019 and
+   * 2021 write `0` for `B25035_001E`'s "1939-". Read from the estimate's annotation column, or from
+   * a requested margin of `-333333333`; `moe` is then null.
    */
   openEnded?: boolean;
   /** Whether this value was withheld — an ACS negative sentinel, or a withholding flag. */
@@ -153,8 +154,14 @@ export type CensusRawResponse = string[][];
  */
 export const ACS_CONTROLLED_MOE = -555555555;
 
-/** The ACS margin-of-error sentinel that marks its estimate as an open-ended interval's boundary. */
+/** The ACS margin-of-error sentinel that marks its estimate as standing for an open-ended interval. */
 export const ACS_OPEN_ENDED_MOE = -333333333;
+
+/**
+ * The ACS margin-of-error sentinel for an estimate too few sample observations were available to
+ * compute. acs/acs5 2009 writes the same cell as a literal `0` beside the withheld estimate.
+ */
+export const ACS_NOT_COMPUTABLE_MOE = -222222222;
 
 /**
  * What each ACS negative sentinel means, keyed by numeric value so the float form subject and
@@ -171,10 +178,10 @@ export const ACS_SENTINEL_REASONS: ReadonlyMap<number, string> = new Map([
   ],
   [-999999999, 'Cannot be displayed: too few sample cases in this geography'],
   [-888888888, 'Not applicable or not available'],
-  [-222222222, 'Margin of error not computable: too few sample observations'],
+  [ACS_NOT_COMPUTABLE_MOE, 'Margin of error not computable: too few sample observations'],
   [
     ACS_OPEN_ENDED_MOE,
-    "Margin of error not computable: the median falls in the lowest or highest interval of an open-ended distribution, so the estimate is that interval's boundary",
+    'Margin of error not computable: the estimate falls in the lowest or highest interval of an open-ended distribution, so it stands for that interval rather than an exact value',
   ],
 ]);
 

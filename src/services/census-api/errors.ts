@@ -55,11 +55,11 @@ export function levelNotSupportedMessage(
  * The vintage a query named is not one this server can query the dataset for.
  *
  * Two causes, one answer: the Census API publishes no such vintage at all (`pep/charv` serves
- * 2023 alone, and 2020 through 2022 are values of its own `YEAR` dimension inside that vintage),
- * or it publishes one that rejects the `NAME` column every query here sends (`cbp` before 2012,
- * `nonemp` 2008 through 2011). The wording says the year cannot be queried rather than that the
- * dataset does not publish it, because the second kind is published — it just cannot be read in
- * the shape every query here takes. The years are what the caller retries with, so they sit in
+ * 2023 and 2025, and 2020 through 2022 and 2024 are values of their own `YEAR` dimension inside
+ * them), or it publishes one that rejects the `NAME` column every query here sends (`cbp` before
+ * 2012, `nonemp` 2008 through 2011). The wording says the year cannot be queried rather than that
+ * the dataset does not publish it, because the second kind is published — it just cannot be read
+ * in the shape every query here takes. The years are what the caller retries with, so they sit in
  * the hint alone.
  */
 export function yearNotAvailable(

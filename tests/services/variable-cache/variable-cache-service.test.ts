@@ -40,7 +40,11 @@ import {
   splitUnsetDimensions,
   VariableCacheService,
 } from '@/services/variable-cache/variable-cache-service.js';
-import { codeToken, rankVariables } from '@/services/variable-cache/variable-search.js';
+import {
+  codeToken,
+  everyWordMatcher,
+  rankVariables,
+} from '@/services/variable-cache/variable-search.js';
 
 vi.mock('@/config/server-config.js', () => ({
   getDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
@@ -2188,7 +2192,8 @@ describe('VariableCacheService.describePuertoRicoCoverage (#120)', () => {
         ...row('53', {}),
         variables: {
           B05012PR_002E: { estimate: null, suppressed: true, suppressionReason: 'withheld' },
-          B05012PR_003E: { estimate: null, suppressed: false, value: '(X)' },
+          // Annotation-column text, keyed to a Puerto Rico–only line so a bare-null misread names it.
+          B05012PR_003E: { estimate: null, suppressed: false, value: '250,000+' },
         },
       },
     ];
@@ -5970,6 +5975,142 @@ describe('rankVariables — time linear in the length of the query (#147)', () =
     'grows linearly on %s, doubling from 5,000 to 320,000 characters',
     (_shape, build) => {
       expectLinearCpuTime((query) => rankVariables(variables, query, 20), build, 20);
+    },
+    0,
+  );
+});
+
+/**
+ * #150: census_list_predicate_values also matches a label holding every word of its query, each word
+ * read as census_search_variables reads it (#147). Labels are published cbp 2023 NAICS2017 and
+ * dec/ddhca 2020 POPGROUP ones.
+ */
+describe('everyWordMatcher — every word of the query, in any form and any order (#150)', () => {
+  it.each([
+    ['company', 'Management of companies and enterprises'],
+    ['bank holding company', 'Offices of Bank Holding Companies'],
+    ['companies holding bank', 'Offices of Bank Holding Companies'],
+    ['villages', 'Alatna Village alone'],
+    ['indian tribe', 'Central Council of the Tlingit and Haida Indian Tribes alone'],
+    ['mens apparel', "Men's and boys' cut and sew apparel manufacturing"],
+    ['corporations', 'Aleut Corporation alone'],
+    ['5', 'Establishments with less than 5 employees'],
+  ])('matches %j to the label %j', (query, label) => {
+    expect(everyWordMatcher(query)(label)).toBe(true);
+  });
+
+  it.each([
+    // Whole words: a prefix is no word.
+    ['manufactur', 'Food Manufacturing'],
+    // Every word of the query.
+    ['bank holding company', 'Offices of Other Holding Companies'],
+    // "mens" reads as "man", which is no word of "Management".
+    ['mens', 'Farm Management Services'],
+    // The words #147 leaves unfolded.
+    ['news', 'New Car Dealers'],
+    ['states', 'Lower Sioux Indian Community in the State of Minnesota alone'],
+    ['laos', 'Lao alone'],
+    ['means', 'Mean income'],
+  ])('keeps %j from matching the label %j', (query, label) => {
+    expect(everyWordMatcher(query)(label)).toBe(false);
+  });
+
+  it.each(['', '   ', '...', '--', "'", '\u00a0\t\r\n'])(
+    'reads %j as holding no word, so it matches no label',
+    (query) => {
+      const matches = everyWordMatcher(query);
+      for (const label of ['Manufacturing', '31-33', '...', "Men's", '']) {
+        expect(matches(label), label).toBe(false);
+      }
+    },
+  );
+
+  it("reads a lone 's as the word s, as census_search_variables does (characterization)", () => {
+    const matches = everyWordMatcher("'s");
+
+    expect(matches('U.S. Virgin Islander alone')).toBe(true);
+    expect(matches("Women's, girls', and infants' cut and sew apparel manufacturing")).toBe(false);
+  });
+
+  it('agrees with census_search_variables on every pairing of these queries and labels', () => {
+    const queries = [
+      'households',
+      'bachelors degree',
+      "master's degree",
+      'womens',
+      'grandchildren',
+      'child',
+      'means',
+      'states',
+      'us',
+      'rate',
+      'men',
+      "'s",
+      'businesses',
+      'real estate tax',
+      '...',
+    ];
+    const labels = [
+      'Limited English speaking household',
+      "Bachelor's degree",
+      'Masters degree',
+      "Women's clothing retailers",
+      'Grandchild',
+      'Childcare',
+      'Means of Transportation to Work',
+      'State',
+      'U.S. citizen by naturalization',
+      'Separated',
+      'Women',
+      'County Business Patterns',
+      'Aggregate real estate taxes paid (dollars):',
+    ];
+    for (const query of queries) {
+      const matches = everyWordMatcher(query);
+      for (const label of labels) {
+        expect(matches(label), `${query} / ${label}`).toBe(matchesLabel(query, label));
+      }
+    }
+  });
+});
+
+/** Reading a query for everyWordMatcher takes thread CPU time linear in the query's length. */
+describe('everyWordMatcher — time linear in the length of the query (#150)', () => {
+  const labels = [
+    'Manufacturing',
+    'Management of companies and enterprises',
+    'Offices of Bank Holding Companies',
+    "Men's and boys' cut and sew apparel manufacturing",
+    'Central Council of the Tlingit and Haida Indian Tribes alone',
+    'Establishments with less than 5 employees',
+    'U.S. Virgin Islander alone',
+    'Total for all sectors',
+  ];
+
+  it.each([
+    ['one long word', (chars: number) => 'a'.repeat(chars)],
+    ['one word ending in children', (chars: number) => `${'a'.repeat(chars)}children`],
+    [
+      'many words, each one the labels hold',
+      (chars: number) => 'bank holding companies '.repeat(Math.ceil(chars / 23)).slice(0, chars),
+    ],
+    [
+      'distinct plural words',
+      (chars: number) =>
+        Array.from({ length: chars / 10 }, (_, i) => `w${i.toString(36).padStart(4, '0')}ies `)
+          .join('')
+          .slice(0, chars),
+    ],
+    ['a long run of separators', (chars: number) => '-'.repeat(chars)],
+    ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    ['breaks throughout', (chars: number) => '  \r\n'.repeat(chars / 4)],
+    ['a possessive after every letter', (chars: number) => `x${"'s".repeat(chars / 2)}`],
+    ['apostrophes with no s', (chars: number) => `x${"'".repeat(chars)}s`],
+    ['a digit run', (chars: number) => '1'.repeat(chars)],
+  ])(
+    'grows linearly on %s, doubling from 5,000 to 320,000 characters',
+    (_shape, build) => {
+      expectLinearCpuTime((query) => labels.filter(everyWordMatcher(query)).length, build, 20);
     },
     0,
   );

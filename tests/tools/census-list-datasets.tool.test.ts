@@ -284,6 +284,73 @@ describe('censusListDatasets', () => {
     );
   });
 
+  describe('filter matches word forms, as census_search_variables reads words', () => {
+    const idsOnBothSurfaces = async (filter: string) => {
+      const result = await runToolContract(censusListDatasets, { filter });
+      const structured = (result.structuredContent as { datasets: { dataset_id: string }[] })
+        .datasets;
+      const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+      const listed = [...text.matchAll(/\*\*ID:\*\* `([^`]+)`/g)].map((m) => m[1]);
+      expect(listed).toEqual(structured.map((d) => d.dataset_id));
+      return structured.map((d) => d.dataset_id);
+    };
+
+    it.each([
+      [
+        // "estimate" in the comparison profiles; dec/sdhc says "estimated", another word
+        'estimates',
+        [
+          'acs/acs5',
+          'acs/acs1',
+          'acs/acs5/cprofile',
+          'acs/acs1/cprofile',
+          'acs/acsse',
+          'acs/acs1/spp',
+          'pep/charv',
+          'dec/ddhcb',
+        ],
+      ],
+      [
+        // dec/dp says "profile"
+        'profiles',
+        [
+          'acs/acs5/profile',
+          'acs/acs1/profile',
+          'acs/acs5/cprofile',
+          'acs/acs1/cprofile',
+          'acs/acs1/spp',
+          'dec/dp',
+        ],
+      ],
+      // every word, in any order, across name and description
+      ['patterns business county', ['cbp', 'nonemp']],
+    ])(
+      '"%s" finds every dataset whose text holds its words in another form or order',
+      async (filter, expected) => {
+        expect(await idsOnBothSurfaces(filter)).toEqual(expected);
+      },
+    );
+
+    it.each([
+      // a prefix and a code still match as typed
+      ['estimat', 9],
+      ['acs1', 5],
+      ['dec/', 7],
+    ])('"%s" still matches as typed (%i datasets)', async (filter, count) => {
+      expect(await idsOnBothSurfaces(filter)).toHaveLength(count);
+    });
+
+    it('matches nothing on a filter with no letter or digit', async () => {
+      expect(await idsOnBothSurfaces('--')).toEqual([]);
+    });
+
+    it('states the word reading in the filter description', () => {
+      const description = censusListDatasets.input.shape.filter.description ?? '';
+      expect(description).toContain('every word');
+      expect(description).toContain('singular, plural, or possessive');
+    });
+  });
+
   it.each([
     ['dec/dhc', [2020]],
     ['dec/dp', [2020]],

@@ -43,7 +43,8 @@ const SENTINEL: CensusVariableValue = {
   suppressed: true,
   suppressionReason: 'Estimate not computable: too few sample observations',
 };
-const TEXT: CensusVariableValue = { estimate: null, suppressed: false, value: '(X)' };
+/** A text cell, as an annotation column requested by name returns one. */
+const TEXT: CensusVariableValue = { estimate: null, suppressed: false, value: '250,000+' };
 const EMPTY: CensusVariableValue = { estimate: null, suppressed: false };
 /** A median published as "250,000+": a figure that stands for an interval (#142). */
 const OPEN_ENDED: CensusVariableValue = {
@@ -85,7 +86,7 @@ describe('computeShare — the percent', () => {
   it.each([
     ['withheld by a flag', WITHHELD, 'withheld', 'was withheld'],
     ['withheld by an ACS sentinel', SENTINEL, 'withheld', 'was withheld'],
-    ['text, as a code column or "(X)" is', TEXT, 'text', 'holds text, not a number'],
+    ['text, as a code or annotation column is', TEXT, 'text', 'holds text, not a number'],
     ['open-ended (#142)', OPEN_ENDED, 'open_ended', 'falls in an open-ended interval'],
     ['empty', EMPTY, 'empty', 'has no value'],
     ['missing from the row', undefined, 'empty', 'has no value'],

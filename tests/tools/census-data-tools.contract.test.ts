@@ -11720,13 +11720,11 @@ describe('census_compare_geographies ranks on a share of two variables (#148)', 
       denominator: 'CP04_2024_001E',
       rows: [
         ['001', { CP04_2024_003E: '300', CP04_2024_001E: '2000' }],
+        // "(X)" is the annotation symbol for -888888888, not applicable (#154).
         ['003', { CP04_2024_003E: '(X)', CP04_2024_001E: '900' }],
       ],
       reads: ['CP04_2024_001E'],
-      shares: [
-        { percent: 15 },
-        { percent: null, reason: 'CP04_2024_003E holds text, not a number' },
-      ],
+      shares: [{ percent: 15 }, { percent: null, reason: 'CP04_2024_003E was withheld' }],
     },
     {
       dataset: 'dec/pl',
@@ -12703,5 +12701,310 @@ describe('an open-ended ACS median, quartile, or quintile is flagged from its an
       'B25077_001E falls in an open-ended interval and B19013_001E falls in an open-ended interval',
     );
     expect(textOf(result)).toContain(`**Share:** N/A (${rows[1]?.share?.reason})`);
+  });
+
+  /**
+   * #154: acs/acs1 and acs/acs5 2010 write the year columns' sentinels as symbols and an
+   * open-ended estimate as its interval, and acs/acs1/profile 2009 writes "(X)" (api.census.gov).
+   * The symbol table is the service's; these prove both tools read through it.
+   */
+  describe('2008–2010 symbol cells (#154)', () => {
+    /** acs/acs1 2010 and acs/acs1/profile 2009 as variables.json declares them: typed string. */
+    const B25039_001E = {
+      label: 'Estimate!!Median year householder moved into unit!!Total',
+      predicateType: 'string',
+      group: 'B25039',
+      attributes: 'B25039_001EA,B25039_001M,B25039_001MA',
+    };
+    const DP04_0036PE = {
+      label: 'Percent!!Estimate!!ROOMS!!Median rooms',
+      concept: 'Selected Housing Characteristics:  2009',
+      predicateType: 'string',
+      group: 'DP04',
+      attributes: 'DP04_0036PEA,DP04_0036PM,DP04_0036PMA',
+    };
+    /** One row per county — name, state and county codes, cells: the get= columns, then state and county. */
+    const countyAnswer =
+      (
+        ...rows: ReadonlyArray<
+          readonly [name: string, parents: readonly [string, string], cells: Cells]
+        >
+      ) =>
+      (url: URL): Body => [
+        [...getList(url), 'state', 'county'],
+        ...rows.map(([name, parents, cells]) => [
+          ...getList(url).map((c) => (c === 'NAME' ? name : (cells[c] ?? null))),
+          ...parents,
+        ]),
+      ];
+
+    /** King County tract 025006 publishes B25035_001M as "**" beside an estimate annotated "-". */
+    it('census_query_data reads a margin of "**" as not computable, on both surfaces', async () => {
+      serveMetadata('acs/acs5', 2010, lines);
+      serveData('acs/acs5', 2010, answer([['025006', { B25035_001M: '**', B25035_001EA: '-' }]]));
+
+      const result = await runToolContract(censusQueryData, {
+        ...tract,
+        year: 2010,
+        variables: ['B25035_001M'],
+        geography_fips: '025006',
+      });
+
+      expect(structured(result).rows[0]?.variables).toEqual({
+        B25035_001M: {
+          estimate: null,
+          suppressed: true,
+          suppression_reason: 'Margin of error not computable: too few sample observations',
+        },
+      });
+      expect(textOf(result)).toContain(
+        '**B25035_001M:** Suppressed (Margin of error not computable: too few sample observations)',
+      );
+    });
+
+    /**
+     * Boston writes B25035_001E as "1939-" beside "***", the annotation column requested by name
+     * keeps the text, and acs/acs5 2011 writes the same cells as 1939 and -333333333.
+     */
+    it('census_query_data reads "1939-" beside "***" as 1939, open-ended, with no margin', async () => {
+      serveMetadata('acs/acs5', 2010, lines);
+      serveData(
+        'acs/acs5',
+        2010,
+        answer([['000100', { B25035_001E: '1939-', B25035_001M: '***', B25035_001EA: '1939-' }]]),
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        ...tract,
+        year: 2010,
+        variables: ['B25035_001E', 'B25035_001M', 'B25035_001EA'],
+        geography_fips: '000100',
+      });
+
+      const variables = structured(result).rows[0]?.variables ?? {};
+      expect(variables.B25035_001E).toEqual({
+        estimate: 1939,
+        moe: null,
+        suppressed: false,
+        open_ended: true,
+      });
+      expect(variables.B25035_001M).toMatchObject({ estimate: null, suppressed: true });
+      expect(variables.B25035_001M?.suppression_reason).toMatch(/open-ended/);
+      expect(variables.B25035_001EA).toEqual({ estimate: null, suppressed: false, value: '1939-' });
+      const text = textOf(result);
+      expect(text).toMatch(/\*\*B25035_001E:\*\* 1,939 \(open-ended/);
+      expect(text).toContain('**B25035_001EA:** 1939-');
+    });
+
+    /** Montgomery County, AL (01/101): "2005+" beside a margin of 1 and an empty annotation. */
+    it('census_query_data reads acs/acs1 2010 "2005+" beside a numeric margin as open-ended', async () => {
+      serveMetadata('acs/acs1', 2010, { B25039_001E, GEOCOMP: lines.GEOCOMP });
+      serveData(
+        'acs/acs1',
+        2010,
+        countyAnswer([
+          'Montgomery County, Alabama',
+          ['01', '101'],
+          { B25039_001E: '2005+', B25039_001M: '1', B25039_001EA: null },
+        ]),
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs1',
+        year: 2010,
+        variables: ['B25039_001E', 'B25039_001M'],
+        geography_level: 'county',
+        geography_fips: '101',
+        parent_fips: '01',
+      });
+
+      const variables = structured(result).rows[0]?.variables ?? {};
+      expect(variables.B25039_001E).toEqual({
+        estimate: 2005,
+        moe: null,
+        suppressed: false,
+        open_ended: true,
+      });
+      expect(variables.B25039_001M?.suppression_reason).toMatch(/open-ended/);
+      expect(textOf(result)).not.toContain('± 1');
+    });
+
+    it('census_query_data reads acs/acs1/profile 2009 "(X)" as not applicable', async () => {
+      serveMetadata('acs/acs1/profile', 2009, { DP04_0036PE, GEOCOMP: lines.GEOCOMP });
+      serveData(
+        'acs/acs1/profile',
+        2009,
+        countyAnswer(['Suffolk County, Massachusetts', ['25', '025'], { DP04_0036PE: '(X)' }]),
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs1/profile',
+        year: 2009,
+        variables: ['DP04_0036PE'],
+        geography_level: 'county',
+        geography_fips: '025',
+        parent_fips: '25',
+      });
+
+      expect(structured(result).rows[0]?.variables.DP04_0036PE).toEqual({
+        estimate: null,
+        suppressed: true,
+        suppression_reason: 'Not applicable or not available',
+      });
+      expect(textOf(result)).toContain(
+        '**DP04_0036PE:** Suppressed (Not applicable or not available)',
+      );
+    });
+
+    /**
+     * A margin listed alone reads the estimate cell, which names the interval where the annotation
+     * is empty: Montgomery County, AL publishes "2005+" beside a margin of 1, and Autauga County
+     * a year beside a margin of 3.
+     */
+    it('census_query_data reads a 2010 margin alone as it reads beside its estimate', async () => {
+      serveMetadata('acs/acs1', 2010, { B25039_001E, GEOCOMP: lines.GEOCOMP });
+      serveData(
+        'acs/acs1',
+        2010,
+        countyAnswer(
+          ['Autauga County, Alabama', ['01', '001'], { B25039_001E: '1985', B25039_001M: '3' }],
+          ['Montgomery County, Alabama', ['01', '101'], { B25039_001E: '2005+', B25039_001M: '1' }],
+        ),
+      );
+      const call = (variables: string[]) =>
+        runToolContract(censusQueryData, {
+          dataset: 'acs/acs1',
+          year: 2010,
+          variables,
+          geography_level: 'county',
+          geography_fips: '001,101',
+          parent_fips: '01',
+        });
+
+      const alone = await call(['B25039_001M']);
+      const beside = await call(['B25039_001E', 'B25039_001M']);
+
+      const [aloneGet, besideGet] = dataCalls('acs/acs1', 2010).map(getList);
+      expect(aloneGet).toEqual(['NAME', 'B25039_001M', 'B25039_001E']);
+      expect(besideGet).toEqual(['NAME', 'B25039_001E', 'B25039_001M', 'B25039_001EA']);
+      const output = structured(alone);
+      expect(Object.keys(output.variable_labels)).toEqual(['B25039_001M']);
+      expect(output.rows.map((row) => Object.keys(row.variables))).toEqual([
+        ['B25039_001M'],
+        ['B25039_001M'],
+      ]);
+      expect(output.rows[0]?.variables.B25039_001M).toEqual({ estimate: 3, suppressed: false });
+      expect(output.rows[1]?.variables.B25039_001M).toMatchObject({
+        estimate: null,
+        suppressed: true,
+        suppression_reason: expect.stringMatching(/^Margin of error not computable: .*open-ended/),
+      });
+      expect(output.rows.map((row) => row.variables.B25039_001M)).toEqual(
+        structured(beside).rows.map((row) => row.variables.B25039_001M),
+      );
+      const text = textOf(alone);
+      expect(text).toMatch(/\*\*B25039_001M:\*\* Suppressed \(Margin of error not computable/);
+      expect(text).not.toContain('B25039_001E');
+      expect(output.notice ?? '').not.toContain('not checked');
+    });
+
+    /** A margin ranked alone: the one beside "1939-" is no margin, so it ranks after the numbers. */
+    it('census_compare_geographies ranks a 2010 margin alone beside an interval as withheld', async () => {
+      serveMetadata('acs/acs5', 2010, lines);
+      serveData(
+        'acs/acs5',
+        2010,
+        answer(
+          [
+            ['000100', { B25035_001E: '1939-', B25035_001M: '8' }],
+            ['000200', { B25035_001E: '1985', B25035_001M: '3' }],
+            ['000300', { B25035_001E: '1952', B25035_001M: '5' }],
+            ['000400', { B25035_001E: '1939-', B25035_001M: '***' }],
+          ],
+          ['25', '025'],
+        ),
+      );
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B25035_001M'],
+        geography_level: 'tract',
+        within: '25',
+        within_county: '025',
+        year: 2010,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(getList(dataCalls('acs/acs5', 2010)[0])).toEqual([
+        'NAME',
+        'B25035_001M',
+        'B25035_001E',
+      ]);
+      const rows = structured(result).rows;
+      expect(
+        rows.map((r) => [
+          r.geography_geoid,
+          r.rank,
+          r.variables.B25035_001M?.estimate,
+          r.variables.B25035_001M?.suppressed,
+        ]),
+      ).toEqual([
+        ['25025000300', 1, 5, false],
+        ['25025000200', 2, 3, false],
+        ['25025000100', 3, null, true],
+        ['25025000400', 4, null, true],
+      ]);
+      expect(rows.map((r) => Object.keys(r.variables))).toEqual(rows.map(() => ['B25035_001M']));
+      expect(textOf(result)).not.toContain('B25035_001E');
+    });
+
+    /** Suffolk County, MA tracts: "1939-" tracts tie as numbers, a "-" tract ranks after them. */
+    it('census_compare_geographies ranks "1939-" tracts as tied numbers and "-" last', async () => {
+      serveMetadata('acs/acs5', 2010, lines);
+      serveData(
+        'acs/acs5',
+        2010,
+        answer(
+          [
+            ['000100', { B25035_001E: '1939-', B25035_001EA: '1939-' }],
+            ['000200', { B25035_001E: '1985', B25035_001EA: null }],
+            ['000300', { B25035_001E: '-', B25035_001EA: '-' }],
+            ['000400', { B25035_001E: '1939-', B25035_001EA: '1939-' }],
+            ['000500', { B25035_001E: '1952', B25035_001EA: null }],
+          ],
+          ['25', '025'],
+        ),
+      );
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B25035_001E'],
+        geography_level: 'tract',
+        within: '25',
+        within_county: '025',
+        year: 2010,
+        sort_dir: 'asc',
+      });
+
+      expect(result.isError).toBeFalsy();
+      const rows = structured(result).rows;
+      expect(
+        rows.map((r) => [
+          r.geography_geoid,
+          r.rank,
+          r.variables.B25035_001E?.estimate,
+          r.variables.B25035_001E?.open_ended,
+        ]),
+      ).toEqual([
+        ['25025000100', 1, 1939, true],
+        ['25025000400', 1, 1939, true],
+        ['25025000500', 3, 1952, undefined],
+        ['25025000200', 4, 1985, undefined],
+        ['25025000300', 5, null, undefined],
+      ]);
+      expect(rows[4]?.variables.B25035_001E?.suppression_reason).toMatch(
+        /^Estimate not computable/,
+      );
+      expect(textOf(result).match(/1,939 \(open-ended/g)).toHaveLength(2);
+      expect(structured(result).notice ?? '').not.toContain('not ranked');
+    });
   });
 });

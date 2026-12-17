@@ -124,8 +124,9 @@ export interface CensusVariableValue {
    * True on an ACS median, quartile, or quintile upper limit in the lowest or highest interval of
    * an open-ended distribution, so the figure stands for that interval rather than an exact value —
    * usually its boundary (`250001` for "250,000+", `9999` for "10,000-"), though acs/acs5 2019 and
-   * 2021 write `0` for `B25035_001E`'s "1939-". Read from the estimate's annotation column, or from
-   * a requested margin of `-333333333`; `moe` is then null.
+   * 2021 write `0` for `B25035_001E`'s "1939-". Read from the estimate's annotation column, from a
+   * requested margin of `-333333333`, or from the estimate's own cell where acs/acs1 and acs/acs5
+   * 2010 write the interval there ("1939-" reads as 1939); `moe` is then null.
    */
   openEnded?: boolean;
   /** Whether this value was withheld — an ACS negative sentinel, or a withholding flag. */
@@ -134,12 +135,13 @@ export interface CensusVariableValue {
   suppressionReason?: string;
   /**
    * The text the Census returned, for a cell that does not hold a number. Some columns are text
-   * everywhere — `GEO_ID` (`"0500000US53033"`) on every dataset, `pep/charv` `UNIVERSE` (`"R"`) —
-   * and an otherwise numeric column can hold text in one cell, which is how the older ACS profile
-   * vintages write "not applicable" (`acs/acs5/profile` 2009 answers `DP02_0070E` with `"(X)"`).
-   * Present only for such a cell, so its presence is what says the cell is text: `estimate` is
-   * null alongside it, and that null means "not a number" rather than the "no value here" a bare
-   * null means.
+   * everywhere — `GEO_ID` (`"0500000US53033"`) on every dataset, `pep/charv` `UNIVERSE` (`"R"`), an
+   * ACS annotation column (`B19013_001EA`, `"250,000+"`) — and any other column keeps a cell of
+   * text the same way. The annotation symbols older ACS vintages write in an estimate or margin
+   * cell (`acs/acs1/profile` 2009 answers `DP04_0036PE` with `"(X)"`) are not text: they read as the
+   * sentinel they stand for (`ACS_SYMBOL_SENTINELS`). Present only for a cell of text, so its
+   * presence is what says the cell is text: `estimate` is null alongside it, and that null means
+   * "not a number" rather than the "no value here" a bare null means.
    */
   value?: string;
 }
@@ -164,26 +166,68 @@ export const ACS_OPEN_ENDED_MOE = -333333333;
 export const ACS_NOT_COMPUTABLE_MOE = -222222222;
 
 /**
- * What each ACS negative sentinel means, keyed by numeric value so the float form subject and
- * profile percent columns use (`-666666666.0`) resolves like the integer form. Worded from the
- * Census estimate and annotation values table
- * (census.gov/data/developers/data-sets/acs-1year/notes-on-acs-estimate-and-annotation-values.html),
- * which covers the 1-year and 5-year surveys alike. ACS only: the other families withhold through
- * flag columns, and a value this low there has no published meaning.
+ * The ACS sentinel for an estimate or margin that does not apply, written `(X)`. The later profiles
+ * publish it in the margin beside a not-applicable estimate, where acs/acs1/profile 2008–2009 and
+ * acs/acs5/profile 2009 write a literal `0` beside the `"(X)"` estimate.
  */
-export const ACS_SENTINEL_REASONS: ReadonlyMap<number, string> = new Map([
-  [
-    -666666666,
-    'Estimate not computable: too few sample observations (also used for a ratio of medians where a median falls in an open-ended interval, and for a 5-year median whose margin of error exceeds it)',
-  ],
-  [-999999999, 'Cannot be displayed: too few sample cases in this geography'],
-  [-888888888, 'Not applicable or not available'],
-  [ACS_NOT_COMPUTABLE_MOE, 'Margin of error not computable: too few sample observations'],
-  [
-    ACS_OPEN_ENDED_MOE,
-    'Margin of error not computable: the estimate falls in the lowest or highest interval of an open-ended distribution, so it stands for that interval rather than an exact value',
-  ],
-]);
+export const ACS_NOT_APPLICABLE = -888888888;
+
+/**
+ * The Census estimate and annotation values table
+ * (census.gov/data/developers/data-sets/acs-1year/notes-on-acs-estimate-and-annotation-values.html),
+ * which covers the 1-year and 5-year surveys alike, one row per ACS negative sentinel: the number,
+ * the annotation symbol that stands for it, and what it means, worded from the table. The
+ * controlled-estimate sentinel reads as the number zero (`ACS_CONTROLLED_MOE`), so it has no
+ * reason. ACS only: the other families withhold through flag columns, and a value this low there
+ * has no published meaning.
+ */
+const ACS_SENTINELS: ReadonlyArray<{ sentinel: number; symbol: string; reason?: string }> = [
+  {
+    sentinel: -666666666,
+    symbol: '-',
+    reason:
+      'Estimate not computable: too few sample observations (also used for a ratio of medians where a median falls in an open-ended interval, and for a 5-year median whose margin of error exceeds it)',
+  },
+  {
+    sentinel: -999999999,
+    symbol: 'N',
+    reason: 'Cannot be displayed: too few sample cases in this geography',
+  },
+  { sentinel: ACS_NOT_APPLICABLE, symbol: '(X)', reason: 'Not applicable or not available' },
+  {
+    sentinel: ACS_NOT_COMPUTABLE_MOE,
+    symbol: '**',
+    reason: 'Margin of error not computable: too few sample observations',
+  },
+  {
+    sentinel: ACS_OPEN_ENDED_MOE,
+    symbol: '***',
+    reason:
+      'Margin of error not computable: the estimate falls in the lowest or highest interval of an open-ended distribution, so it stands for that interval rather than an exact value',
+  },
+  { sentinel: ACS_CONTROLLED_MOE, symbol: '*****' },
+];
+
+/**
+ * What each ACS negative sentinel means, keyed by numeric value so the float form subject and
+ * profile percent columns use (`-666666666.0`) resolves like the integer form.
+ */
+export const ACS_SENTINEL_REASONS: ReadonlyMap<number, string> = new Map(
+  ACS_SENTINELS.flatMap(
+    ({ sentinel, reason }): Array<[number, string]> => (reason ? [[sentinel, reason]] : []),
+  ),
+);
+
+/**
+ * The sentinel each annotation symbol stands for, keyed by the symbol exactly as written. Some
+ * vintages write the symbol in the estimate or margin cell itself: acs/acs1 and acs/acs5 2010
+ * write `-`, `**`, and `***` in the year columns (`B25035`, `B25037`, `B25039`), and
+ * acs/acs1/profile 2008–2009 and acs/acs5/profile 2009 write `(X)`, where the vintages after write
+ * the number. `N` and `*****` complete the table.
+ */
+export const ACS_SYMBOL_SENTINELS: ReadonlyMap<string, number> = new Map(
+  ACS_SENTINELS.map(({ symbol, sentinel }) => [symbol, sentinel]),
+);
 
 /**
  * What a business-dataset flag symbol does to the value beside it.

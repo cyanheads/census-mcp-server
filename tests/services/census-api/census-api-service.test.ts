@@ -2597,7 +2597,12 @@ describe('CensusApiService.parseResponse — ACS sentinel values', () => {
     }
   });
 
-  it('never resolves a text cell to a sentinel reason', async () => {
+  /**
+   * "(X)" in an estimate cell is the annotation symbol for -888888888, which the 2010 profiles write
+   * in the same cells the 2008–2009 profiles fill with "(X)" (#154). A text column — an annotation
+   * column, GEO_ID — still never resolves to a reason.
+   */
+  it('reads "(X)" in an estimate as not applicable, and never a text cell as a sentinel', async () => {
     const rows = await acs(
       ['NAME', 'DP02_0070E', 'B19013_001EA', 'GEO_ID', 'state', 'county'],
       ['King County, Washington', '(X)', '250,000+', '0500000US53033', '53', '033'],
@@ -2607,10 +2612,14 @@ describe('CensusApiService.parseResponse — ACS sentinel values', () => {
     );
 
     const v = rows[0]?.variables ?? {};
-    expect(v.DP02_0070E).toMatchObject({ value: '(X)', suppressed: false });
+    expect(v.DP02_0070E).toEqual({
+      estimate: null,
+      suppressed: true,
+      suppressionReason: 'Not applicable or not available',
+    });
     expect(v.B19013_001EA).toMatchObject({ value: '250,000+', suppressed: false });
     expect(v.GEO_ID).toMatchObject({ value: '0500000US53033', suppressed: false });
-    for (const code of ['DP02_0070E', 'B19013_001EA', 'GEO_ID']) {
+    for (const code of ['B19013_001EA', 'GEO_ID']) {
       expect(v[code]?.suppressionReason).toBeUndefined();
       expect(v[code]?.estimate).toBeNull();
     }
@@ -2704,7 +2713,8 @@ describe('CensusApiService.parseResponse — open-ended annotations (#142)', () 
   /**
    * A margin requested without its estimate is read against the estimate's annotation column,
    * keyed by the margin's code: acs/acs5 2009 and acs/acs1 2005–2009 publish an open-ended
-   * estimate's margin as 0, and acs/acs5 and acs/acs1 2010 as "***" (api.census.gov).
+   * estimate's margin as 0 (api.census.gov). The "***" acs/acs5 and acs/acs1 2010 write, like
+   * -333333333, reads the same with no annotation read (#154).
    */
   it.each([
     ['0', '0'],
@@ -2914,6 +2924,216 @@ describe('CensusApiService.parseResponse — open-ended annotations (#142)', () 
 });
 
 /**
+ * #154: acs/acs1 and acs/acs5 2010 write the sentinels of their year columns (`B25035`, `B25037`,
+ * `B25039`) as the symbols of the Census estimate and annotation values table, and an open-ended
+ * estimate as the interval itself ("1939-", "2005+"); acs/acs1/profile 2008–2009 and
+ * acs/acs5/profile 2009 write "(X)" (api.census.gov). Each reads as the vintages around it write the
+ * same cell. The symbol table lives here once; the tools' tests prove the wiring.
+ */
+describe('CensusApiService.parseResponse — ACS 2008–2010 symbol cells (#154)', () => {
+  type Cells = Record<string, string | null>;
+
+  /** One tract row holding `cells` (every one requested unless `variables` says otherwise). */
+  const tractOf = (
+    cells: Cells,
+    overrides: Partial<Parameters<CensusApiService['queryData']>[0]> = {},
+  ) => {
+    queue([
+      ['NAME', ...Object.keys(cells), 'state', 'county', 'tract'],
+      ['T', ...Object.values(cells), '25', '025', '000100'],
+    ]);
+    return query('tract', {
+      variables: Object.keys(cells),
+      parentFips: '25',
+      countyFips: '025',
+      year: 2010,
+      ...overrides,
+    }).then((rows) => rows[0]?.variables ?? {});
+  };
+
+  const OPEN_ENDED_MARGIN = /^Margin of error not computable: .*open-ended/;
+  const NOT_COMPUTABLE_MARGIN = 'Margin of error not computable: too few sample observations';
+
+  it.each([
+    ['-', '-666666666', true],
+    ['N', '-999999999', true],
+    ['(X)', '-888888888', true],
+    ['**', '-222222222', true],
+    ['***', '-333333333', true],
+    ['*****', '-555555555', false],
+  ])('reads "%s" in an estimate or margin cell as %s', async (symbol, sentinel, suppressed) => {
+    // Unpaired codes, so each cell reads on its own: an estimate, a margin, a percent and its margin.
+    const codes = ['B25035_001E', 'B25037_001M', 'DP04_0036PE', 'DP04_0047PM'];
+    const read = (cell: string) => tractOf(Object.fromEntries(codes.map((code) => [code, cell])));
+
+    const fromSymbol = await read(symbol);
+
+    expect(fromSymbol).toEqual(await read(sentinel));
+    for (const code of codes) {
+      expect(fromSymbol[code]).not.toHaveProperty('value');
+      expect(fromSymbol[code]?.suppressed).toBe(suppressed);
+    }
+  });
+
+  it.each([
+    ['a bottom year', '1939-', 1939],
+    ['a top year', '2005+', 2005],
+    ['a top interval with commas', '2,000,000+', 2000000],
+    ['a decimal bottom interval', '10.0-', 10],
+  ])('reads %s ("%s") as open-ended at the number it names, alone', async (_name, cell, n) => {
+    expect(await tractOf({ B25035_001E: cell })).toEqual({
+      B25035_001E: { estimate: n, suppressed: false, openEnded: true },
+    });
+  });
+
+  /**
+   * acs/acs5 2010 writes Boston's "1939-" beside "***"; acs/acs1 2010 writes Montgomery County,
+   * AL's B25039_001E "2005+" beside a margin of 1 and an empty annotation.
+   */
+  it.each([
+    ['"***", its annotation not read', '1939-', 1939, '***', undefined],
+    ['"***", its annotation read', '1939-', 1939, '***', '1939-'],
+    ['a number, its annotation empty', '2005+', 2005, '1', null],
+    ['a number, its annotation not read', '2005+', 2005, '1', undefined],
+    ['0', '1939-', 1939, '0', undefined],
+  ])(
+    'reads an interval beside a margin of %s as open-ended, with no margin',
+    async (_name, estimate, named, margin, annotation) => {
+      const v = await tractOf(
+        {
+          B25039_001E: estimate,
+          B25039_001M: margin,
+          ...(annotation !== undefined && { B25039_001EA: annotation }),
+        },
+        {
+          variables: ['B25039_001E', 'B25039_001M'],
+          ...(annotation !== undefined && { annotationColumns: { B25039_001E: 'B25039_001EA' } }),
+        },
+      );
+
+      expect(Object.keys(v)).toEqual(['B25039_001E', 'B25039_001M']);
+      expect(v.B25039_001E).toEqual({
+        estimate: named,
+        moe: null,
+        suppressed: false,
+        openEnded: true,
+      });
+      expect(v.B25039_001M).toEqual({
+        estimate: null,
+        suppressed: true,
+        suppressionReason: expect.stringMatching(OPEN_ENDED_MARGIN),
+      });
+    },
+  );
+
+  it('reads "-" beside "**" as a withheld estimate with no margin', async () => {
+    const v = await tractOf({ B25035_001E: '-', B25035_001M: '**' });
+
+    expect(v.B25035_001E).toEqual({
+      estimate: null,
+      moe: null,
+      suppressed: true,
+      suppressionReason: expect.stringMatching(/^Estimate not computable: too few sample/),
+    });
+    expect(v.B25035_001M).toEqual({
+      estimate: null,
+      suppressed: true,
+      suppressionReason: NOT_COMPUTABLE_MARGIN,
+    });
+  });
+
+  /**
+   * acs/acs1/profile 2008–2009 and acs/acs5/profile 2009 publish 0 beside every "(X)", where the
+   * vintages after them publish -888888888 beside -888888888 (api.census.gov: acs/acs5/profile 2015,
+   * every county).
+   */
+  it('reads the 0 margin beside "(X)" as not applicable, as the later profiles publish it', async () => {
+    const profile = { variables: ['DP02_0067PE', 'DP02_0067PM'], dataset: 'acs/acs5/profile' };
+
+    const from2009 = await tractOf(
+      { DP02_0067PE: '(X)', DP02_0067PM: '0' },
+      { ...profile, year: 2009 },
+    );
+
+    expect(from2009).toEqual(
+      await tractOf(
+        { DP02_0067PE: '-888888888', DP02_0067PM: '-888888888' },
+        { ...profile, year: 2015 },
+      ),
+    );
+    expect(from2009.DP02_0067PM?.suppressionReason).toBe('Not applicable or not available');
+  });
+
+  it.each([
+    ['"**"', '**', NOT_COMPUTABLE_MARGIN],
+    ['"***"', '***', expect.stringMatching(OPEN_ENDED_MARGIN)],
+  ])('reads a margin of %s alone, with no annotation read', async (_name, cell, reason) => {
+    expect(await tractOf({ B25035_001M: cell })).toEqual({
+      B25035_001M: { estimate: null, suppressed: true, suppressionReason: reason },
+    });
+  });
+
+  it('flags a numeric estimate from a "***" margin, as from -333333333', async () => {
+    const v = await tractOf({ B25035_001E: '1952', B25035_001M: '***' });
+
+    expect(v.B25035_001E).toEqual({
+      estimate: 1952,
+      moe: null,
+      suppressed: false,
+      openEnded: true,
+    });
+  });
+
+  it('keeps every other text cell as text, never as a sentinel or an interval', async () => {
+    const cells = {
+      // Annotation columns requested by name, and the identifier.
+      B25035_001EA: '1939-',
+      B25035_001MA: '***',
+      B25039_001EA: '2005+',
+      GEO_ID: '1400000US25025000100',
+      // Code columns, whose suffix is no estimate's or margin's.
+      STATE: '(X)',
+      COUNTY: '-',
+      // Text the Census table does not define, and an interval in a margin cell.
+      B25037_001E: '****',
+      B25037_002E: '(NA)',
+      B25037_003E: '2005 +',
+      B25039_002E: '+',
+      B25039_003M: '1939-',
+    };
+
+    const v = await tractOf(cells, { codeColumns: ['STATE', 'COUNTY'] });
+
+    expect(v).toEqual(
+      Object.fromEntries(
+        Object.entries(cells).map(([code, value]) => [
+          code,
+          { estimate: null, suppressed: false, value },
+        ]),
+      ),
+    );
+  });
+
+  it.each([
+    ['dec/pl', 2010, 'P001001'],
+    ['pep/charv', 2023, 'POP'],
+    ['cbp', 2022, 'EMP'],
+  ])('reads no symbol or interval on %s', async (dataset, year, code) => {
+    const cells = ['-', 'N', '(X)', '**', '***', '*****', '1939-', '2005+'];
+    queue([['NAME', code, 'state'], ...cells.map((cell) => ['Washington', cell, '53'])]);
+
+    const rows = await service.queryData(
+      { variables: [code], geographyLevel: 'state', geographyFips: '*', dataset, year },
+      createMockContext(),
+    );
+
+    expect(rows.map((row) => row.variables[code])).toEqual(
+      cells.map((value) => ({ estimate: null, suppressed: false, value })),
+    );
+  });
+});
+
+/**
  * The annotation columns a data query reads (`openEndedColumnsFor`): each median's own, and for a
  * margin of error requested without its estimate, the estimate's, keyed by the margin's code.
  * Which estimates qualify is `annotationColumnsFor`'s rule and tabled at its own seam.
@@ -2966,30 +3186,31 @@ describe('openEndedColumnsFor', () => {
       },
     ],
   ]);
+  const acs5 = { dataset: 'acs/acs5', year: 2024 };
 
   it('keys a margin listed without its estimate to the estimate’s annotation column', () => {
-    expect(openEndedColumnsFor(['B25077_001M'], metadata)).toEqual({
+    expect(openEndedColumnsFor(['B25077_001M'], metadata, acs5)).toEqual({
       B25077_001M: 'B25077_001EA',
     });
   });
 
   it('reads an estimate’s own column, and adds nothing for a margin listed beside it', () => {
-    expect(openEndedColumnsFor(['B25077_001E', 'B25077_001M'], metadata)).toEqual({
+    expect(openEndedColumnsFor(['B25077_001E', 'B25077_001M'], metadata, acs5)).toEqual({
       B25077_001E: 'B25077_001EA',
     });
-    expect(openEndedColumnsFor(['B25077_001M', 'B25077_001E'], metadata)).toEqual({
+    expect(openEndedColumnsFor(['B25077_001M', 'B25077_001E'], metadata, acs5)).toEqual({
       B25077_001E: 'B25077_001EA',
     });
   });
 
   it('adds nothing for the margin of a count, nor for a margin the metadata does not list', () => {
-    expect(openEndedColumnsFor(['B01003_001M', 'B19013_001M'], metadata)).toEqual({});
+    expect(openEndedColumnsFor(['B01003_001M', 'B19013_001M'], metadata, acs5)).toEqual({});
   });
 
   it('keeps the order the codes are listed in', () => {
-    expect(Object.keys(openEndedColumnsFor(['B25077_001M', 'B01003_001E'], metadata))).toEqual([
-      'B25077_001M',
-    ]);
+    expect(
+      Object.keys(openEndedColumnsFor(['B25077_001M', 'B01003_001E'], metadata, acs5)),
+    ).toEqual(['B25077_001M']);
     const twoMedians = new Map([
       ...metadata,
       [
@@ -3004,14 +3225,111 @@ describe('openEndedColumnsFor', () => {
         },
       ],
     ]);
-    expect(Object.keys(openEndedColumnsFor(['B19013_001E', 'B25077_001M'], twoMedians))).toEqual([
-      'B19013_001E',
-      'B25077_001M',
+    expect(
+      Object.keys(openEndedColumnsFor(['B19013_001E', 'B25077_001M'], twoMedians, acs5)),
+    ).toEqual(['B19013_001E', 'B25077_001M']);
+    expect(
+      Object.keys(openEndedColumnsFor(['B25077_001M', 'B19013_001E'], twoMedians, acs5)),
+    ).toEqual(['B25077_001M', 'B19013_001E']);
+  });
+
+  /**
+   * acs/acs1 and acs/acs5 2010 write an open-ended estimate of the year columns as its interval in
+   * the estimate cell, and leave the annotation beside 4–7% of those intervals empty, each beside a
+   * margin published as a number (api.census.gov, every county and place on acs/acs1 2010, every
+   * county and the Massachusetts tracts on acs/acs5 2010). The estimate cell names every one (#154).
+   */
+  describe('a 2010 year column', () => {
+    const yearColumns = new Map<string, CensusVariable>([
+      ...metadata,
+      [
+        'B25039_001E',
+        {
+          code: 'B25039_001E',
+          label: 'Estimate!!Median year householder moved into unit!!Total',
+          group: 'B25039',
+          predicateType: 'string',
+          annotationAttribute: 'B25039_001EA',
+          moeCode: 'B25039_001M',
+        },
+      ],
+      [
+        'B25039_001M',
+        {
+          code: 'B25039_001M',
+          label: 'Margin of Error!!Median year householder moved into unit!!Total',
+          group: 'B25039',
+          predicateType: 'string',
+          estimateCode: 'B25039_001E',
+        },
+      ],
     ]);
-    expect(Object.keys(openEndedColumnsFor(['B25077_001M', 'B19013_001E'], twoMedians))).toEqual([
-      'B25077_001M',
-      'B19013_001E',
-    ]);
+
+    it.each(['acs/acs1', 'acs/acs5'])(
+      'keys a margin listed alone to its estimate’s own column on %s 2010',
+      (dataset) => {
+        expect(openEndedColumnsFor(['B25039_001M'], yearColumns, { dataset, year: 2010 })).toEqual({
+          B25039_001M: 'B25039_001E',
+        });
+      },
+    );
+
+    it.each([
+      ['acs/acs1', 2009],
+      ['acs/acs1', 2011],
+      ['acs/acs5', 2009],
+      ['acs/acs5', 2011],
+      ['acs/acs5', 2024],
+      ['acs/acs1/profile', 2010],
+    ])('keeps the annotation column on %s %i', (dataset, year) => {
+      expect(openEndedColumnsFor(['B25039_001M'], yearColumns, { dataset, year })).toEqual({
+        B25039_001M: 'B25039_001EA',
+      });
+    });
+
+    it('keeps the annotation column for a numeric median, and adds none beside the estimate', () => {
+      const vintage = { dataset: 'acs/acs1', year: 2010 };
+      expect(openEndedColumnsFor(['B25077_001M'], yearColumns, vintage)).toEqual({
+        B25077_001M: 'B25077_001EA',
+      });
+      expect(openEndedColumnsFor(['B25039_001M', 'B25039_001E'], yearColumns, vintage)).toEqual({
+        B25039_001E: 'B25039_001EA',
+      });
+    });
+
+    /** The parse side: the estimate cell names the interval its margin stands beside. */
+    it.each([
+      ['an interval beside 1', '2005+', '1', 'open-ended'],
+      ['a year beside 3', '1985', '3', 3],
+      ['"-" beside "**"', '-', '**', 'not computable'],
+    ])('reads a lone margin from the estimate cell: %s', async (_name, e, m, reads) => {
+      queue([
+        ['NAME', 'B25039_001M', 'B25039_001E', 'state', 'county'],
+        ['Montgomery County, Alabama', m, e, '01', '101'],
+      ]);
+      const [row] = await query('county', {
+        dataset: 'acs/acs1',
+        year: 2010,
+        variables: ['B25039_001M'],
+        parentFips: '01',
+        geographyFips: '101',
+        annotationColumns: { B25039_001M: 'B25039_001E' },
+      });
+
+      expect(getColumns()).toEqual(['NAME', 'B25039_001M', 'B25039_001E']);
+      expect(Object.keys(row?.variables ?? {})).toEqual(['B25039_001M']);
+      const margin = row?.variables.B25039_001M;
+      if (typeof reads === 'number') {
+        expect(margin).toEqual({ estimate: reads, suppressed: false });
+      } else {
+        expect(margin).toMatchObject({ estimate: null, suppressed: true });
+        expect(margin?.suppressionReason).toMatch(
+          reads === 'open-ended'
+            ? /^Margin of error not computable: .*open-ended/
+            : /^Margin of error not computable: too few sample observations$/,
+        );
+      }
+    });
   });
 });
 
@@ -4298,7 +4616,7 @@ describe('column-limit wording', () => {
         codeRoom: 49,
       }),
     ).toBe(
-      'Open-ended intervals were not checked for B25077_001E, B19080_005E: the Census API accepts 50 columns per request and this one had no room left for their annotation columns, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. Query those codes in calls of at most 24 to check them: a call like this one has 49 of the 50 columns for codes, and each of those codes takes two, itself and an annotation column, where any other code takes one.',
+      'Open-ended intervals were not checked for B25077_001E, B19080_005E: the Census API accepts 50 columns per request and this one had no room left for the columns that name their intervals, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. Query those codes in calls of at most 24 to check them: a call like this one has 49 of the 50 columns for codes, and each of those codes takes two, itself and the column that names its interval, where any other code takes one.',
     );
   });
 

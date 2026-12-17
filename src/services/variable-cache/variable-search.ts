@@ -3,7 +3,8 @@
  * dropped around one — and the ranking for Census variable search: a query that is a variable or
  * table code first, then whole-word matching on label and concept, with singular, plural, and
  * possessive forms folded together, an all-terms filter, a most-terms fallback, and one sort-key
- * order with no weights.
+ * order with no weights. The same word reading tests a predicate value's label for every word of a
+ * query (`everyWordMatcher`).
  * @module services/variable-cache/variable-search
  */
 
@@ -149,6 +150,24 @@ function surfaceWords(text: string): string[] {
     .replace(/(?<=[\p{L}\p{N}])['’]s(?![\p{L}\p{N}])/gu, '')
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
+}
+
+/**
+ * A test of whether a text holds every word of `query`, in any order, each word on both sides read
+ * as `rankVariables` reads them (`surfaceWords`, then `fold`): whole words, with a word's singular,
+ * plural, and possessive forms one word. `company` finds "Management of companies and enterprises",
+ * and `bank holding company` finds "Offices of Bank Holding Companies". A query with no letter or
+ * digit holds no word, so its test matches no text rather than every one. The query is read once,
+ * here, and each text stops at the first query word it lacks, so testing many texts costs time
+ * linear in the query's length plus theirs.
+ */
+export function everyWordMatcher(query: string): (text: string) => boolean {
+  const terms = [...new Set(surfaceWords(query).map(fold))];
+  if (terms.length === 0) return () => false;
+  return (text) => {
+    const words = new Set(surfaceWords(text).map(fold));
+    return terms.every((term) => words.has(term));
+  };
 }
 
 /** A word list joined for whole-word containment: `' a b c '` holds `' b '` and `' a b '`. */

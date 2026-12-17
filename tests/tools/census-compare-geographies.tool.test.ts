@@ -363,8 +363,9 @@ describe('comparison ranking and paging contract', () => {
  * cells hold across the matched rows — text, a withheld number, or nothing — in that order.
  */
 describe('the unranked notice says what the sort column holds (#120)', () => {
+  // The kinds are mixed to test the notice's wording: an annotation column holds the text kind.
   const CELLS = {
-    text: { estimate: null, value: '(X)', suppressed: false },
+    text: { estimate: null, value: '250,000+', suppressed: false },
     withheld: { estimate: null, suppressed: true, suppressionReason: 'Too few observations' },
     empty: { estimate: null, suppressed: false },
   } as const;
@@ -378,15 +379,15 @@ describe('the unranked notice says what the sort column holds (#120)', () => {
           geographyName: `County ${geoid}`,
           geographyFips: geoid.slice(2),
           geographyGeoid: geoid,
-          variables: { DP02_0070E: CELLS[kind] },
+          variables: { B19013_001EA: CELLS[kind] },
         };
       }),
     );
   const unranked = (held: string) =>
-    `No row carries a number for DP02_0070E — it ${held} on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it.`;
+    `No row carries a number for B19013_001EA — it ${held} on every row — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by to a numeric code among the variables to rank on it.`;
   const compare = async (extra: Record<string, unknown> = {}) => {
     const result = await runToolContract(censusCompareGeographies, {
-      variables: ['DP02_0070E'],
+      variables: ['B19013_001EA'],
       geography_level: 'county',
       ...extra,
     });

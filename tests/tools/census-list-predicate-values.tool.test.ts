@@ -853,6 +853,111 @@ describe('censusListPredicateValues — dimensions with a published value list',
 });
 
 /**
+ * #150: `query` matches a code or label containing it as typed, as before, and also a label holding
+ * every word of it in any singular, plural, or possessive form, in any order. The word reading is
+ * census_search_variables' own (#147), tabled in the variable-search suite; these cases prove the
+ * wiring on each side of each branch.
+ */
+describe('censusListPredicateValues — query matches word forms (#150)', () => {
+  /** NAICS2017 codes as cbp 2023 labels them in its published value map. */
+  const naics2017 = {
+    code: 'NAICS2017',
+    label: '2017 NAICS code',
+    concept: '',
+    predicateType: 'string',
+    required: true,
+    labelAttribute: 'NAICS2017_LABEL',
+    values: {
+      '31-33': 'Manufacturing',
+      '311': 'Food Manufacturing',
+      '3111': 'Animal Food Manufacturing',
+      '42': 'Wholesale trade',
+      '55': 'Management of companies and enterprises',
+      '5511': 'Management of Companies and Enterprises',
+      '551111': 'Offices of Bank Holding Companies',
+      '551112': 'Offices of Other Holding Companies',
+      '551114': 'Corporate, Subsidiary, and Regional Managing Offices',
+      '7111': 'Performing arts companies',
+      '711110': 'Theater Companies and Dinner Theaters',
+      '7225': 'Restaurants and Other Eating Places',
+      '72251': 'Restaurants and Other Eating Places',
+      '722511': 'Full-Service Restaurants',
+      '722514': 'Cafeterias, Grill Buffets, and Buffets',
+    },
+  };
+  const companies = ['55', '5511', '551111', '551112', '7111', '711110'];
+  /** POPGROUP's published set on dec/ddhca: 001 is declared, but the dataset serves no rows for it. */
+  const publishedPopgroups = [{ code: '1002' }, { code: '2670' }];
+
+  it.each([
+    // A word in another form than the label spells it.
+    ['company', companies],
+    // Every word, each in any form, in any order.
+    ['bank holding company', ['551111']],
+    ['companies management', ['55', '5511']],
+    // Today's match, kept: the query as typed inside a label — a prefix included — or a code.
+    ['companies', companies],
+    ['manufactur', ['31-33', '311', '3111']],
+    ['7225', ['7225', '72251', '722511', '722514']],
+    ['31-33', ['31-33']],
+    // A query with no letter or digit holds no word, so it matches only where it is typed.
+    [',', ['551114', '722514']],
+  ])('matches %j to %j on both surfaces', async (query, codes) => {
+    mockFindVariable.mockResolvedValue(naics2017);
+
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'NAICS2017',
+      dataset: 'cbp',
+      query,
+      limit: 100,
+    });
+
+    // The list is in code order, as the dictionary's codes are sorted.
+    const inCodeOrder = [...codes].sort((a, b) => a.localeCompare(b));
+    expect(result.structuredContent).toMatchObject({
+      values: inCodeOrder.map((code) => ({ code })),
+      totalCount: codes.length,
+    });
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect([...text.matchAll(/^- \*\*`([^`]+)`\*\*/gm)].map((m) => m[1])).toEqual(inCodeOrder);
+  });
+
+  /** The no-match notice searches the withheld codes with the same match. */
+  it('names a withheld code a query reaches only through a word form', async () => {
+    mockFindVariable.mockResolvedValue(popgroup);
+    mockFindPublicationProbes.mockResolvedValue(['T01001_001N']);
+    mockFetchPredicateValues.mockResolvedValue(publishedPopgroups);
+
+    const ctx = createMockContext({ errors: censusListPredicateValues.errors });
+    const result = await censusListPredicateValues.handler(
+      call({ predicate: 'POPGROUP', dataset: 'dec/ddhca', query: 'total populations' }),
+      ctx,
+    );
+
+    expect(result.values).toEqual([]);
+    const notice = getEnrichment(ctx).notice as string;
+    expect(notice).toContain('does declare 1 matching code — 001 (Total population) —');
+  });
+
+  /** A query that reaches nothing, withheld or published, keeps the plain no-match notice. */
+  it('keeps the plain no-match notice when no withheld code holds every word', async () => {
+    mockFindVariable.mockResolvedValue(popgroup);
+    mockFindPublicationProbes.mockResolvedValue(['T01001_001N']);
+    mockFetchPredicateValues.mockResolvedValue(publishedPopgroups);
+
+    const ctx = createMockContext({ errors: censusListPredicateValues.errors });
+    await censusListPredicateValues.handler(
+      call({ predicate: 'POPGROUP', dataset: 'dec/ddhca', query: 'total housing' }),
+      ctx,
+    );
+
+    expect(getEnrichment(ctx).notice).toContain(
+      'No POPGROUP code matched "total housing". POPGROUP takes 2 codes here',
+    );
+  });
+});
+
+/**
  * #131: pep/charv publishes two records for one geography, told apart by MONTH, and the data tools
  * send callers here for the code that pins one. A dimension that separates records publishes no
  * value list, so it takes the live route, labelled by its own _DESC column.
@@ -1131,6 +1236,12 @@ describe('censusListPredicateValues — declared contract text', () => {
     expect(entry?.when).toContain('HTML');
     expect(entry?.when).toContain('network error, timeout, or unreadable body');
     expect(entry?.when).toContain('the shared 50-second upstream budget');
+  });
+
+  it('says query matches word forms as census_search_variables does (#150)', () => {
+    expect(censusListPredicateValues.input.shape.query.description).toContain(
+      'A code or label matches when it contains the keyword as typed, and a label also matches when it holds every word of the keyword as a whole word in any singular, plural, or possessive form ("company" finds "Management of companies and enterprises"), as census_search_variables matches words.',
+    );
   });
 
   it('declares that a refused upstream_error request is not retryable', () => {

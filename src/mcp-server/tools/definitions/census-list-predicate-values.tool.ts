@@ -30,6 +30,7 @@ import {
   NAICS_DIMENSION,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
+import { everyWordMatcher } from '@/services/variable-cache/variable-search.js';
 
 /**
  * Codes per page. The longest whole list, cbp NAICS2017 unverified at 6,694 codes, is about 455 KB
@@ -48,6 +49,27 @@ const n = (value: number) => value.toLocaleString('en-US');
 
 /** How many withheld codes a notice names before it stops listing them. */
 const WITHHELD_SAMPLE_SIZE = 3;
+
+/**
+ * The test `query` narrows the list with, for published and withheld codes alike: a code or label
+ * containing the query as typed, case-insensitively — a prefix (`manufactur`) or a code (`7225`,
+ * `31-33`) included — or a label holding every word of it in any singular, plural, or possessive
+ * form, in any order (`everyWordMatcher`), as census_search_variables reads words: `company` finds
+ * "Management of companies and enterprises". The word test sits beside the substring rather than
+ * replacing it, since whole words alone would drop the prefixes and codes callers type. Undefined
+ * when no query narrows the list.
+ */
+function queryMatcher(
+  query: string | undefined,
+): ((value: CensusPredicateValue) => boolean) | undefined {
+  const keyword = query?.trim().toLowerCase();
+  if (!keyword) return;
+  const holdsEveryWord = everyWordMatcher(keyword);
+  return (v) =>
+    v.code.toLowerCase().includes(keyword) ||
+    v.label.toLowerCase().includes(keyword) ||
+    holdsEveryWord(v.label);
+}
 
 const inProse = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });
 
@@ -203,7 +225,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       .string()
       .optional()
       .describe(
-        'Keyword to narrow the list, matched case-insensitively against each code and label (e.g., "software" against NAICS2017, "exempt" against TAXSTAT). Omit to list from the start. NAICS and POPGROUP run to thousands of codes, so a keyword is the practical way to use them.',
+        'Keyword to narrow the list, matched case-insensitively (e.g., "software" against NAICS2017, "exempt" against TAXSTAT). A code or label matches when it contains the keyword as typed, and a label also matches when it holds every word of the keyword as a whole word in any singular, plural, or possessive form ("company" finds "Management of companies and enterprises"), as census_search_variables matches words. Omit to list from the start. NAICS and POPGROUP run to thousands of codes, so a keyword is the practical way to use them.',
       ),
     within_naics: z
       .union([
@@ -515,12 +537,8 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       });
     }
 
-    const keyword = input.query?.trim().toLowerCase();
-    const matched = keyword
-      ? all.filter(
-          (v) => v.code.toLowerCase().includes(keyword) || v.label.toLowerCase().includes(keyword),
-        )
-      : all;
+    const matchesQuery = queryMatcher(input.query);
+    const matched = matchesQuery ? all.filter(matchesQuery) : all;
 
     const values = matched.slice(offset, offset + limit);
     const nextOffset = offset + values.length;
@@ -608,12 +626,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       // A keyword that matches only withheld codes is the sharpest version of this dimension's
       // trap: on dec/ddhca "total population" matches 001, a code the dataset serves nothing for.
       // Naming what it matched is what separates "no such code" from "that code is a dead end".
-      const withheldMatches = keyword
-        ? withheld.filter(
-            (v) =>
-              v.code.toLowerCase().includes(keyword) || v.label.toLowerCase().includes(keyword),
-          )
-        : [];
+      const withheldMatches = matchesQuery ? withheld.filter(matchesQuery) : [];
       if (withheldMatches.length > 0) {
         const named = withheldMatches
           .slice(0, WITHHELD_SAMPLE_SIZE)

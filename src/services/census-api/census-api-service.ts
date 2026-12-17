@@ -41,9 +41,11 @@ import type {
 } from './types.js';
 import {
   ACS_CONTROLLED_MOE,
+  ACS_NOT_APPLICABLE,
   ACS_NOT_COMPUTABLE_MOE,
   ACS_OPEN_ENDED_MOE,
   ACS_SENTINEL_REASONS,
+  ACS_SYMBOL_SENTINELS,
   CENSUS_FLAGS,
 } from './types.js';
 
@@ -311,9 +313,10 @@ export interface QueryColumns {
    * Annotation column per ACS median, quartile, or quintile upper limit (`openEndedColumnsFor`),
    * read to tell an estimate standing for an open-ended interval ("2,000,000+") from an exact one,
    * and never returned. Keyed by the estimate's code, or by its margin of error's when the margin
-   * was listed without it, since the margin beside such an estimate is no margin. A column a
-   * requested table already returns is read from the table rather than sent. Fitted in the order
-   * it lists codes.
+   * was listed without it, since the margin beside such an estimate is no margin; for such a
+   * margin on the acs/acs1 and acs/acs5 2010 year columns, the column is the estimate itself,
+   * whose cell names the interval. A column a requested table already returns is read from the
+   * table rather than sent. Fitted in the order it lists codes.
    */
   annotationColumns?: Record<string, string>;
   /** Label attribute per filter dimension the query left unset, keyed by dimension code. */
@@ -380,26 +383,50 @@ export function rowCodesFor(columns: Pick<QueryColumns, 'group' | 'variables'>):
 }
 
 /**
- * The annotation columns a query reads to tell an open-ended ACS estimate from an exact one
+ * True for the vintages that write an open-ended estimate as its interval in the estimate cell
+ * ("1939-", "2005+") in the columns they type `string`, the year columns `B25035`, `B25037`, and
+ * `B25039`: acs/acs1 and acs/acs5 2010. The estimate cell names every such interval, while the
+ * annotation column leaves 4–7% of them empty, each beside a margin published as a number
+ * (api.census.gov: every county and place on acs/acs1, every county and the Massachusetts tracts on
+ * acs/acs5). The few the annotation names and the estimate cell does not sit beside `"***"`, which
+ * reads as the open-ended sentinel on its own.
+ */
+function writesIntervalInEstimate(vintage: { dataset: string; year: number }): boolean {
+  return (
+    vintage.year === 2010 && (vintage.dataset === 'acs/acs1' || vintage.dataset === 'acs/acs5')
+  );
+}
+
+/**
+ * The columns a query reads to tell an open-ended ACS estimate from an exact one
  * (`QueryColumns.annotationColumns`), in the order `codes` lists them: each qualifying estimate's
- * own (`annotationColumnsFor`), and for a margin of error listed without its estimate, the
- * estimate's, keyed by the margin. The margin alone does not say: acs/acs5 2009 and acs/acs1
- * 2005–2009 publish an open-ended estimate's margin as `0`, and acs/acs5 and acs/acs1 2010 as
- * `"***"`, where later vintages write `-333333333`. `metadata` must hold such a margin's estimate
- * (`CensusVariable.estimateCode`) for its column to be found; a margin listed beside its estimate
- * adds nothing, since the estimate's own entry decides both.
+ * own annotation column (`annotationColumnsFor`), and for a margin of error listed without its
+ * estimate, the column that names the estimate's interval, keyed by the margin. The margin alone
+ * does not say: acs/acs5 2009 and acs/acs1 2005–2009 publish an open-ended estimate's margin as
+ * `0`, and acs/acs1 and acs/acs5 2010 as a number beside some of the intervals their year columns
+ * write in the estimate cell, where later vintages write `-333333333` (the `"***"` 2010 writes
+ * beside the rest reads as that sentinel on its own). That column is the estimate's annotation
+ * column, or on those 2010 year columns the estimate itself (`writesIntervalInEstimate`), read and
+ * never returned. `metadata` must hold such a margin's estimate (`CensusVariable.estimateCode`) for
+ * its column to be found; a margin listed beside its estimate adds nothing, since the estimate's
+ * own entry decides both.
  */
 export function openEndedColumnsFor(
   codes: readonly string[],
   metadata: ReadonlyMap<string, CensusVariable>,
+  vintage: { dataset: string; year: number },
 ): Record<string, string> {
   const listed = new Set(codes);
+  const intervalInEstimate = writesIntervalInEstimate(vintage);
   return Object.fromEntries(
     codes.flatMap((code) => {
       const estimate = metadata.get(code)?.estimateCode;
       const source = estimate === undefined || listed.has(estimate) ? code : estimate;
       const column = annotationColumnsFor([source], metadata)[source];
-      return column ? [[code, column]] : [];
+      if (!column) return [];
+      const namedInEstimate =
+        source !== code && intervalInEstimate && metadata.get(source)?.predicateType === 'string';
+      return [[code, namedInEstimate ? source : column]];
     }),
   );
 }
@@ -624,7 +651,7 @@ export function describeColumnBudget(plan: {
   const unchecked = plan.uncheckedAnnotations ?? [];
   if (unchecked.length > 0) {
     parts.push(
-      `Open-ended intervals were not checked for ${unchecked.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for their annotation columns, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. ${recipe('an annotation column')}`,
+      `Open-ended intervals were not checked for ${unchecked.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for the columns that name their intervals, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. ${recipe('the column that names its interval')}`,
     );
   }
   if (plan.unlabelledWildcards.length > 0) {
@@ -662,14 +689,40 @@ export function observeRecordValues(
 }
 
 /**
- * An ACS annotation naming the open-ended interval its estimate stands for: digits, with any
- * thousands commas and decimal point, then `+` for the top interval or `-` for the bottom one —
- * "2,000,000+", "2000000+" (the comparison profiles), "50.0+", "10.0-", "1939-". The other
- * annotations ("-", "***", "(X)") mark a value not computed or not applicable, and an empty cell
- * marks nothing. Anchored, with no nested quantifier, so a cell of any length is read in linear
- * time.
+ * An ACS cell naming the open-ended interval its estimate stands for: digits, with any thousands
+ * commas and decimal point, then `+` for the top interval or `-` for the bottom one —
+ * "2,000,000+", "2000000+" (the comparison profiles), "50.0+", "10.0-", "1939-". Written in an
+ * estimate's annotation column, and by acs/acs1 and acs/acs5 2010 in the estimate cell itself. The
+ * other annotations ("-", "***", "(X)") mark a value not computed or not applicable, and an empty
+ * cell marks nothing. Anchored, with no nested quantifier, so a cell of any length is read in
+ * linear time.
  */
 const OPEN_INTERVAL = /^\d[\d,]*(?:\.\d+)?[+-]$/;
+
+/** Which half of an ACS estimate/margin pair a column is. */
+type PairHalf = 'estimate' | 'margin';
+
+/**
+ * Which half of an ACS estimate/margin pair a code names, by its last letter: `E` (`PE` on a
+ * profile's percent) or `M` (`PM`). An annotation column ends in `A`, and a code that ends in
+ * neither letter is neither half.
+ */
+function pairHalfOf(code: string): PairHalf | undefined {
+  if (code.endsWith('E')) return 'estimate';
+  return code.endsWith('M') ? 'margin' : undefined;
+}
+
+/**
+ * The number a cell stands for, or null for an empty one. With `symbols` — an ACS estimate or
+ * margin cell — an annotation symbol written in place of a sentinel is that sentinel
+ * (`ACS_SYMBOL_SENTINELS`, matched on the whole trimmed cell). Any other text is `NaN`.
+ */
+function cellNumber(rawValue: string | null | undefined, symbols: boolean): number | null {
+  const text = rawValue?.trim() ?? '';
+  if (text === '') return null;
+  const number = Number(text);
+  return symbols && Number.isNaN(number) ? (ACS_SYMBOL_SENTINELS.get(text) ?? number) : number;
+}
 
 /**
  * Read one cell of a Census response into a value entry.
@@ -688,10 +741,13 @@ const OPEN_INTERVAL = /^\d[\d,]*(?:\.\d+)?[+-]$/;
  * reasons. The dataset's own declared type does not survive contact with the data:
  * `variables.json` declares the ACS median-year-built codes (`B25035_001E` and the
  * `B25037`/`B25039` families) `predicateType: "string"`, and they serve ordinary years like
- * `"1983"` that callers rank and average. And text is not always a property of the whole column —
- * the older ACS profile vintages write "not applicable" as the literal `"(X)"` in a column that is
- * a number everywhere else, which reaches the caller as that annotation rather than as an
- * unexplained null.
+ * `"1983"` that callers rank and average. And what a cell holds is not always a property of the
+ * whole column — acs/acs1 and acs/acs5 2010 write those same year columns' sentinels as symbols
+ * (`"**"`, `"***"`, `"-"`) and an open-ended estimate as its interval (`"1939-"`), and the
+ * 2008–2009 profiles write "not applicable" as `"(X)"`, in columns that hold numbers in every
+ * other cell. On an ACS estimate or margin (`half`), such a symbol reads as the sentinel it stands
+ * for, and an estimate's interval as the number it names, flagged open-ended — the figure the 2011
+ * vintage publishes for the same cell (1939 for "1939-"). Any other text stays text.
  *
  * A number below −100,000,000 is a Census sentinel, never a measurement. On ACS it resolves by
  * numeric value against the Census table, so the float form the subject and profile percent
@@ -702,14 +758,22 @@ const OPEN_INTERVAL = /^\d[\d,]*(?:\.\d+)?[+-]$/;
  */
 function readValue(
   rawValue: string | null,
-  column: { acs: boolean; code: boolean },
+  column: { acs: boolean; code: boolean; half?: PairHalf | undefined },
 ): CensusVariableValue {
   const text = rawValue?.trim() ?? '';
   if (column.code) {
     return { estimate: null, suppressed: false, ...(text !== '' && { value: text }) };
   }
   const { acs } = column;
-  const numValue = text === '' ? null : Number(text);
+  const half = acs ? column.half : undefined;
+  const numValue = cellNumber(text, half !== undefined);
+  if (half === 'estimate' && Number.isNaN(numValue) && OPEN_INTERVAL.test(text)) {
+    return {
+      estimate: Number(text.slice(0, -1).replaceAll(',', '')),
+      suppressed: false,
+      openEnded: true,
+    };
+  }
   const isNumber = numValue !== null && !Number.isNaN(numValue);
 
   if (acs && numValue === ACS_CONTROLLED_MOE) {
@@ -1424,6 +1488,7 @@ export class CensusApiService {
           code,
           headers.indexOf(code),
           flagColumn ? headers.indexOf(flagColumn) : -1,
+          { acs, code: codeColumns.has(code), half: pairHalfOf(code) },
         ] as const;
       })
       .filter(([, idx]) => idx >= 0);
@@ -1515,17 +1580,17 @@ export class CensusApiService {
       const variables: Record<string, CensusVariableValue> = {};
       const rawValues = new Map<string, string | null>();
 
-      for (const [varCode, idx, flagIdx] of variableIdxs) {
+      for (const [varCode, idx, flagIdx, column] of variableIdxs) {
         const rawValue = row[idx] ?? null;
         rawValues.set(varCode, rawValue);
-        const value = readValue(rawValue, { acs, code: codeColumns.has(varCode) });
+        const value = readValue(rawValue, column);
         variables[varCode] = flagIdx >= 0 ? applyFlag(value, row[flagIdx]) : value;
       }
       const margins = new Map<string, CensusVariableValue>();
       for (const [code, idx] of marginIdxs) {
         const rawValue = row[idx] ?? null;
         rawValues.set(code, rawValue);
-        margins.set(code, readValue(rawValue, { acs, code: false }));
+        margins.set(code, readValue(rawValue, { acs, code: false, half: pairHalfOf(code) }));
       }
 
       // Pair each requested estimate with its margin of error. Only ACS uses the E/M suffix
@@ -1550,9 +1615,10 @@ export class CensusApiService {
             if (value.estimate !== null && OPEN_INTERVAL.test(annotation)) value.openEnded = true;
             continue;
           }
-          // Any other is the estimate's, read for a margin listed without it
-          // (`openEndedColumnsFor`): beside an open-ended estimate, or as a 0 beside one annotated
-          // "-" (not computed), that margin is the sentinel its cell stands in for, as below.
+          // Any other is the estimate's annotation column, or on the 2010 year columns the estimate
+          // cell itself, read for a margin listed without it (`openEndedColumnsFor`): beside an
+          // open-ended estimate, or as a 0 beside one annotated "-" (not computed), that margin is
+          // the sentinel its cell stands in for, as below.
           if (OPEN_INTERVAL.test(annotation)) {
             variables[code] = sentinel(ACS_OPEN_ENDED_MOE);
           } else if (annotation === '-' && zero(code)) {
@@ -1565,15 +1631,25 @@ export class CensusApiService {
           const est = variables[varCode];
           const moe = variables[moeCode] ?? margins.get(moeCode);
           if (!est || !moe) continue;
-          // The -333333333 margin is the second signal, read where no annotation column was.
-          if (est.estimate !== null && Number(rawValues.get(moeCode)) === ACS_OPEN_ENDED_MOE) {
+          // The -333333333 margin ("***" on 2010) is the second signal, read where no annotation
+          // column was.
+          if (
+            est.estimate !== null &&
+            cellNumber(rawValues.get(moeCode), true) === ACS_OPEN_ENDED_MOE
+          ) {
             est.openEnded = true;
           }
           // A withheld estimate has no margin either: acs/acs5 2009 writes 0 beside one it could
-          // not compute, where 2012 on write -222222222.
+          // not compute, where 2012 on write -222222222, and the 2008–2009 profiles 0 beside one
+          // that does not apply ("(X)"), where the later profiles write -888888888.
           if (est.suppressed && zero(moeCode)) {
             est.moe = null;
-            if (variables[moeCode]) variables[moeCode] = sentinel(ACS_NOT_COMPUTABLE_MOE);
+            const notApplicable = cellNumber(rawValues.get(varCode), true) === ACS_NOT_APPLICABLE;
+            if (variables[moeCode]) {
+              variables[moeCode] = sentinel(
+                notApplicable ? ACS_NOT_APPLICABLE : ACS_NOT_COMPUTABLE_MOE,
+              );
+            }
             continue;
           }
           if (!est.openEnded) {
@@ -1581,8 +1657,9 @@ export class CensusApiService {
             continue;
           }
           // An open-ended estimate has no margin, whatever is published beside it: acs/acs5 2009
-          // and acs/acs1 2005–2009 write 0, and acs/acs5 and acs/acs1 2010 "***", where later
-          // vintages write -333333333, so that cell reads as the sentinel it stands in for.
+          // and acs/acs1 2005–2009 write 0, and acs/acs1 and acs/acs5 2010 at times a number
+          // beside the interval its estimate cell names, where later vintages write -333333333,
+          // so that cell reads as the sentinel it stands in for.
           est.moe = null;
           if (variables[moeCode]) variables[moeCode] = sentinel(ACS_OPEN_ENDED_MOE);
         }

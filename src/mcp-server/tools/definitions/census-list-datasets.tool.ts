@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
+import { everyWordMatcher } from '@/services/variable-cache/variable-search.js';
 
 /**
  * Static dataset catalog. Census dataset metadata doesn't change frequently. Vintages are not
@@ -150,7 +151,9 @@ export const censusListDatasets = tool('census_list_datasets', {
     filter: z
       .string()
       .optional()
-      .describe('Keyword to filter datasets by name or description. Omit to list all datasets.'),
+      .describe(
+        'Keyword to filter datasets, matched case-insensitively. A dataset matches when its ID, name, or description contains the keyword as typed, or when its name and description hold every word of the keyword as a whole word in any singular, plural, or possessive form, in any order ("profiles" finds a description that says "profile"), as census_search_variables matches words. Omit to list all datasets.',
+      ),
   }),
   output: z.object({
     datasets: z
@@ -196,11 +199,13 @@ export const censusListDatasets = tool('census_list_datasets', {
 
     if (filterTrimmed) {
       const filterLower = filterTrimmed.toLowerCase();
+      const holdsEveryWord = everyWordMatcher(filterLower);
       results = DATASETS.filter(
         (d) =>
           d.name.toLowerCase().includes(filterLower) ||
           d.description.toLowerCase().includes(filterLower) ||
-          d.datasetId.toLowerCase().includes(filterLower),
+          d.datasetId.toLowerCase().includes(filterLower) ||
+          holdsEveryWord(`${d.name} ${d.description}`),
       );
     }
 

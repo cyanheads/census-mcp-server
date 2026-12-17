@@ -101,6 +101,50 @@ const whereClauses = () =>
   requestedUrls.map((url) => decodeURIComponent(url.match(/where=([^&]*)/)?.[1] ?? ''));
 
 /**
+ * The WHERE clause of a wildcard retry: its patterns, then each character TIGERweb writes that a
+ * pattern does not stand in for — É and Č, the ʻokina, the apostrophe (doubled in the SQL), and the
+ * dot above that "Utqiaġvik" stores as a character of its own (U+0307) — OR'd together, then the
+ * request's scope.
+ */
+const wildcardWhere = (patterns: readonly string[], scope = '') =>
+  `(${[...patterns, '\u00c9', '\u010c', 'ʻ', "''", '\u0307'].map((body) => `UPPER(NAME) LIKE '%${body}%'`).join(' OR ')})${scope}`;
+
+/**
+ * Checks that `run` takes thread CPU time linear in the length of the name `build` makes: doubling
+ * it from 5,000 to 320,000 characters, one call's time grows by no more than four times the growth
+ * in length, and no call takes `maxCallMs`. The 5,000-character baseline is timed again beside each
+ * run at every size, and the least of five runs is kept: a pause or a slower core only ever adds
+ * time.
+ */
+const expectLinearCpuTime = async (
+  run: (name: string) => Promise<unknown>,
+  build: (chars: number) => string,
+  maxCallMs: number,
+) => {
+  const BASE_CHARS = 5_000;
+  const cpuMs = async (name: string) => {
+    const started = process.threadCpuUsage();
+    await run(name).catch(() => undefined);
+    const { user, system } = process.threadCpuUsage(started);
+    return (user + system) / 1000;
+  };
+  const base = build(BASE_CHARS);
+  for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
+    const large = build(chars);
+    let leastGrowth = Number.POSITIVE_INFINITY;
+    let leastMs = Number.POSITIVE_INFINITY;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const baseMs = await cpuMs(base);
+      const largeMs = await cpuMs(large);
+      leastMs = Math.min(leastMs, largeMs);
+      leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
+    }
+    expect(leastMs, `${chars} characters`).toBeLessThan(maxCallMs);
+    expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
+  }
+};
+
+/**
  * A TIGERweb answer as TIGERweb serves it: each row carries only the attributes its request's
  * `outFields` names, so a field the service reads but never asks for never reaches it.
  */
@@ -1254,7 +1298,7 @@ describe('GeographyService.resolveGeography — census-designated places', () =>
   });
 
   it('ranks a respelled county over a respelled CDP the same way', async () => {
-    const accented = "UPPER(NAME) LIKE '%D_______%' AND STATE='35'";
+    const accented = wildcardWhere(['D_______'], " AND STATE='35'");
     route(CDP, accented, { features: [place('Doña Ana CDP', 'Doña Ana', '35', '21240')] });
     route(COUNTIES, accented, {
       features: [
@@ -2508,20 +2552,539 @@ describe('GeographyService.resolveGeography — state suffix forms', () => {
 });
 
 /**
+ * #152: a state written the AP Stylebook's way ("Wash.", "Calif.", "W.Va.") reads as that state —
+ * after a comma as the whole final segment, in any case, with or without its periods; without a
+ * comma only with a period, since a bare last word can be the name's own ("Lee Mont" is a Virginia
+ * CDP, "Maybell-Powder Wash" a Colorado county subdivision). An abbreviation alone is no state.
+ */
+describe('GeographyService.resolveGeography — AP Stylebook state abbreviations (#152)', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const SUBDIVISIONS = 'Places_CouSub_ConCity_SubMCD/MapServer/1';
+
+  const place = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+
+  const SEATTLE = { geographyType: 'place', stateFips: '53', placeFips: '63000' };
+  const CHARLESTON_WV = { geographyType: 'place', stateFips: '54', placeFips: '14600' };
+  const LEE_MONT = { geographyType: 'place', stateFips: '51', placeFips: '44952' };
+  const COLO = { geographyType: 'place', stateFips: '19', placeFips: '15240' };
+  const MAYBELL_POWDER_WASH = {
+    geographyType: 'county subdivision',
+    stateFips: '08',
+    countyFips: '081',
+    countySubdivisionFips: '92432',
+  };
+
+  /**
+   * Every form the AP Stylebook gives (Purdue OWL's reproduction of its list), with the FIPS code
+   * of the state it abbreviates. AP spells out Alaska, Hawaii, Idaho, Iowa, Maine, Ohio, Texas, and
+   * Utah. Eight forms are postal codes with a period ("Ga.") and nine are two initials ("N.Y."),
+   * which read as states before #152; the other 24 and "W.Va." did not.
+   */
+  const AP_FORMS = [
+    ['Ala.', '01'],
+    ['Ariz.', '04'],
+    ['Ark.', '05'],
+    ['Calif.', '06'],
+    ['Colo.', '08'],
+    ['Conn.', '09'],
+    ['Del.', '10'],
+    ['Fla.', '12'],
+    ['Ga.', '13'],
+    ['Ill.', '17'],
+    ['Ind.', '18'],
+    ['Kan.', '20'],
+    ['Ky.', '21'],
+    ['La.', '22'],
+    ['Md.', '24'],
+    ['Mass.', '25'],
+    ['Mich.', '26'],
+    ['Minn.', '27'],
+    ['Miss.', '28'],
+    ['Mo.', '29'],
+    ['Mont.', '30'],
+    ['Neb.', '31'],
+    ['Nev.', '32'],
+    ['N.H.', '33'],
+    ['N.J.', '34'],
+    ['N.M.', '35'],
+    ['N.Y.', '36'],
+    ['N.C.', '37'],
+    ['N.D.', '38'],
+    ['Okla.', '40'],
+    ['Ore.', '41'],
+    ['Pa.', '42'],
+    ['R.I.', '44'],
+    ['S.C.', '45'],
+    ['S.D.', '46'],
+    ['Tenn.', '47'],
+    ['Vt.', '50'],
+    ['Va.', '51'],
+    ['Wash.', '53'],
+    ['W.Va.', '54'],
+    ['Wis.', '55'],
+    ['Wyo.', '56'],
+  ] as const;
+
+  /** The forms written as one word with a period, plus "W.Va." — every form but two initials. */
+  const WORD_FORMS = AP_FORMS.filter(([form]) => !/^[A-Z]\.[A-Z]\.$/.test(form));
+
+  beforeEach(() => {
+    table(
+      INCORPORATED,
+      place('Seattle city', 'Seattle', '53', '63000'),
+      place('Pasadena city', 'Pasadena', '06', '56000'),
+      place('Pasadena city', 'Pasadena', '48', '56000'),
+      place('Worcester city', 'Worcester', '25', '82000'),
+      place('Charleston city', 'Charleston', '54', '14600'),
+      place('Charleston city', 'Charleston', '45', '13330'),
+      place('Pittsburgh city', 'Pittsburgh', '42', '61000'),
+      place('Albany city', 'Albany', '36', '01000'),
+      place('Albany city', 'Albany', '13', '01052'),
+      place('Colo city', 'Colo', '19', '15240'),
+      place('Austin city', 'Austin', '48', '05000'),
+    );
+    table(CDPS, place('Lee Mont CDP', 'Lee Mont', '51', '44952'));
+    table(SUBDIVISIONS, {
+      NAME: 'Maybell-Powder Wash CCD',
+      BASENAME: 'Maybell-Powder Wash',
+      STATE: '08',
+      COUNTY: '081',
+      COUSUB: '92432',
+      FUNCSTAT: 'S',
+    });
+  });
+
+  it.each([
+    ['Seattle, Wash.', SEATTLE],
+    ['Pasadena, Calif.', { stateFips: '06', placeFips: '56000' }],
+    ['Worcester, Mass.', { stateFips: '25', placeFips: '82000' }],
+    ['Charleston, W.Va.', CHARLESTON_WV],
+    ['Seattle Wash.', SEATTLE],
+    ['Seattle, Wash. 98101', SEATTLE],
+    ['Seattle, Wash., USA', SEATTLE],
+  ])('resolves %j', async (name, expected) => {
+    await expect(resolve(name)).resolves.toMatchObject(expected);
+  });
+
+  it.each(AP_FORMS)(
+    'scopes by %s (state %s) after a comma in every case and without its period, and without a comma with it',
+    async (form, fips) => {
+      const bare = form.replace(/\.$/, '');
+      for (const name of [
+        `Somewhere, ${form}`,
+        `Somewhere, ${bare}`,
+        `Somewhere, ${form.toLowerCase()}`,
+        `Somewhere, ${form.toUpperCase()}`,
+        `Somewhere,${form}`,
+        `Somewhere ${form}`,
+        `somewhere ${form.toLowerCase()}`,
+        `SOMEWHERE ${form.toUpperCase()}`,
+        `Somewhere, ${form} 98101`,
+        `Somewhere, ${form}, USA`,
+        `Somewhere ${form} 98101`,
+        `Somewhere ${form}, USA`,
+      ]) {
+        requestedUrls = [];
+        await resolve(name, 'place').catch(() => undefined);
+        expect(whereClauses()[0], name).toBe(`UPPER(NAME) LIKE '%SOMEWHERE%' AND STATE='${fips}'`);
+      }
+    },
+  );
+
+  it.each([
+    'Charleston, W. Va.',
+    'Charleston, W. Va',
+    'Charleston, W Va',
+    'Charleston, w va',
+    'Charleston, WVa',
+    'Charleston,W.Va',
+    'Charleston W.Va.',
+    'Charleston W. Va.',
+    'Charleston W.Va',
+    'Charleston W. Va',
+    'Charleston W Va.',
+    'Charleston W. VA.',
+    'Charleston W.VA',
+  ])('reads %j as West Virginia', async (name) => {
+    await expect(resolve(name)).resolves.toMatchObject(CHARLESTON_WV);
+  });
+
+  it('reads "Lee Mont.", with a period and no comma, as Montana', async () => {
+    await resolve('Lee Mont.').catch(() => undefined);
+
+    expect(whereClauses()[0]).toBe("UPPER(NAME) LIKE '%LEE%' AND STATE='30'");
+  });
+
+  it('resolves "Maybell-Powder Wash, Colo." at county subdivision', async () => {
+    await expect(
+      resolve('Maybell-Powder Wash, Colo.', 'county subdivision'),
+    ).resolves.toMatchObject(MAYBELL_POWDER_WASH);
+  });
+
+  it('builds the no_match message from the state an AP abbreviation names', async () => {
+    const err = await resolve('Nowhere, Wash.').catch((e: unknown) => e);
+    const { message, data } = err as { message: string; data: { recovery: { hint: string } } };
+
+    expect(err).toMatchObject({ data: { reason: 'no_match' } });
+    expect(message).toBe('No place or county named "Nowhere" exists in WA.');
+    expect(data.recovery.hint).toMatch(/^Check the spelling, /);
+  });
+
+  it.each(['Nowhere, Conn.', 'Nowhere Mass.'])(
+    'adds the county subdivision level for "%s", a state whose towns govern',
+    async (name) => {
+      await expect(resolve(name)).rejects.toMatchObject({
+        data: { reason: 'no_match', attemptedTypes: ['place', 'county', 'county subdivision'] },
+      });
+    },
+  );
+
+  describe('unchanged', () => {
+    it.each([
+      ['Seattle, WA', SEATTLE],
+      ['Seattle, Washington', SEATTLE],
+      ['Seattle WA.', SEATTLE],
+      ['Lee Mont', LEE_MONT],
+      ['Lee Mont, VA', LEE_MONT],
+      ['Colo', COLO],
+      ['Colo, Iowa', COLO],
+      ['Pittsburgh, Pa.', { stateFips: '42', placeFips: '61000' }],
+      ['Albany, N.Y.', { stateFips: '36', placeFips: '01000' }],
+    ])('resolves %j as before', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject(expected);
+    });
+
+    it('resolves "Maybell-Powder Wash" at county subdivision', async () => {
+      await expect(resolve('Maybell-Powder Wash', 'county subdivision')).resolves.toMatchObject(
+        MAYBELL_POWDER_WASH,
+      );
+    });
+
+    it.each(WORD_FORMS)(
+      'reads %s without its periods and with no comma as part of the name',
+      async (form) => {
+        const name = `Somewhere ${form.replace(/\.$/, '').replace('.', ' ')}`;
+
+        await resolve(name, 'place').catch(() => undefined);
+
+        expect(whereClauses()[0]).toBe(`UPPER(NAME) LIKE '%${name.toUpperCase()}%'`);
+      },
+    );
+
+    it.each(['Seattle Wash', 'Charleston W Va'])('misses %j, searched whole', async (name) => {
+      await expect(resolve(name)).rejects.toMatchObject({ data: { reason: 'no_match' } });
+
+      expect(whereClauses()[0]).toBe(`UPPER(NAME) LIKE '%${name.toUpperCase()}%'`);
+      for (const where of whereClauses()) expect(where).not.toContain('STATE=');
+    });
+
+    it.each(WORD_FORMS)('reads %s alone as a name, not a state', async (form) => {
+      await resolve(form).catch(() => undefined);
+
+      expect(whereClauses()[0]).toBe(
+        `UPPER(NAME) LIKE '%${form.replace(/\.$/, '').toUpperCase()}%'`,
+      );
+      for (const where of whereClauses()) expect(where).not.toMatch(/STATE=|STUSAB=/);
+    });
+
+    it('keeps an uppercase postal code with a period a bare code a subdivision name can end in', async () => {
+      await resolve('Somewhere PA.', 'county subdivision').catch(() => undefined);
+
+      expect(whereClauses()[0]).toBe(
+        "UPPER(NAME) LIKE '%SOMEWHERE%' AND STATE='42' AND COUSUB<>'00000'",
+      );
+      expect(whereClauses().at(-1)).toBe("UPPER(NAME) LIKE '%SOMEWHERE PA%' AND COUSUB<>'00000'");
+    });
+  });
+
+  /**
+   * A state read only from an AP abbreviation's period, with no comma, stands only when its lookup
+   * ends in a row the name starts a word of. Otherwise the name is read whole, its period dropped
+   * and no state split off, as it was read before AP abbreviations were.
+   */
+  describe('a state read only from a period, with no comma', () => {
+    const ATLANTA = { geographyType: 'place', stateFips: '13', placeFips: '04000' };
+
+    /** The requests of the whole-name reading: the only ones that carry no state. */
+    const wholeNameClauses = () => whereClauses().filter((where) => !where.includes('STATE='));
+
+    beforeEach(() => {
+      table(
+        INCORPORATED,
+        place('Atlanta city', 'Atlanta', '13', '04000'),
+        place('DeKalb city', 'DeKalb', '17', '19161'),
+      );
+      table(
+        CDPS,
+        // Montana rows that hold "Lee" only inside a word.
+        place('Arlee CDP', 'Arlee', '30', '02575'),
+        place('Sand Coulee CDP', 'Sand Coulee', '30', '65425'),
+        // Montana rows that "Pine" starts a word of.
+        place('Pine Creek CDP', 'Pine Creek', '30', '58225'),
+        place('Pine Hills CDP', 'Pine Hills', '30', '58300'),
+        // Washington rows that hold "Lee" only inside a word, and no row named "Lee Wash".
+        place('Kinlee CDP', 'Kinlee', '53', '35870'),
+        place('Marlee CDP', 'Marlee', '53', '43120'),
+      );
+    });
+
+    it.each([
+      ['Lee Mont.', undefined, LEE_MONT],
+      ['Maybell-Powder Wash.', 'county subdivision', MAYBELL_POWDER_WASH],
+    ] as const)(
+      'reads %j whole when the state finds no row the name starts a word of',
+      async (name, type, expected) => {
+        await expect(resolve(name, type)).resolves.toMatchObject(expected);
+
+        expect(whereClauses()[0]).toContain('STATE=');
+        expect(wholeNameClauses()[0]).toBe(
+          `UPPER(NAME) LIKE '%${name.slice(0, -1).toUpperCase()}%'${type ? " AND COUSUB<>'00000'" : ''}`,
+        );
+      },
+    );
+
+    it.each([
+      ['Seattle Wash.', undefined, SEATTLE, 2],
+      ['Charleston W. Va.', undefined, CHARLESTON_WV, 2],
+      ['Atlanta Ga.', undefined, ATLANTA, 2],
+      ['Seattle, Wash.', undefined, SEATTLE, 2],
+      ['Lee Mont', undefined, LEE_MONT, 3],
+      ['Lee Mont, VA', undefined, LEE_MONT, 3],
+      ['Maybell-Powder Wash', 'county subdivision', MAYBELL_POWDER_WASH, 1],
+    ] as const)(
+      'resolves %j as before, with the same requests',
+      async (name, type, expected, requests) => {
+        await expect(resolve(name, type)).resolves.toMatchObject(expected);
+
+        expect(requestedUrls).toHaveLength(requests);
+      },
+    );
+
+    it('keeps an ambiguous_name among rows the name starts a word of, never reading it whole', async () => {
+      const err = await resolve('Pine Mont.').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [
+            expect.objectContaining({ name: 'Pine Creek CDP' }),
+            expect.objectContaining({ name: 'Pine Hills CDP' }),
+          ],
+        },
+      });
+      expect(wholeNameClauses()).toEqual([]);
+    });
+
+    it('keeps a row the respellings find past rows that hold the name inside a word', async () => {
+      table(CDPS, place('New Hartford Center CDP', 'New Hartford Center', '09', '51420'));
+      table(SUBDIVISIONS, {
+        NAME: 'West Hartford town',
+        BASENAME: 'West Hartford',
+        STATE: '09',
+        COUNTY: '110',
+        COUSUB: '82590',
+        FUNCSTAT: 'A',
+      });
+
+      await expect(resolve('W Hartford Conn.')).resolves.toMatchObject({
+        name: 'West Hartford town',
+        stateFips: '09',
+        countySubdivisionFips: '82590',
+      });
+      expect(wholeNameClauses()).toEqual([]);
+    });
+
+    it('keeps the answer rows that hold the name inside a word give when the whole name finds nothing', async () => {
+      await expect(resolve('Kalb Ill.')).resolves.toMatchObject({
+        name: 'DeKalb city',
+        stateFips: '17',
+        placeFips: '19161',
+      });
+      expect(wholeNameClauses()[0]).toBe("UPPER(NAME) LIKE '%KALB ILL%'");
+    });
+
+    it('keeps the ambiguous_name rows that hold the name inside a word give when the whole name finds nothing', async () => {
+      const err = await resolve('Lee Wash.').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [
+            expect.objectContaining({ name: 'Kinlee CDP' }),
+            expect.objectContaining({ name: 'Marlee CDP' }),
+          ],
+        },
+      });
+      expect(wholeNameClauses()[0]).toBe("UPPER(NAME) LIKE '%LEE WASH%'");
+    });
+
+    it('answers with an ambiguous_name the whole name meets', async () => {
+      table(CDPS, place('Lee Mont CDP', 'Lee Mont', '29', '41870'));
+
+      const err = await resolve('Lee Mont.').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [
+            expect.objectContaining({ stateFips: '51' }),
+            expect.objectContaining({ stateFips: '29' }),
+          ],
+        },
+      });
+    });
+
+    it('keeps the state in the no_match when the whole name finds nothing either', async () => {
+      const err = await resolve('Nowhere Wash.').catch((e: unknown) => e);
+      const { message, data } = err as { message: string; data: { recovery: { hint: string } } };
+
+      expect(err).toMatchObject({ data: { reason: 'no_match' } });
+      expect(message).toBe('No place or county named "Nowhere" exists in WA.');
+      expect(data.recovery.hint).toMatch(/^Check the spelling, /);
+      expect(wholeNameClauses()[0]).toBe("UPPER(NAME) LIKE '%NOWHERE WASH%'");
+    });
+
+    it.each([
+      ['081', { ...MAYBELL_POWDER_WASH }],
+      [
+        '045',
+        {
+          message: 'No county subdivision named "Maybell-Powder" exists in county 045 of WA.',
+          data: { reason: 'no_match', countyFips: '045' },
+        },
+      ],
+    ] as const)('reads the whole name inside county_fips %s', async (countyFips, outcome) => {
+      const result = await resolve('Maybell-Powder Wash.', 'county subdivision', countyFips).catch(
+        (e: unknown) => e,
+      );
+
+      expect(result).toMatchObject(outcome);
+      expect(wholeNameClauses()[0]).toBe(
+        `UPPER(NAME) LIKE '%MAYBELL-POWDER WASH%' AND COUNTY='${countyFips}' AND COUSUB<>'00000'`,
+      );
+      for (const where of wholeNameClauses()) expect(where).toContain(`COUNTY='${countyFips}'`);
+    });
+  });
+
+  /**
+   * A comma segment the lookup did not read as a state is the miss — never a reason to ask for a
+   * state the caller already tried to give.
+   */
+  describe('a no_match whose last comma segment was not read as a state', () => {
+    const PLACE_CHAIN_OTHERS =
+      'state, county subdivision, tract, metropolitan statistical area/micropolitan statistical area, combined statistical area, consolidated city, zip code tabulation area, economic place';
+    const COUNTY_OTHERS =
+      'state, county subdivision, place, tract, metropolitan statistical area/micropolitan statistical area, combined statistical area, consolidated city, zip code tabulation area, economic place';
+    const FORMS =
+      'write the state as its postal code, AP abbreviation, or full name ("Springfield, IL", "Springfield, Ill.", or "Springfield, Illinois")';
+
+    const failureOf = async (name: string, type?: GeographyType, countyFips?: string) => {
+      const err = await resolve(name, type, countyFips).catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: JsonRpcErrorCode.NotFound, data: { reason: 'no_match' } });
+      const { message, data } = err as { message: string; data: { recovery: { hint: string } } };
+      return { message, hint: data.recovery.hint };
+    };
+
+    /** The listing of the levels with no name lookup that a place-chain miss ends with (#149). */
+    const listing = async () => {
+      const { hint } = await failureOf('Navajo Nation');
+      const steps = `set geography_type to search a different level (${PLACE_CHAIN_OTHERS}), or pass a full street address. `;
+      expect(hint).toContain(steps);
+      return hint.slice(hint.indexOf(steps) + steps.length);
+    };
+
+    it.each([
+      ['Austin, Tex.', 'Tex'],
+      ['Kansas City, Mo.-Kan.', 'Mo.-Kan'],
+      ['Boise, Ida.', 'Ida'],
+      ['Paris, France', 'France'],
+    ])('says "%s" ends in %j, which was not read as a state', async (name, segment) => {
+      const { message, hint } = await failureOf(name);
+
+      expect(message).toBe(`No place or county matched "${name}".`);
+      expect(hint).toBe(
+        `"${segment}" after the last comma was not read as a state: ${FORMS}, set geography_type to search a different level (${PLACE_CHAIN_OTHERS}), or pass a full street address. ${await listing()}`,
+      );
+      expect(hint).not.toContain('Add the state abbreviation');
+    });
+
+    it('says so at an explicit level, and with a county scope says to drop it', async () => {
+      expect((await failureOf('Austin, Tex.', 'county')).hint).toBe(
+        `"Tex" after the last comma was not read as a state: ${FORMS}, set geography_type to search a different level (${COUNTY_OTHERS}), or pass a full street address.`,
+      );
+      expect((await failureOf('Austin, Tex.', undefined, '453')).hint).toBe(
+        `"Tex" after the last comma was not read as a state: ${FORMS}, drop county_fips, set geography_type to search a different level (${COUNTY_OTHERS}), or pass a full street address.`,
+      );
+    });
+
+    it('still asks for the state when the name has no comma', async () => {
+      const { hint } = await failureOf('Austin Tex.', 'county');
+
+      expect(hint).toBe(
+        `Add the state abbreviation (e.g., "Springfield, IL"), set geography_type to search a different level (${COUNTY_OTHERS}), or pass a full street address.`,
+      );
+    });
+
+    it.each(['Nowhere, TX', 'Nowhere, Texas', 'Nowhere, Wash.'])(
+      'still says to check the spelling when "%s" ends in a state it read',
+      async (name) => {
+        const { hint } = await failureOf(name, 'county');
+
+        expect(hint).toBe(
+          `Check the spelling, set geography_type to search a different level (${COUNTY_OTHERS}), or pass a full street address.`,
+        );
+      },
+    );
+
+    it('renders the hint on both surfaces over census_resolve_geography', async () => {
+      const result = await runToolContract(censusResolveGeography, { name: 'Austin, Tex.' });
+      const { error } = result.structuredContent as {
+        error: { message: string; data: { reason: string; recovery: { hint: string } } };
+      };
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+
+      expect(result.isError).toBe(true);
+      expect(error.data.reason).toBe('no_match');
+      expect(error.data.recovery.hint).toMatch(
+        /^"Tex" after the last comma was not read as a state: write the state as its postal code/,
+      );
+      expect(readParagraphs(text)).toContain(
+        `Recovery: ${error.data.recovery.hint.replaceAll('"*"', '"«code_inline:*»"')}`,
+      );
+    });
+
+    /**
+     * The hint reads the segment after the last comma once, so a miss takes thread CPU time linear in
+     * the name's length: from 5,000 to 320,000 characters, the county level's two requests and the
+     * hint together grow by no more than four times the growth in length.
+     */
+    it.each([
+      ['a long segment', (chars: number) => `a, ${'xb'.repeat(chars / 2)}`],
+      ['a long place before the comma', (chars: number) => `${'xb'.repeat(chars / 2)}, Tex`],
+      ['breaks throughout', (chars: number) => `a, ${'x \r\n'.repeat(chars / 4)}y`],
+      ['one long line ending in a break', (chars: number) => `a, ${'§1 x'.repeat(chars / 4)}\ny`],
+    ])(
+      'builds the hint for %s in linear time, doubling from 5,000 to 320,000 characters',
+      async (_shape, build) => {
+        await expectLinearCpuTime((name) => resolve(name, 'county'), build, 400);
+      },
+      0,
+    );
+  });
+});
+
+/**
  * Resolving a name takes thread CPU time linear in its length: from 5,000 to 320,000 characters,
  * a call's time grows by no more than four times the growth in length, and no call takes 100 ms.
  */
 describe('GeographyService.resolveGeography — time linear in the length of the name', () => {
-  const BASE_CHARS = 5_000;
   const MAX_CALL_MS = 100;
-
-  /** Thread CPU time of one resolution, in ms. A ZCTA is looked up by code, so this sends no request. */
-  const cpuMs = async (name: string) => {
-    const started = process.threadCpuUsage();
-    await resolve(name, 'zip code tabulation area').catch(() => undefined);
-    const { user, system } = process.threadCpuUsage(started);
-    return (user + system) / 1000;
-  };
 
   it.each([
     ['a single line', (chars: number) => `a${' '.repeat(chars)}x`],
@@ -2538,27 +3101,21 @@ describe('GeographyService.resolveGeography — time linear in the length of the
     ['ZIP codes after a state', (chars: number) => `a, WA${' 98109'.repeat(chars / 6)}`],
     ['a country-shaped segment', (chars: number) => `a, ${'U.S.'.repeat(chars / 4)}`],
     ['invisible characters', (chars: number) => `a${'\u200b\u00ad'.repeat(chars / 2)}x`],
+    // #152: an AP abbreviation read after a comma, and one its period marks without a comma.
+    ['periods after an AP abbreviation', (chars: number) => `a Wash${'.'.repeat(chars)}`],
+    ['AP abbreviations with no comma', (chars: number) => `a${' Wash.'.repeat(chars / 6)}`],
+    ['spaced West Virginia forms', (chars: number) => `a${' W. Va.'.repeat(chars / 7)}`],
+    ['a comma segment of letters', (chars: number) => `a, ${'Wash'.repeat(chars / 4)}`],
+    ['a comma segment of letters and a mark', (chars: number) => `a, ${'Wash'.repeat(chars / 4)}!`],
   ])(
     'grows linearly on %s, doubling from 5,000 to 320,000 characters',
     async (_shape, build) => {
-      const base = build(BASE_CHARS);
-      for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
-        const large = build(chars);
-        /**
-         * The baseline is timed again beside each run at this size, and the least of the runs is
-         * kept: a pause or a slower core only ever adds time.
-         */
-        let leastGrowth = Number.POSITIVE_INFINITY;
-        let leastMs = Number.POSITIVE_INFINITY;
-        for (let run = 0; run < 5; run++) {
-          const baseMs = await cpuMs(base);
-          const largeMs = await cpuMs(large);
-          leastMs = Math.min(leastMs, largeMs);
-          leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
-        }
-        expect(leastMs, `${chars} characters`).toBeLessThan(MAX_CALL_MS);
-        expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
-      }
+      // A ZCTA is looked up by code, so a resolution sends no request.
+      await expectLinearCpuTime(
+        (name) => resolve(name, 'zip code tabulation area'),
+        build,
+        MAX_CALL_MS,
+      );
     },
     0,
   );
@@ -2576,29 +3133,17 @@ describe('GeographyService.resolveGeography — time linear in the length of the
     ],
     ['breaks throughout', (chars: number) => `D${'  \r\n'.repeat(chars / 4)}ona`],
     ['one long line ending in a break', (chars: number) => `${'§1 x'.repeat(chars / 4)}\ny`],
+    // #151: the ʻokina and apostrophe the retry drops, alone and between separators.
+    ['ʻokina and apostrophes', (chars: number) => `D${"ʻ'".repeat(chars / 2)}ona`],
+    ['marks between spaces and hyphens', (chars: number) => `D${" ʻ -'".repeat(chars / 5)}ona`],
   ])(
     'folds %s at the county level in linear time, doubling from 5,000 to 320,000 characters',
     async (_shape, build) => {
-      const cpuMsAtCounty = async (name: string) => {
-        const started = process.threadCpuUsage();
-        await resolve(`${name} County, NM`, 'county').catch(() => undefined);
-        const { user, system } = process.threadCpuUsage(started);
-        return (user + system) / 1000;
-      };
-      const base = build(BASE_CHARS);
-      for (let chars = BASE_CHARS * 2; chars <= BASE_CHARS * 64; chars *= 2) {
-        const large = build(chars);
-        let leastGrowth = Number.POSITIVE_INFINITY;
-        let leastMs = Number.POSITIVE_INFINITY;
-        for (let run = 0; run < 5; run++) {
-          const baseMs = await cpuMsAtCounty(base);
-          const largeMs = await cpuMsAtCounty(large);
-          leastMs = Math.min(leastMs, largeMs);
-          leastGrowth = Math.min(leastGrowth, largeMs / Math.max(baseMs, 0.001));
-        }
-        expect(leastMs, `${chars} characters`).toBeLessThan(4 * MAX_CALL_MS);
-        expect(leastGrowth, `${chars} characters`).toBeLessThan(4 * (chars / BASE_CHARS));
-      }
+      await expectLinearCpuTime(
+        (name) => resolve(`${name} County, NM`, 'county'),
+        build,
+        4 * MAX_CALL_MS,
+      );
     },
     0,
   );
@@ -2874,7 +3419,7 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
       name: 'Doña Ana County',
       countyFips: '013',
     });
-    expect(whereClauses()[1]).toBe("UPPER(NAME) LIKE '%D________C___TY%' AND STATE='35'");
+    expect(whereClauses()[1]).toBe(wildcardWhere(['D________C___TY'], " AND STATE='35'"));
   });
 
   it('resolves an unaccented place name', async () => {
@@ -2886,7 +3431,7 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
     );
 
     await expect(resolve('Espanola, NM')).resolves.toMatchObject({ placeFips: '25170' });
-    expect(whereClauses()[3]).toBe("UPPER(NAME) LIKE '%ESP___L_%' AND STATE='35'");
+    expect(whereClauses()[3]).toBe(wildcardWhere(['ESP___L_'], " AND STATE='35'"));
   });
 
   it('resolves an unaccented statistical-area name, scoped through the row names', async () => {
@@ -2906,7 +3451,7 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
     );
 
     await expect(resolve('Mayaguez, PR', CBSA)).resolves.toMatchObject({ fipsSummary: '32420' });
-    expect(whereClauses()[2]).toBe("UPPER(NAME) LIKE '%M_Y_G_EZ%'");
+    expect(whereClauses()[2]).toBe(wildcardWhere(['M_Y_G_EZ']));
   });
 
   it('never retries after a primary hit', async () => {
@@ -2946,9 +3491,9 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
       "UPPER(NAME) LIKE '%NOWHERE%' AND STATE='53'",
       "UPPER(NAME) LIKE '%NOWHERE%' AND STATE='53'",
       "UPPER(NAME) LIKE '%NOWHERE%' AND STATE='53'",
-      "UPPER(NAME) LIKE '%__WHERE%' AND STATE='53'",
-      "UPPER(NAME) LIKE '%__WHERE%' AND STATE='53'",
-      "UPPER(NAME) LIKE '%__WHERE%' AND STATE='53'",
+      wildcardWhere(['__WHERE'], " AND STATE='53'"),
+      wildcardWhere(['__WHERE'], " AND STATE='53'"),
+      wildcardWhere(['__WHERE'], " AND STATE='53'"),
     ]);
   });
 
@@ -2956,6 +3501,106 @@ describe('GeographyService.resolveGeography — Saint and accent retries', () =>
     await resolve('Census Tract 9999, WA').catch(() => undefined);
 
     expect(requestedUrls).toHaveLength(1);
+  });
+});
+
+/**
+ * TIGERweb writes accented A, C, E, I, N, O, and U on the layers the accent retry searches
+ * (measured on 2026-12-17). The retry wildcards A, I, N, O, and U; E and C are common in names and
+ * accented in only 18, so their letters stay in the pattern and the rows holding É or Č are matched
+ * on their own in the same request, as is the dot above that "Utqiaġvik" stores as a character of
+ * its own (U+0307). TIGERweb is faked from the rows each layer holds (live rows, 2026-12-17).
+ */
+describe('GeographyService.resolveGeography — every accented letter TIGERweb writes', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const COUNTIES = 'State_County/MapServer/1';
+  const place = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+
+  beforeEach(() => {
+    // TIGERweb stores the ġ of "Utqiaġvik" as g and a combining dot above.
+    table(INCORPORATED, place('Utqiag\u0307vik city', 'Utqiag\u0307vik', '02', '81920'));
+    table(
+      CDPS,
+      place('César Chávez CDP', 'César Chávez', '48', '14038'),
+      // Holds É, which the retry matches on its own, but is no spelling of the names below.
+      place('Héroes CDP', 'Héroes', '48', '99901'),
+      place('Sčilíp CDP', 'Sčilíp', '30', '66910'),
+      place('San José comunidad', 'San José', '72', '76683'),
+      place('Hacienda San José comunidad', 'Hacienda San José', '72', '33184'),
+    );
+    table(COUNTIES, {
+      NAME: 'Pointe Coupée Parish',
+      BASENAME: 'Pointe Coupée',
+      STATE: '22',
+      COUNTY: '077',
+    });
+  });
+
+  it.each([
+    ['Cesar Chavez, TX', { stateFips: '48', placeFips: '14038' }],
+    ['Scilip, MT', { stateFips: '30', placeFips: '66910' }],
+    ['San Jose, PR', { stateFips: '72', placeFips: '76683' }],
+    ['Pointe Coupee Parish, LA', { stateFips: '22', countyFips: '077' }],
+    ['Utqiagvik, AK', { stateFips: '02', placeFips: '81920' }],
+    // ġ typed as one character (U+0121), which TIGERweb's g and dot above are not.
+    ['Utqia\u0121vik, AK', { stateFips: '02', placeFips: '81920' }],
+  ])('resolves %j, whose accented letter TIGERweb writes', async (name, expected) => {
+    await expect(resolve(name)).resolves.toMatchObject(expected);
+  });
+
+  it('keeps E and C in the pattern and matches É and Č in the accent retry, after the name as typed', async () => {
+    await expect(resolve('Cesar Chavez, TX')).resolves.toMatchObject({ placeFips: '14038' });
+
+    expect(whereClauses()).toEqual([
+      "UPPER(NAME) LIKE '%CESAR CHAVEZ%' AND STATE='48'",
+      "UPPER(NAME) LIKE '%CESAR CHAVEZ%' AND STATE='48'",
+      "UPPER(NAME) LIKE '%CESAR CHAVEZ%' AND STATE='48'",
+      wildcardWhere(['CES_R_CH_VEZ'], " AND STATE='48'"),
+      wildcardWhere(['CES_R_CH_VEZ'], " AND STATE='48'"),
+      wildcardWhere(['CES_R_CH_VEZ'], " AND STATE='48'"),
+    ]);
+  });
+
+  /** A `_` for each E and C would send "Ace" as `___`: every row in the state. */
+  it('never wildcards the E and C of a short name', async () => {
+    await expect(resolve('Ace, TX')).rejects.toMatchObject({ data: { reason: 'no_match' } });
+    expect(whereClauses().at(-1)).toBe(wildcardWhere(['_CE'], " AND STATE='48'"));
+
+    requestedUrls = [];
+    await expect(resolve('Cee, TX')).rejects.toMatchObject({ data: { reason: 'no_match' } });
+    // Nothing to wildcard, so no accent retry.
+    expect(whereClauses()).toEqual(Array(3).fill("UPPER(NAME) LIKE '%CEE%' AND STATE='48'"));
+  });
+
+  it('matches the dot above in the accent retry request it already sends', async () => {
+    await expect(resolve('Utqiagvik, AK')).resolves.toMatchObject({ placeFips: '81920' });
+
+    expect(whereClauses()).toEqual([
+      "UPPER(NAME) LIKE '%UTQIAGVIK%' AND STATE='02'",
+      "UPPER(NAME) LIKE '%UTQIAGVIK%' AND STATE='02'",
+      "UPPER(NAME) LIKE '%UTQIAGVIK%' AND STATE='02'",
+      wildcardWhere(['_TQ__GV_K'], " AND STATE='02'"),
+      wildcardWhere(['_TQ__GV_K'], " AND STATE='02'"),
+    ]);
+  });
+
+  it('keeps out a row holding É that does not fold to the name', async () => {
+    await expect(resolve('Cesar Chavez, TX')).resolves.toMatchObject({ name: 'César Chávez CDP' });
+    await expect(resolve('Ossar Chavez, TX')).rejects.toMatchObject({
+      data: { reason: 'no_match' },
+    });
+  });
+
+  it('answers a name found as typed with no retry', async () => {
+    await expect(resolve('César Chávez, TX')).resolves.toMatchObject({ placeFips: '14038' });
+
+    expect(whereClauses().join(' ')).not.toContain('_');
   });
 });
 
@@ -3436,8 +4081,8 @@ describe('GeographyService.resolveGeography — spellings documents write (#144)
         "UPPER(NAME) LIKE '%WINSTON SALEM%' AND STATE='37'",
         "UPPER(NAME) LIKE '%WINSTON SALEM%' AND STATE='37'",
         "UPPER(NAME) LIKE '%WINSTON SALEM%' AND STATE='37'",
-        "UPPER(NAME) LIKE '%W__ST___S_LEM%' AND STATE='37'",
-        "UPPER(NAME) LIKE '%W__ST___S_LEM%' AND STATE='37'",
+        wildcardWhere(['W__ST___S_LEM'], " AND STATE='37'"),
+        wildcardWhere(['W__ST___S_LEM'], " AND STATE='37'"),
       ]);
     });
 
@@ -3450,9 +4095,9 @@ describe('GeographyService.resolveGeography — spellings documents write (#144)
         "UPPER(NAME) LIKE '%WINSTON SALAM%' AND STATE='37'",
         "UPPER(NAME) LIKE '%WINSTON SALAM%' AND STATE='37'",
         "UPPER(NAME) LIKE '%WINSTON SALAM%' AND STATE='37'",
-        "UPPER(NAME) LIKE '%W__ST___S_L_M%' AND STATE='37'",
-        "UPPER(NAME) LIKE '%W__ST___S_L_M%' AND STATE='37'",
-        "UPPER(NAME) LIKE '%W__ST___S_L_M%' AND STATE='37'",
+        wildcardWhere(['W__ST___S_L_M'], " AND STATE='37'"),
+        wildcardWhere(['W__ST___S_L_M'], " AND STATE='37'"),
+        wildcardWhere(['W__ST___S_L_M'], " AND STATE='37'"),
       ]);
     });
 
@@ -3469,6 +4114,498 @@ describe('GeographyService.resolveGeography — spellings documents write (#144)
       await expect(resolve('Miami Dade County, FL')).resolves.toMatchObject({
         countyFips: '086',
       });
+    });
+  });
+});
+
+/**
+ * #151: TIGERweb writes the ʻokina into "Hawaiʻi County" and "Kauaʻi County" and leaves it out of
+ * every other Hawaii name, and writes a straight apostrophe into about a hundred names, so a caller
+ * can type a mark TIGERweb leaves out or leave out one it writes. The accent retry's one request
+ * also matches the name with its marks dropped and every row that carries a mark, and reads rows
+ * back with both marks dropped; "Hawaiʻi" and "Hawai'i" are the state. TIGERweb is faked from the
+ * rows each layer holds (live rows, 2026-12-17).
+ */
+describe('GeographyService.resolveGeography — an ʻokina or apostrophe typed or left out (#151)', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const COUNTIES = 'State_County/MapServer/1';
+  const STATES = 'State_County/MapServer/0';
+
+  const place = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+  const county = (NAME: string, BASENAME: string, STATE: string, COUNTY: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    COUNTY,
+  });
+
+  const HAWAII_COUNTY = { geographyType: 'county', stateFips: '15', countyFips: '001' };
+  const KAUAI_COUNTY = { geographyType: 'county', stateFips: '15', countyFips: '007' };
+  const HAWAIIAN_CDPS = [
+    'Hawaiian Acres CDP',
+    'Hawaiian Beaches CDP',
+    'Hawaiian Ocean View CDP',
+    'Hawaiian Paradise Park CDP',
+    'Royal Hawaiian Estates CDP',
+  ];
+
+  beforeEach(() => {
+    table(
+      INCORPORATED,
+      place("Coeur d'Alene city", "Coeur d'Alene", '16', '16750'),
+      place("O'Fallon city", "O'Fallon", '29', '54074'),
+      place("Faga'alu village", "Faga'alu", '60', '22500'),
+    );
+    table(
+      CDPS,
+      place('Kapaa CDP', 'Kapaa', '15', '28850'),
+      place('Kapaau CDP', 'Kapaau', '15', '29000'),
+      place('Kaneohe CDP', 'Kaneohe', '15', '28250'),
+      place('Kaneohe Base CDP', 'Kaneohe Base', '15', '28287'),
+      place('Ewa Beach CDP', 'Ewa Beach', '15', '07450'),
+      place('Ewa Gentry CDP', 'Ewa Gentry', '15', '07470'),
+      place('Lanai City CDP', 'Lanai City', '15', '43700'),
+      place('Hilo CDP', 'Hilo', '15', '14650'),
+      place('Urban Honolulu CDP', 'Urban Honolulu', '15', '71550'),
+      place('Hawaiian Acres CDP', 'Hawaiian Acres', '15', '12450'),
+      place('Hawaiian Beaches CDP', 'Hawaiian Beaches', '15', '12500'),
+      place('Hawaiian Ocean View CDP', 'Hawaiian Ocean View', '15', '12530'),
+      place('Hawaiian Paradise Park CDP', 'Hawaiian Paradise Park', '15', '12600'),
+      place('Royal Hawaiian Estates CDP', 'Royal Hawaiian Estates', '15', '68807'),
+    );
+    table(
+      COUNTIES,
+      county('Hawaiʻi County', 'Hawaiʻi', '15', '001'),
+      county('Honolulu County', 'Honolulu', '15', '003'),
+      county('Kauaʻi County', 'Kauaʻi', '15', '007'),
+      county('Maui County', 'Maui', '15', '009'),
+      county("Prince George's County", "Prince George's", '24', '033'),
+      county("Queen Anne's County", "Queen Anne's", '24', '035'),
+      county("St. Mary's County", "St. Mary's", '24', '037'),
+    );
+    table(STATES, { NAME: 'Hawaii', BASENAME: 'Hawaii', STATE: '15', STUSAB: 'HI' });
+  });
+
+  describe('unchanged', () => {
+    it('answers a name spelled as TIGERweb writes it with the requests it made before', async () => {
+      await expect(resolve('Hawaiʻi County, HI')).resolves.toMatchObject(HAWAII_COUNTY);
+      expect(whereClauses()).toEqual(["UPPER(NAME) LIKE '%HAWAIʻI COUNTY%' AND STATE='15'"]);
+
+      requestedUrls = [];
+      await expect(resolve('Kapaa, HI')).resolves.toMatchObject({ placeFips: '28850' });
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%KAPAA%' AND STATE='15'",
+        "UPPER(NAME) LIKE '%KAPAA%' AND STATE='15'",
+        "UPPER(NAME) LIKE '%KAPAA%' AND STATE='15'",
+      ]);
+
+      requestedUrls = [];
+      await expect(resolve("Hawai'i County, HI")).resolves.toMatchObject(HAWAII_COUNTY);
+      expect(requestedUrls).toHaveLength(2);
+    });
+
+    it('keeps "Hawaii, HI" ambiguous among the Hawaiian CDPs, with no retry', async () => {
+      const err = await resolve('Hawaii, HI').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({ data: { reason: 'ambiguous_name' } });
+      const { candidates } = (err as { data: { candidates: Array<{ name: string }> } }).data;
+      expect(candidates.map((c) => c.name).sort()).toEqual(HAWAIIAN_CDPS);
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%HAWAII%' AND STATE='15'",
+        "UPPER(NAME) LIKE '%HAWAII%' AND STATE='15'",
+        "UPPER(NAME) LIKE '%HAWAII%' AND STATE='15'",
+      ]);
+    });
+
+    it('reads "Kauaʻi" alone as its county, which is no state', async () => {
+      await expect(resolve('Kauaʻi')).resolves.toMatchObject(KAUAI_COUNTY);
+    });
+
+    it('never reads every row back for a name its marks are all of', async () => {
+      const err = await resolve('ʻ, HI').catch((e: unknown) => e);
+
+      expect(err).toMatchObject({ data: { reason: 'ambiguous_name' } });
+      const { candidates } = (err as { data: { candidates: Array<{ name: string }> } }).data;
+      expect(candidates.map((c) => c.name).sort()).toEqual(['Hawaiʻi County', 'Kauaʻi County']);
+    });
+  });
+
+  describe('each name the issue lists', () => {
+    it.each([
+      ['Hawaii County, HI', HAWAII_COUNTY],
+      ['Hawaii County', HAWAII_COUNTY],
+      ['Kauai County, HI', KAUAI_COUNTY],
+      ['Kauai, HI', KAUAI_COUNTY],
+    ])('resolves %j to the county TIGERweb writes with an ʻokina', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject(expected);
+    });
+
+    it.each([
+      ['Kapaʻa, HI', '28850'],
+      ['Kapa‘a, HI', '28850'],
+      ["Kapa'a, HI", '28850'],
+      ['Kāneʻohe, HI', '28250'],
+      ['ʻEwa Beach, HI', '07450'],
+      ['Lānaʻi City, HI', '43700'],
+    ])('resolves %j to the place TIGERweb writes without one', async (name, placeFips) => {
+      await expect(resolve(name)).resolves.toMatchObject({ stateFips: '15', placeFips });
+    });
+
+    it.each([
+      ['Honolulu, Hawaiʻi', { geographyType: 'county', countyFips: '003' }],
+      ['Hilo, Hawai‘i', { geographyType: 'place', placeFips: '14650' }],
+      ["Hilo, Hawai'i", { geographyType: 'place', placeFips: '14650' }],
+      ['Hilo, HAWAIʻI', { geographyType: 'place', placeFips: '14650' }],
+    ])('scopes %j to Hawaii', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject({ stateFips: '15', ...expected });
+      expect(whereClauses().every((where) => where.endsWith(" AND STATE='15'"))).toBe(true);
+    });
+
+    it.each(['Hawaiʻi', "Hawai'i", 'Hawai‘i', 'HAWAIʻI'])(
+      'reads %j alone as the state',
+      async (name) => {
+        await expect(resolve(name)).resolves.toMatchObject({
+          geographyType: 'state',
+          fipsSummary: '15',
+        });
+        expect(whereClauses()).toEqual(["STUSAB='HI'"]);
+      },
+    );
+
+    it.each([
+      ['Prince Georges County, MD', { stateFips: '24', countyFips: '033' }],
+      ['Queen Annes County, MD', { stateFips: '24', countyFips: '035' }],
+      ['Coeur dAlene, ID', { stateFips: '16', placeFips: '16750' }],
+      ['OFallon, MO', { stateFips: '29', placeFips: '54074' }],
+      ['Fagaalu, AS', { stateFips: '60', placeFips: '22500' }],
+      ['Fagaʻalu, AS', { stateFips: '60', placeFips: '22500' }],
+    ])('resolves %j, whose apostrophe TIGERweb writes', async (name, expected) => {
+      await expect(resolve(name)).resolves.toMatchObject(expected);
+    });
+  });
+
+  describe('the request', () => {
+    it('adds the name with its marks dropped, and each mark, to the retry it already sends', async () => {
+      await expect(resolve('Kapaʻa, HI')).resolves.toMatchObject({ placeFips: '28850' });
+
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%KAPAʻA%' AND STATE='15'",
+        "UPPER(NAME) LIKE '%KAPAʻA%' AND STATE='15'",
+        "UPPER(NAME) LIKE '%KAPAʻA%' AND STATE='15'",
+        wildcardWhere(['K_P___', 'K_P__'], " AND STATE='15'"),
+        wildcardWhere(['K_P___', 'K_P__'], " AND STATE='15'"),
+        wildcardWhere(['K_P___', 'K_P__'], " AND STATE='15'"),
+      ]);
+    });
+
+    it('adds no marks-dropped term for a name that has no mark', async () => {
+      await expect(resolve('Hawaii County, HI')).resolves.toMatchObject(HAWAII_COUNTY);
+
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%HAWAII COUNTY%' AND STATE='15'",
+        wildcardWhere(['H_W____C___TY'], " AND STATE='15'"),
+      ]);
+    });
+
+    it('answers no row a mark brings back unless its name, marks dropped, holds the name', async () => {
+      await expect(resolve('Princes County, MD')).rejects.toMatchObject({
+        data: { reason: 'no_match' },
+      });
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%PRINCES COUNTY%' AND STATE='24'",
+        wildcardWhere(['PR__CES_C___TY'], " AND STATE='24'"),
+      ]);
+    });
+  });
+
+  describe('over census_resolve_geography', () => {
+    it.each([
+      ['Kapaʻa, HI', 'Kapaa CDP', '28850'],
+      ['Hawaii County, HI', 'Hawaiʻi County', '001'],
+    ])('carries the answer for %j on both surfaces', async (name, rowName, fipsSummary) => {
+      const result = await runToolContract(censusResolveGeography, { name });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ name: rowName, fips_summary: fipsSummary });
+      const text = result.content.map((c) => ('text' in c ? c.text : '')).join('\n');
+      expect(text).toContain(`## Resolved: ${rowName}`);
+      expect(text).toContain(`\`${fipsSummary}\``);
+    });
+  });
+});
+
+describe('GeographyService.resolveGeography — a name matches where it starts a word (#153)', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const SUBDIVISIONS = 'Places_CouSub_ConCity_SubMCD/MapServer/1';
+  const CONSOLIDATED = 'Places_CouSub_ConCity_SubMCD/MapServer/3';
+  const COUNTIES = 'State_County/MapServer/1';
+  const METROS = 'CBSA/MapServer/3';
+  const CBSA = 'metropolitan statistical area/micropolitan statistical area';
+
+  const place = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+  const county = (BASENAME: string, STATE: string, COUNTY: string) => ({
+    NAME: `${BASENAME} County`,
+    BASENAME,
+    STATE,
+    COUNTY,
+  });
+  const subdivision = (
+    NAME: string,
+    BASENAME: string,
+    STATE: string,
+    COUNTY: string,
+    COUSUB: string,
+  ) => ({ NAME, BASENAME, STATE, COUNTY, COUSUB, FUNCSTAT: 'A' });
+
+  beforeEach(() => {
+    table(
+      INCORPORATED,
+      place('Hartford city', 'Hartford', '09', '37000'),
+      place('New Haven city', 'New Haven', '09', '52000'),
+      place('West Haven city', 'West Haven', '09', '82800'),
+      place("Wilson's Mills town", "Wilson's Mills", '37', '74580'),
+      place('Winston-Salem city', 'Winston-Salem', '37', '75000'),
+      place("Morgan's Point city", "Morgan's Point", '48', '49488'),
+      place("Morgan's Point Resort city", "Morgan's Point Resort", '48', '49490'),
+      place('Wills Point city', 'Wills Point', '48', '79072'),
+      place("O'Fallon city", "O'Fallon", '29', '54074'),
+      place("Coeur d'Alene city", "Coeur d'Alene", '16', '16750'),
+      place('Wilkes-Barre city', 'Wilkes-Barre', '42', '85152'),
+      place('DeKalb city', 'DeKalb', '17', '19161'),
+      place('McMinnville city', 'McMinnville', '41', '45000'),
+      place('Ottertail city', 'Ottertail', '27', '49174'),
+      place('New Castle city', 'New Castle', '18', '53244'),
+      place('Greencastle city', 'Greencastle', '18', '29358'),
+      place('Park Ridge city', 'Park Ridge', '17', '57875'),
+      place('Ridge Farm village', 'Ridge Farm', '17', '64018'),
+      place('Woodridge village', 'Woodridge', '17', '83245'),
+      place('Cañon City city', 'Cañon City', '08', '11810'),
+    );
+    table(
+      CDPS,
+      place('West Hartford CDP', 'West Hartford', '09', '82660'),
+      place('New Hartford Center CDP', 'New Hartford Center', '09', '51420'),
+      place('Lake Los Angeles CDP', 'Lake Los Angeles', '06', '39612'),
+      place('East Los Angeles CDP', 'East Los Angeles', '06', '20802'),
+      place('South Point CDP', 'South Point', '48', '69194'),
+      place('South Mills CDP', 'South Mills', '37', '63340'),
+      place('Kingston CDP', 'Kingston', '53', '35940'),
+      place('Lacañon CDP', 'Lacañon', '08', '42915'),
+    );
+    table(
+      SUBDIVISIONS,
+      subdivision('West Hartford town', 'West Hartford', '09', '110', '82590'),
+      subdivision('New Hartford town', 'New Hartford', '09', '160', '51350'),
+      subdivision('Mount Ida town', 'Mount Ida', '55', '043', '54775'),
+    );
+    table(
+      COUNTIES,
+      county('King', '53', '033'),
+      county('Oneida', '55', '085'),
+      county('Otter Tail', '27', '111'),
+      county('DeKalb', '17', '037'),
+    );
+    table(CONSOLIDATED, {
+      NAME: 'Louisville/Jefferson County metro government (balance)',
+      BASENAME: 'Louisville/Jefferson County',
+      STATE: '21',
+      CONCITY: '48003',
+    });
+    table(METROS, {
+      NAME: 'Seattle-Tacoma-Bellevue, WA Metro Area',
+      BASENAME: 'Seattle-Tacoma-Bellevue, WA',
+      GEOID: '42660',
+      CBSA: '42660',
+    });
+  });
+
+  describe('each name the issue lists', () => {
+    it.each([
+      [
+        'W Hartford, CT',
+        { geographyType: 'county subdivision', stateFips: '09', countyFips: '110' },
+        '82590',
+      ],
+      [
+        'W. Hartford, CT',
+        { geographyType: 'county subdivision', stateFips: '09', countyFips: '110' },
+        '82590',
+      ],
+      ['W Haven, CT', { geographyType: 'place', stateFips: '09' }, '82800'],
+      ['E Los Angeles, CA', { geographyType: 'place', stateFips: '06' }, '20802'],
+      ['S Point, TX', { geographyType: 'place', stateFips: '48' }, '69194'],
+      ['S Mills, NC', { geographyType: 'place', stateFips: '37' }, '63340'],
+      [
+        'Ida, WI',
+        { geographyType: 'county subdivision', stateFips: '55', countyFips: '043' },
+        '54775',
+      ],
+      ['Tail, MN', { geographyType: 'county', stateFips: '27' }, '111'],
+    ])('resolves %j to the geography it starts a word of', async (name, expected, fipsSummary) => {
+      await expect(resolve(name)).resolves.toMatchObject({ ...expected, fipsSummary });
+    });
+
+    it('sends the abbreviation retry once "W Hartford" matches only inside "New Hartford"', async () => {
+      await expect(resolve('W Hartford, CT')).resolves.toMatchObject({
+        name: 'West Hartford town',
+      });
+
+      expect(whereClauses()).toEqual([
+        "UPPER(NAME) LIKE '%W HARTFORD%' AND STATE='09'",
+        "UPPER(NAME) LIKE '%W HARTFORD%' AND STATE='09'",
+        "UPPER(NAME) LIKE '%W HARTFORD%' AND STATE='09'",
+        "UPPER(NAME) LIKE '%W HARTFORD%' AND STATE='09' AND COUSUB<>'00000'",
+        "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'",
+        "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'",
+        "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'",
+        wildcardWhere(['WEST_H_RTF_RD'], " AND STATE='09'"),
+        "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09' AND COUSUB<>'00000'",
+      ]);
+    });
+
+    it.each([
+      ['Winston, NC', { stateFips: '37', fipsSummary: '75000' }, 3],
+      ['Fallon, MO', { stateFips: '29', fipsSummary: '54074' }, 3],
+      ['King, WA', { geographyType: 'county', stateFips: '53', fipsSummary: '033' }, 3],
+      ["Coeur d'Alene, ID", { stateFips: '16', fipsSummary: '16750' }, 2],
+      ['Wilkes-Barre, PA', { stateFips: '42', fipsSummary: '85152' }, 2],
+    ] as const)(
+      'resolves %j as before, with the same requests',
+      async (name, expected, requests) => {
+        await expect(resolve(name)).resolves.toMatchObject(expected);
+        expect(requestedUrls).toHaveLength(requests);
+      },
+    );
+
+    it('resolves "Tacoma, WA" at the metropolitan level as before', async () => {
+      await expect(resolve('Tacoma, WA', CBSA)).resolves.toMatchObject({ fipsSummary: '42660' });
+      expect(requestedUrls).toHaveLength(2);
+    });
+
+    it('resolves "Jefferson County" at the consolidated city level as before', async () => {
+      await expect(resolve('Jefferson County', 'consolidated city')).resolves.toMatchObject({
+        stateFips: '21',
+        fipsSummary: '48003',
+      });
+      expect(requestedUrls).toHaveLength(1);
+    });
+
+    it.each([
+      ['Kalb, IL', '17', '19161', 'DeKalb city', ['KALB', 'K_LB'] as const],
+      ['Minnville, OR', '41', '45000', 'McMinnville city', ['MINNVILLE', 'M___V_LLE'] as const],
+    ])(
+      'answers %j, which matches only inside a word and which no respelling finds, as before',
+      async (name, stateFips, placeFips, rowName, [typed, wildcard]) => {
+        await expect(resolve(name)).resolves.toEqual({
+          name: rowName,
+          geographyType: 'place',
+          stateFips,
+          placeFips,
+          fipsSummary: placeFips,
+        });
+        // The name as typed at the place and county levels, then the wildcard retry at both.
+        expect(whereClauses()).toEqual([
+          ...Array(3).fill(`UPPER(NAME) LIKE '%${typed}%' AND STATE='${stateFips}'`),
+          ...Array(3).fill(wildcardWhere([wildcard], ` AND STATE='${stateFips}'`)),
+        ]);
+      },
+    );
+  });
+
+  describe('what starts a word', () => {
+    /**
+     * The place row under test, beside a county whose longer name the term starts a word of: the
+     * place level answers when the term starts a word of its row, and the county level otherwise.
+     */
+    it.each([
+      ['Hartford', 'West Hartford city', 'a space'],
+      ['Salem', 'Winston-Salem city', 'a hyphen'],
+      ['Jefferson', 'Louisville/Jefferson city', 'a slash'],
+      ['Paso Robles', 'El Paso de Robles (Paso Robles) city', 'an opening parenthesis'],
+      ['Louis', 'St.Louis city', 'a period'],
+      ['Fallon', "O'Fallon city", 'an elided apostrophe'],
+      ['Samu', "Ka'Samu village", 'an apostrophe whose S opens a longer word'],
+      ['King', 'Kingston city', 'nothing, where the term opens a longer word'],
+    ])('reads %j as starting a word of %j, after %s', async (term, rowName) => {
+      table(INCORPORATED, place(rowName, rowName, '04', '99901'));
+      table(COUNTIES, county(`${term} Hills`, '04', '901'));
+
+      await expect(resolve(`${term}, AZ`)).resolves.toMatchObject({
+        geographyType: 'place',
+        name: rowName,
+      });
+    });
+
+    it.each([
+      ['S Point', "Morgan's Point city", "the apostrophe of a possessive 's"],
+      ['Kalb', 'DeKalb city', 'a letter'],
+      ['66', 'Route 166 city', 'a digit'],
+      ['ana', 'Pen\u0303ana city', 'a combining mark'],
+    ])('reads %j as inside a word of %j, after %s', async (term, rowName) => {
+      table(INCORPORATED, place(rowName, rowName, '04', '99901'));
+      table(COUNTIES, county(`${term} Hills`, '04', '901'));
+
+      await expect(resolve(`${term}, AZ`)).resolves.toMatchObject({
+        geographyType: 'county',
+        name: `${term} Hills County`,
+      });
+    });
+
+    it('reads the wildcard retry the way it matched, accents and all', async () => {
+      // "Lacañon" holds CANON inside a word once folded, so Cañon City is the one row left.
+      await expect(resolve('Canon, CO')).resolves.toMatchObject({
+        stateFips: '08',
+        fipsSummary: '11810',
+      });
+      expect(whereClauses().at(-1)).toBe(wildcardWhere(['C____'], " AND STATE='08'"));
+    });
+  });
+
+  describe('an ambiguous_name list', () => {
+    it('loses only the rows the name sits inside a word of', async () => {
+      await expect(resolve('Ridge, IL')).rejects.toMatchObject({
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [
+            expect.objectContaining({ name: 'Park Ridge city', fipsSummary: '57875' }),
+            expect.objectContaining({ name: 'Ridge Farm village', fipsSummary: '64018' }),
+          ],
+        },
+      });
+    });
+
+    it('settles on its one row the name starts a word of', async () => {
+      await expect(resolve('Castle, IN')).resolves.toMatchObject({
+        name: 'New Castle city',
+        fipsSummary: '53244',
+      });
+    });
+  });
+
+  describe('over census_resolve_geography', () => {
+    it.each([
+      ['W Hartford, CT', 'West Hartford town', '82590'],
+      ['Kalb, IL', 'DeKalb city', '19161'],
+    ])('carries the answer for %j on both surfaces', async (name, rowName, fipsSummary) => {
+      const result = await runToolContract(censusResolveGeography, { name });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ name: rowName, fips_summary: fipsSummary });
+      const text = result.content.map((c) => ('text' in c ? c.text : '')).join('\n');
+      expect(text).toContain(`## Resolved: ${rowName}`);
+      expect(text).toContain(`\`${fipsSummary}\``);
     });
   });
 });
@@ -5061,8 +6198,8 @@ describe('GeographyService.resolveGeography — New York City boroughs', () => {
     expect(whereClauses()).toEqual([
       `${like('KINGS', '36')} AND COUNTY='061'`,
       subdivisionClause('BROOKLYN', '36', '061'),
-      `${like('BR__KLY_', '36')} AND COUNTY='061'`,
-      subdivisionClause('BR__KLY_', '36', '061'),
+      wildcardWhere(['BR__KLY_'], " AND STATE='36' AND COUNTY='061'"),
+      wildcardWhere(['BR__KLY_'], " AND STATE='36' AND COUNTY='061' AND COUSUB<>'00000'"),
     ]);
     expect(hintOf(err)).toContain('Kings County (county 047)');
     // #62: the miss is the message's; the hint opens on the borough and the step.
@@ -5116,7 +6253,7 @@ describe('GeographyService.resolveGeography — New York City boroughs', () => {
     async (name, primary) => {
       serveNewYork();
       // The respelling retry finds Bronxville too, so the rule has to hold past the first query.
-      route(INCORPORATED, like('BR__X', '36'), {
+      route(INCORPORATED, wildcardWhere(['BR__X'], " AND STATE='36'"), {
         features: [nyPlace('Bronxville village', 'Bronxville', '08532')],
       });
 
@@ -5125,7 +6262,9 @@ describe('GeographyService.resolveGeography — New York City boroughs', () => {
       expect(err).toMatchObject({ data: { reason: 'no_match', attemptedTypes: ['place'] } });
       expect(hintOf(err)).toContain('Bronx County (county 005)');
       expect(whereClauses()[0]).toBe(primary);
-      if (name === 'Bronx, NY') expect(whereClauses()).toContain(like('BR__X', '36'));
+      if (name === 'Bronx, NY') {
+        expect(whereClauses()).toContain(wildcardWhere(['BR__X'], " AND STATE='36'"));
+      }
     },
   );
 
@@ -5331,15 +6470,38 @@ describe('GeographyService.resolveGeography — county subdivisions', () => {
     expect(whereClauses().every((where) => where.includes("STATE='27'"))).toBe(true);
   });
 
-  it('keeps the ambiguity of Wood UT in Utah', async () => {
+  /** Cottonwood CCD holds WOOD inside a word, so it leaves the candidates (#153). */
+  it('keeps the lookup of Wood UT in Utah, on the one row the name starts a word of', async () => {
     queue({
       features: [
         subdivisionRow('Randolph-Woodruff CCD', 'Randolph-Woodruff', '49', '033', '92752', 'S'),
         subdivisionRow('Cottonwood CCD', 'Cottonwood', '49', '035', '90473', 'S'),
       ],
     });
+    await expect(resolve('Wood UT', 'county subdivision')).resolves.toMatchObject({
+      name: 'Randolph-Woodruff CCD',
+      stateFips: '49',
+      countySubdivisionFips: '92752',
+    });
+    expect(whereClauses()).toEqual([subdivisionClause('WOOD', '49')]);
+  });
+
+  it('keeps the ambiguity of Wood UT in Utah', async () => {
+    queue({
+      features: [
+        subdivisionRow('Randolph-Woodruff CCD', 'Randolph-Woodruff', '49', '033', '92752', 'S'),
+        subdivisionRow('Woodland Hills CCD', 'Woodland Hills', '49', '049', '93876', 'S'),
+        subdivisionRow('Cottonwood CCD', 'Cottonwood', '49', '035', '90473', 'S'),
+      ],
+    });
     await expect(resolve('Wood UT', 'county subdivision')).rejects.toMatchObject({
-      data: { reason: 'ambiguous_name' },
+      data: {
+        reason: 'ambiguous_name',
+        candidates: [
+          expect.objectContaining({ name: 'Randolph-Woodruff CCD' }),
+          expect.objectContaining({ name: 'Woodland Hills CCD' }),
+        ],
+      },
     });
     expect(whereClauses()).toEqual([subdivisionClause('WOOD', '49')]);
   });
@@ -6596,6 +7758,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     });
 
   type Failure =
+    | '400'
     | '403'
     | '404'
     | '429'
@@ -6605,9 +7768,11 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     | 'network error'
     | 'timeout'
     | 'an HTML page'
-    | 'a body that is not JSON';
+    | 'a body that is not JSON'
+    | 'an ArcGIS error';
   const fail = (failure: Failure, init?: RequestInit): Promise<Response> => {
     switch (failure) {
+      case '400':
       case '403':
       case '404':
       case '429':
@@ -6639,19 +7804,28 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
             headers: { 'content-type': 'text/plain' },
           }),
         );
+      // ArcGIS answers a query it cannot run with a 200 carrying an error in place of features.
+      case 'an ArcGIS error':
+        return Promise.resolve(
+          Response.json({ error: { code: 400, message: 'Unable to complete operation.' } }),
+        );
     }
   };
 
-  /** Fail every request to `host`; answer the rest from the suite's routes. */
-  const failHost = (host: string, failure: Failure) => {
+  /** Fail every request `matches` selects; answer the rest from the suite's routes. */
+  const failWhere = (matches: (url: string) => boolean, failure: Failure) => {
     const fetchStub = vi.mocked(globalThis.fetch);
     const answer = fetchStub.getMockImplementation();
     fetchStub.mockImplementation((url, init) => {
-      if (new URL(String(url)).hostname !== host) return answer!(url, init);
+      if (!matches(String(url))) return answer!(url, init);
       requestedUrls.push(String(url));
       return fail(failure, init);
     });
   };
+
+  /** Fail every request to `host`; answer the rest from the suite's routes. */
+  const failHost = (host: string, failure: Failure) =>
+    failWhere((url) => new URL(url).hostname === host, failure);
 
   /** How many times each distinct URL at `host` was requested — a place name asks two layers. */
   const attemptsAt = (host: string) => {
@@ -6899,6 +8073,433 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       expect(result.structuredContent.notice).toMatch(/^Tract 007101 is a 2020 census tract/);
       expect(result.content.map((c) => c.text ?? '').join('\n')).not.toContain('TIGERweb');
     });
+  });
+
+  /**
+   * #153: rows that hold the name only inside a word ("Kalb" in "DeKalb city") answer only after the
+   * respellings find no row the name starts a word of, so every request those respellings add fails
+   * into the answer the rows give — never into an error the name as typed did not meet.
+   */
+  describe('the respellings tried past rows that hold the name inside a word', () => {
+    const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+    const COUNTIES = 'State_County/MapServer/1';
+    const ECON_INCORPORATED = 'Econ/EconPlaces/MapServer/2';
+    const DEKALB = {
+      name: 'DeKalb city',
+      geographyType: 'place',
+      stateFips: '17',
+      placeFips: '19161',
+      fipsSummary: '19161',
+    };
+    /** The WHERE body of the wildcard respelling "Kalb" is retried in. */
+    const RESPELLING = '%K_LB%';
+
+    beforeEach(() => {
+      table(INCORPORATED, { NAME: 'DeKalb city', BASENAME: 'DeKalb', STATE: '17', PLACE: '19161' });
+      table(COUNTIES, { NAME: 'DeKalb County', BASENAME: 'DeKalb', STATE: '17', COUNTY: '037' });
+    });
+
+    const isRespelling = (url: string, respelling: string) =>
+      (new URL(url).searchParams.get('where') ?? '').includes(respelling);
+
+    /** Fail every request of the respelling with `failure`; answer every other from the tables. */
+    const failRespelling = (failure: Failure, respelling = RESPELLING) =>
+      failWhere((url) => isRespelling(url, respelling), failure);
+    const respellingRequests = (respelling = RESPELLING) =>
+      requestedUrls.filter((url) => isRespelling(url, respelling)).length;
+
+    it.each([
+      '400',
+      '403',
+      '404',
+      '429',
+      '500',
+      '503',
+      '504',
+      'network error',
+      'timeout',
+      'an HTML page',
+      'a body that is not JSON',
+      'an ArcGIS error',
+    ] as const)('answers with those rows when the respelling meets a %s', async (failure) => {
+      failRespelling(failure);
+
+      const outcome = await settle(resolve('Kalb, IL'));
+
+      expect(outcome).toEqual({ value: DEKALB });
+      expect(respellingRequests()).toBeGreaterThan(0);
+    });
+
+    it('answers with those rows when the budget is spent before the respelling starts', async () => {
+      const fetchStub = vi.mocked(globalThis.fetch);
+      const answer = fetchStub.getMockImplementation();
+      fetchStub.mockImplementation((url, init) => {
+        // The name as typed is answered at the county level just as the budget runs out.
+        if (String(url).includes(COUNTIES)) vi.setSystemTime(Date.now() + 50_000);
+        return answer!(url, init);
+      });
+
+      const outcome = await settle(resolve('Kalb, IL'));
+
+      expect(outcome).toEqual({ value: DEKALB });
+      expect(respellingRequests()).toBe(0);
+    });
+
+    it('answers with those rows when the budget runs out partway through the respelling', async () => {
+      /**
+       * Each lookup of the name as typed answers on its second attempt, about 11 s, so the
+       * respelling starts near 22 s and is still retrying a hung TIGERweb when the budget ends.
+       */
+      const fetchStub = vi.mocked(globalThis.fetch);
+      const answer = fetchStub.getMockImplementation();
+      const attempts = new Map<string, number>();
+      fetchStub.mockImplementation((url, init) => {
+        const attempt = (attempts.get(String(url)) ?? 0) + 1;
+        attempts.set(String(url), attempt);
+        if (!isRespelling(String(url), RESPELLING) && attempt > 1) return answer!(url, init);
+        requestedUrls.push(String(url));
+        return hang(init);
+      });
+      const startedAt = Date.now();
+      let settledAt = Number.NaN;
+
+      const outcome = await settle(
+        resolve('Kalb, IL').finally(() => {
+          settledAt = Date.now();
+        }),
+      );
+
+      expect(outcome).toEqual({ value: DEKALB });
+      expect(respellingRequests()).toBeGreaterThan(0);
+      expect(settledAt - startedAt).toBeLessThanOrEqual(50_000);
+      expect(settledAt - startedAt).toBeGreaterThan(40_000);
+    });
+
+    it('keeps a cancellation during the respelling a cancellation', async () => {
+      const controller = new AbortController();
+      const fetchStub = vi.mocked(globalThis.fetch);
+      const answer = fetchStub.getMockImplementation();
+      fetchStub.mockImplementation((url, init) => {
+        if (!isRespelling(String(url), RESPELLING)) return answer!(url, init);
+        requestedUrls.push(String(url));
+        controller.abort();
+        return hang(init);
+      });
+
+      const outcome = await settle(
+        getGeographyService().resolveGeography(
+          { name: 'Kalb, IL' },
+          createMockContext({ signal: controller.signal }),
+        ),
+      );
+
+      expect(outcome).toMatchObject({ error: { code: JsonRpcErrorCode.RequestCancelled } });
+      expect(respellingRequests()).toBeGreaterThan(0);
+    });
+
+    it('keeps an ambiguous_name list of those rows when the respelling fails', async () => {
+      table(
+        INCORPORATED,
+        { NAME: "Morgan's Point city", BASENAME: "Morgan's Point", STATE: '48', PLACE: '49488' },
+        { NAME: 'Wills Point city', BASENAME: 'Wills Point', STATE: '48', PLACE: '79072' },
+      );
+      failRespelling('503', 'SOUTH POINT');
+
+      const outcome = await settle(resolve('S Point, TX'));
+
+      expect(outcome).toMatchObject({
+        error: {
+          data: {
+            reason: 'ambiguous_name',
+            candidates: [
+              expect.objectContaining({ name: "Morgan's Point city" }),
+              expect.objectContaining({ name: 'Wills Point city' }),
+            ],
+          },
+        },
+      });
+      expect(respellingRequests('SOUTH POINT')).toBeGreaterThan(0);
+    });
+
+    describe('at the economic place level, whose answer takes a county test', () => {
+      const BOUNDARY = 'tigerWMS_ACS2022/MapServer/24';
+      const COUNTIES_2022 = 'tigerWMS_ACS2022/MapServer/78';
+      const polygon = {
+        spatialReference: { wkid: 102100 },
+        features: [
+          {
+            attributes: { PLACE: '19161' },
+            geometry: {
+              rings: [
+                [
+                  [0, 0],
+                  [0, 1],
+                  [1, 0],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+        ],
+      };
+
+      beforeEach(() => {
+        table(ECON_INCORPORATED, {
+          NAME: 'DeKalb city',
+          BASENAME: 'DeKalb',
+          STATE: '17',
+          PLACE: '19161',
+        });
+      });
+
+      /**
+       * Answer the 2022 boundary and county intersection as `county` says, hang every request of
+       * the respelling, and answer the rest from the tables on their second attempt.
+       */
+      const stub = (county: () => Promise<Response>) => {
+        const fetchStub = vi.mocked(globalThis.fetch);
+        const answer = fetchStub.getMockImplementation();
+        const attempts = new Map<string, number>();
+        fetchStub.mockImplementation((url, init) => {
+          const href = String(url);
+          if (href.includes(BOUNDARY)) {
+            requestedUrls.push(href);
+            return Promise.resolve(Response.json(polygon));
+          }
+          if (href.includes(COUNTIES_2022)) {
+            requestedUrls.push(href);
+            return county();
+          }
+          const attempt = (attempts.get(href) ?? 0) + 1;
+          attempts.set(href, attempt);
+          if (!isRespelling(href, RESPELLING) && attempt > 1) return answer!(url, init);
+          requestedUrls.push(href);
+          return hang(init);
+        });
+      };
+
+      it('tests the county before the respelling, so the budget running out leaves the answer', async () => {
+        stub(() =>
+          Promise.resolve(Response.json({ features: [{ attributes: { COUNTY: '037' } }] })),
+        );
+
+        const outcome = await settle(resolve('Kalb, IL', 'economic place'));
+
+        expect(outcome).toEqual({
+          value: {
+            name: 'DeKalb city',
+            geographyType: 'economic place',
+            stateFips: '17',
+            placeFips: '19161',
+            fipsSummary: '03719161',
+          },
+        });
+        const firstRespelling = requestedUrls.findIndex((url) => isRespelling(url, RESPELLING));
+        const countyTest = requestedUrls.findIndex((url) => url.includes(COUNTIES_2022));
+        expect(firstRespelling).toBeGreaterThan(countyTest);
+        expect(countyTest).toBeGreaterThan(-1);
+      });
+
+      it('fails as the name as typed would have when its own county test fails', async () => {
+        stub(() => Promise.resolve(new Response('<html>Upstream failure</html>', { status: 503 })));
+
+        const outcome = await settle(resolve('Kalb, IL', 'economic place'));
+
+        expect(outcome).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message: 'TIGERweb answered HTTP 503 on all 4 attempts.',
+            data: { reason: 'resolution_unavailable', status: 503 },
+          },
+        });
+        expect(respellingRequests()).toBeGreaterThan(0);
+      });
+    });
+  });
+
+  /**
+   * #152: a state read only from an AP abbreviation's period, with no comma, gives way to the name
+   * read whole when its lookup ends in no row the name starts a word of — so every request that
+   * reading adds fails into the outcome the state gave, never into an error the state's lookup did
+   * not meet.
+   */
+  describe('the whole-name reading tried after a state read only from a period', () => {
+    const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+    const SUBDIVISIONS = 'Places_CouSub_ConCity_SubMCD/MapServer/1';
+
+    beforeEach(() => {
+      table(
+        CDPS,
+        { NAME: 'Lee Mont CDP', BASENAME: 'Lee Mont', STATE: '51', PLACE: '44952' },
+        { NAME: 'Arlee CDP', BASENAME: 'Arlee', STATE: '30', PLACE: '02575' },
+        { NAME: 'Sand Coulee CDP', BASENAME: 'Sand Coulee', STATE: '30', PLACE: '65425' },
+      );
+      table(SUBDIVISIONS, {
+        NAME: 'Maybell-Powder Wash CCD',
+        BASENAME: 'Maybell-Powder Wash',
+        STATE: '08',
+        COUNTY: '081',
+        COUSUB: '92432',
+        FUNCSTAT: 'S',
+      });
+    });
+
+    /** Each name, its level, and the outcome the state it names gives on its own. */
+    const STATE_OUTCOMES = [
+      [
+        'Lee Mont.',
+        undefined,
+        {
+          error: {
+            data: {
+              reason: 'ambiguous_name',
+              candidates: [
+                expect.objectContaining({ name: 'Arlee CDP' }),
+                expect.objectContaining({ name: 'Sand Coulee CDP' }),
+              ],
+            },
+          },
+        },
+      ],
+      [
+        'Maybell-Powder Wash.',
+        'county subdivision',
+        {
+          error: {
+            message: 'No county subdivision named "Maybell-Powder" exists in WA.',
+            data: { reason: 'no_match' },
+          },
+        },
+      ],
+    ] as const;
+
+    /** A request of the whole-name reading — the only lookups that carry no state. */
+    const isWholeName = (url: string) => {
+      const where = new URL(url).searchParams.get('where');
+      return where !== null && !where.includes('STATE=');
+    };
+    const wholeNameRequests = () => requestedUrls.filter(isWholeName).length;
+
+    const failWholeName = (failure: Failure) => failWhere(isWholeName, failure);
+
+    const failures = ['404', '429', '503', 'timeout', 'a body that is not JSON'] as const;
+
+    it.each(
+      STATE_OUTCOMES.flatMap(([name, type, outcome]) =>
+        failures.map((failure) => [name, failure, type, outcome] as const),
+      ),
+    )(
+      'keeps the outcome the state gives %j when the whole name fails with %s',
+      async (name, failure, type, outcome) => {
+        failWholeName(failure);
+
+        expect(await settle(resolve(name, type))).toMatchObject(outcome);
+        expect(wholeNameRequests()).toBeGreaterThan(0);
+      },
+    );
+
+    it.each(STATE_OUTCOMES)(
+      'settles %j inside the call budget when every request of the whole name hangs',
+      async (name, type, outcome) => {
+        failWholeName('timeout');
+        const startedAt = Date.now();
+        let settledAt = Number.NaN;
+
+        const result = await settle(
+          resolve(name, type).finally(() => {
+            settledAt = Date.now();
+          }),
+        );
+
+        expect(result).toMatchObject(outcome);
+        expect(settledAt - startedAt).toBeLessThanOrEqual(50_000);
+        expect(settledAt - startedAt).toBeGreaterThan(40_000);
+      },
+    );
+
+    it.each(STATE_OUTCOMES)(
+      'keeps the outcome the state gives %j when the budget is spent before the whole name is read',
+      async (name, type, outcome) => {
+        // A first run counts the state's requests, which all come before the whole name's.
+        await settle(resolve(name, type));
+        const stateRequests = requestedUrls.filter((url) => !isWholeName(url)).length;
+        expect(wholeNameRequests()).toBeGreaterThan(0);
+        requestedUrls = [];
+
+        const fetchStub = vi.mocked(globalThis.fetch);
+        const answer = fetchStub.getMockImplementation();
+        let calls = 0;
+        fetchStub.mockImplementation((url, init) => {
+          // The state's last request is answered just as the budget runs out.
+          calls += 1;
+          if (calls === stateRequests) vi.setSystemTime(Date.now() + 50_000);
+          return answer!(url, init);
+        });
+
+        expect(await settle(resolve(name, type))).toMatchObject(outcome);
+        expect(requestedUrls).toHaveLength(stateRequests);
+        expect(wholeNameRequests()).toBe(0);
+      },
+    );
+
+    /**
+     * The state's lookup is the reading the period adds: the name read whole is the reading made
+     * before AP abbreviations were, so a state's lookup that fails gives way to it rather than
+     * failing a name the whole reading answers.
+     */
+    const isStateScoped = (url: string) =>
+      new URL(url).searchParams.get('where')?.includes('STATE=') ?? false;
+
+    it.each([
+      ['Lee Mont.', undefined, { geographyType: 'place', stateFips: '51', placeFips: '44952' }],
+      [
+        'Maybell-Powder Wash.',
+        'county subdivision',
+        { geographyType: 'county subdivision', stateFips: '08', countySubdivisionFips: '92432' },
+      ],
+    ] as const)(
+      'answers %j with the name read whole when the state lookup fails',
+      async (name, type, answer) => {
+        failWhere(isStateScoped, '503');
+
+        expect(await settle(resolve(name, type))).toMatchObject({ value: answer });
+        expect(wholeNameRequests()).toBeGreaterThan(0);
+      },
+    );
+
+    it('keeps the state lookup failure when the name read whole finds nothing', async () => {
+      failWhere(isStateScoped, '503');
+
+      expect(await settle(resolve('Nowhere Wash.'))).toMatchObject({
+        error: { data: { reason: 'resolution_unavailable', status: 503 } },
+      });
+      expect(wholeNameRequests()).toBeGreaterThan(0);
+    });
+
+    it.each(STATE_OUTCOMES)(
+      'keeps a cancellation during the whole-name reading of %j a cancellation',
+      async (name, type) => {
+        const controller = new AbortController();
+        const fetchStub = vi.mocked(globalThis.fetch);
+        const answer = fetchStub.getMockImplementation();
+        fetchStub.mockImplementation((url, init) => {
+          if (!isWholeName(String(url))) return answer!(url, init);
+          requestedUrls.push(String(url));
+          controller.abort();
+          return hang(init);
+        });
+
+        const outcome = await settle(
+          getGeographyService().resolveGeography(
+            { name, ...(type && { geographyType: type }) },
+            createMockContext({ signal: controller.signal }),
+          ),
+        );
+
+        expect(outcome).toMatchObject({ error: { code: JsonRpcErrorCode.RequestCancelled } });
+        expect(wholeNameRequests()).toBeGreaterThan(0);
+      },
+    );
   });
 
   it('names the upstream status as a field, never the upstream body', async () => {

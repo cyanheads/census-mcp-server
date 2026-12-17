@@ -315,6 +315,16 @@ describe('censusResolveGeography', () => {
     }
   });
 
+  /** #151: an ʻokina or apostrophe a caller types for the other, or leaves out. */
+  it('describes the ʻokina and apostrophe name reads typed either way or left out', () => {
+    const name = censusResolveGeography.input.shape.name.description ?? '';
+
+    expect(name).toContain(
+      'an ʻokina or apostrophe typed for the other or left out ("Hawaii County, HI", "Kapaʻa, HI", "Prince Georges County, MD", "Hilo, Hawaiʻi")',
+    );
+    expect(name).not.toContain('an apostrophe for an ʻokina');
+  });
+
   /**
    * #144: the service reads the name the way TIGERweb writes names, so it is the one that can tell
    * a name with no letter or digit left — the blank-name tests run over the real service, in
@@ -351,6 +361,18 @@ describe('censusResolveGeography', () => {
     );
     expect(noMatch?.recovery).toContain(
       'census_query_data at its geography_level with geography_fips "*" lists the names and codes, paged with limit and offset',
+    );
+  });
+
+  /** #152: how the real service reads each form is in tests/services/geography/geography-service.test.ts. */
+  it('names every form a state reads in after the place name', () => {
+    const name = censusResolveGeography.input.shape.name.description ?? '';
+
+    expect(name).toContain(
+      'Include the state after a comma — its postal code, AP abbreviation ("Wash.", "W.Va."), or full name',
+    );
+    expect(name).toContain(
+      'an AP abbreviation also reads without the comma when it keeps its period ("Seattle Wash.")',
     );
   });
 

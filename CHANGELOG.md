@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.1](changelog/0.9.x/0.9.1.md) — 2026-12-17
+
+census_resolve_geography matches a name where it starts a word, reads AP state abbreviations, and resolves Hawaiian names with or without the ʻokina; ACS symbol cells read as their sentinels; list_predicate_values query and list_datasets filter match singular, plural, and possessive forms.
+
 ## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-16 · ⚠️ Breaking
 
 census_compare_geographies ranks on a share of two variables with its margin of error, code columns such as STATE and AGE return as strings with their leading zeros, open-ended ACS medians are flagged without their margin, and pep/charv 2025 joins the catalog as the default vintage.

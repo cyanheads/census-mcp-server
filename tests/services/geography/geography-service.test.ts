@@ -8319,9 +8319,9 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
 
   /**
    * #152: a state read only from an AP abbreviation's period, with no comma, gives way to the name
-   * read whole when its lookup ends in no row the name starts a word of — so every request that
-   * reading adds fails into the outcome the state gave, never into an error the state's lookup did
-   * not meet.
+   * read whole when its lookup ends in no row the name starts a word of. A request of that reading
+   * that fails leaves the call `resolution_unavailable`, as the whole name was the call's only
+   * reading before, never with the rows the state holds the name inside.
    */
   describe('the whole-name reading tried after a state read only from a period', () => {
     const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
@@ -8344,33 +8344,13 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       });
     });
 
-    /** Each name, its level, and the outcome the state it names gives on its own. */
-    const STATE_OUTCOMES = [
-      [
-        'Lee Mont.',
-        undefined,
-        {
-          error: {
-            data: {
-              reason: 'ambiguous_name',
-              candidates: [
-                expect.objectContaining({ name: 'Arlee CDP' }),
-                expect.objectContaining({ name: 'Sand Coulee CDP' }),
-              ],
-            },
-          },
-        },
-      ],
-      [
-        'Maybell-Powder Wash.',
-        'county subdivision',
-        {
-          error: {
-            message: 'No county subdivision named "Maybell-Powder" exists in WA.',
-            data: { reason: 'no_match' },
-          },
-        },
-      ],
+    /**
+     * Each name and its level. The state each one names holds it only inside a word ("Lee Mont.":
+     * Arlee CDP, Sand Coulee CDP) or not at all ("Maybell-Powder Wash."), so the whole name is read.
+     */
+    const MARKED_NAMES = [
+      ['Lee Mont.', undefined],
+      ['Maybell-Powder Wash.', 'county subdivision'],
     ] as const;
 
     /** A request of the whole-name reading — the only lookups that carry no state. */
@@ -8384,23 +8364,30 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
 
     const failures = ['404', '429', '503', 'timeout', 'a body that is not JSON'] as const;
 
+    /**
+     * The state's outcome holds the name only inside a word, or not at all, so it never answers for
+     * a whole-name reading that could not run: the call fails as `resolution_unavailable`, as it did
+     * when the name read whole was its only reading.
+     */
+    const UNAVAILABLE = { error: { data: { reason: 'resolution_unavailable' } } } as const;
+
     it.each(
-      STATE_OUTCOMES.flatMap(([name, type, outcome]) =>
-        failures.map((failure) => [name, failure, type, outcome] as const),
+      MARKED_NAMES.flatMap(([name, type]) =>
+        failures.map((failure) => [name, failure, type] as const),
       ),
     )(
-      'keeps the outcome the state gives %j when the whole name fails with %s',
-      async (name, failure, type, outcome) => {
+      'fails %j as resolution_unavailable when the whole name fails with %s',
+      async (name, failure, type) => {
         failWholeName(failure);
 
-        expect(await settle(resolve(name, type))).toMatchObject(outcome);
+        expect(await settle(resolve(name, type))).toMatchObject(UNAVAILABLE);
         expect(wholeNameRequests()).toBeGreaterThan(0);
       },
     );
 
-    it.each(STATE_OUTCOMES)(
-      'settles %j inside the call budget when every request of the whole name hangs',
-      async (name, type, outcome) => {
+    it.each(MARKED_NAMES)(
+      'fails %j as resolution_unavailable inside the call budget when every request of the whole name hangs',
+      async (name, type) => {
         failWholeName('timeout');
         const startedAt = Date.now();
         let settledAt = Number.NaN;
@@ -8411,15 +8398,15 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
           }),
         );
 
-        expect(result).toMatchObject(outcome);
+        expect(result).toMatchObject(UNAVAILABLE);
         expect(settledAt - startedAt).toBeLessThanOrEqual(50_000);
         expect(settledAt - startedAt).toBeGreaterThan(40_000);
       },
     );
 
-    it.each(STATE_OUTCOMES)(
-      'keeps the outcome the state gives %j when the budget is spent before the whole name is read',
-      async (name, type, outcome) => {
+    it.each(MARKED_NAMES)(
+      'fails %j as resolution_unavailable when the budget is spent before the whole name is read',
+      async (name, type) => {
         // A first run counts the state's requests, which all come before the whole name's.
         await settle(resolve(name, type));
         const stateRequests = requestedUrls.filter((url) => !isWholeName(url)).length;
@@ -8436,7 +8423,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
           return answer!(url, init);
         });
 
-        expect(await settle(resolve(name, type))).toMatchObject(outcome);
+        expect(await settle(resolve(name, type))).toMatchObject(UNAVAILABLE);
         expect(requestedUrls).toHaveLength(stateRequests);
         expect(wholeNameRequests()).toBe(0);
       },
@@ -8476,7 +8463,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       expect(wholeNameRequests()).toBeGreaterThan(0);
     });
 
-    it.each(STATE_OUTCOMES)(
+    it.each(MARKED_NAMES)(
       'keeps a cancellation during the whole-name reading of %j a cancellation',
       async (name, type) => {
         const controller = new AbortController();

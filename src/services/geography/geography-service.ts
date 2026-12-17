@@ -1536,9 +1536,11 @@ export class GeographyService {
    * an `ambiguous_name` among its rows included. The whole name is read once, through the same
    * stages and with no further reading of its own.
    *
-   * When it finds nothing, or one of its requests fails as `resolution_unavailable` — refused,
-   * failing transiently, timing out, or outlasting the call's upstream budget — the state's outcome
-   * stands, its `no_match` hint included. A cancelled call still fails as cancelled.
+   * When it finds nothing, the state's outcome stands, its `no_match` hint included. When one of its
+   * requests fails as `resolution_unavailable` — refused, failing transiently, timing out, or
+   * outlasting the call's upstream budget — that failure stands, as it did when the whole name was
+   * the only reading: the state's outcome holds the name only inside a word or not at all, so it
+   * never answers for a reading that could not run. A cancelled call still fails as cancelled.
    */
   private async resolveUnmarked(
     spelling: string,
@@ -1558,13 +1560,6 @@ export class GeographyService {
       return await this.resolveByName(whole, types, { ...lookup, split });
     } catch (err) {
       if (lookup.ctx.signal.aborted) throw err;
-      if (upstreamUnavailable(err)) {
-        lookup.ctx.log.warning(
-          'TIGERweb did not answer the name read whole; keeping the outcome of the state its AP abbreviation names',
-          { name: lookup.name },
-        );
-        return stateScoped();
-      }
       if (err instanceof McpError && err.data?.reason === 'no_match') return stateScoped();
       throw err;
     }

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.2](changelog/0.9.x/0.9.2.md) — 2026-12-21
+
+ACS median years display without thousands separators, and geography lookups warn when an incomplete search leaves a potentially wrong match.
+
 ## [0.9.1](changelog/0.9.x/0.9.1.md) — 2026-12-17
 
 census_resolve_geography matches a name where it starts a word, reads AP state abbreviations, and resolves Hawaiian names with or without the ʻokina; ACS symbol cells read as their sentinels; list_predicate_values query and list_datasets filter match singular, plural, and possessive forms.

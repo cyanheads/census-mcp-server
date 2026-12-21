@@ -94,22 +94,38 @@ function tractNotice({ tractFips, stateFips, countyFips }: ResolvedGeography): s
   return `${tract} In Connecticut it sits under its planning region, county ${countyFips}, which vintages from 2022 publish; vintages through 2021, the 2020 Census included, publish the same tract code under one of the eight counties from before 2022 (001–015) — census_query_data at the tract level with geography_fips "*", county_fips "*", and parent_fips "09" lists each under its county there.`;
 }
 
+/** A failed spelling check leaves the weaker match in place. */
+const RESPELLING_GUIDANCE = {
+  deadline: 'The lookup ran out of time. Retry with the full name.',
+  transient: 'Retry later or enter the full name.',
+  refused: 'TIGERweb refused the lookup. Use the full name or specify another geography_type.',
+  incomplete:
+    'TIGERweb returned incomplete data. Use the full name or specify another geography_type.',
+  unknown: 'It is unclear whether trying again will help. Use the full name.',
+} satisfies Record<NonNullable<ResolvedGeography['respellingUnavailable']>, string>;
+
 /**
- * Every note a resolved geography carries beyond its fields, in the order they read: the codes a
- * street address's matches disagree on, a borough mapped to its county, the same-named subdivision
- * check, a Connecticut county from before 2022, then the datasets that publish it — an Island Area's
- * few, or else the vintages a tract is published in, whose ACS and 2020 Census claims do not hold in
- * an Island Area.
+ * Every note a resolved geography carries beyond its fields, in the order they read: an incomplete
+ * name lookup, the codes a street address's matches disagree on, a borough mapped to its county,
+ * the same-named subdivision check, a Connecticut county from before 2022, then the datasets that
+ * publish it. The ACS and 2020 Census tract guidance does not apply in an Island Area.
  */
 function noticesFor(resolved: ResolvedGeography): string[] {
   const notices: string[] = [];
+  if (resolved.respellingUnavailable) {
+    notices.push(
+      `This match starts inside a word and may refer to a different place. The TIGERweb search was incomplete, so another spelling may match better. ${RESPELLING_GUIDANCE[resolved.respellingUnavailable]}`,
+    );
+  }
   const unchecked = resolved.nameLookupUnavailable;
   if (unchecked) {
     const { level, retryable } = unchecked;
     notices.push(
-      retryable
-        ? `The ${level} lookup of the name as given could not reach TIGERweb, so this is the Census Geocoder's match of the name read as a street address; retrying checks the name at the ${level} level.`
-        : `TIGERweb refused the ${level} lookup of the name as given, so this is the Census Geocoder's match of the name read as a street address; the name was not checked at the ${level} level.`,
+      retryable === undefined
+        ? `TIGERweb returned no usable feature list for the ${level} lookup. This is the Census Geocoder's match for the street address. It is unclear whether trying again will help.`
+        : retryable
+          ? `The ${level} lookup of the name as given could not reach TIGERweb, so this is the Census Geocoder's match of the name read as a street address; retrying checks the name at the ${level} level.`
+          : `TIGERweb refused the ${level} lookup of the name as given, so this is the Census Geocoder's match of the name read as a street address; the name was not checked at the ${level} level.`,
     );
   }
   if (resolved.addressMatches) notices.push(addressSplitNotice(resolved.addressMatches));
@@ -294,7 +310,7 @@ export const censusResolveGeography = tool('census_resolve_geography', {
       .string()
       .optional()
       .describe(
-        'Present when the result needs context its fields cannot carry: that the lookup of a name starting with a number at the level set could not reach TIGERweb or was refused by it, so the answer is the Census Geocoder\'s match of it as a street address; the matched addresses of a street address the Census Geocoder matched several times in the same state, county, county subdivision, tract, block group, and place, each with its own value of the district, ZCTA, or metro area codes they disagree on, which the result leaves out; a New York City borough ("Brooklyn", "The Bronx", "Queens borough") resolved to the county it is coextensive with; a county subdivision with its own government named exactly the input — beside a county auto-detected in one of the twelve town-and-township states, or a census-designated place resolved at geography_type "place" there — named with its county and code, or a statement that the check could not run; a Connecticut county from before 2022, which vintages through 2021 publish in place of the planning regions; a geography in an Island Area (state 60, 66, 69, or 78), naming the few datasets that publish values for it, with no tract note there; or a census tract, which is a 2020 tract that earlier vintages, drawn on earlier tracts, can lack — and in Connecticut sits under its planning region, where vintages through 2021 publish the same code under an earlier county.',
+        'Present when the result needs context its fields cannot carry: a match inside a word when the name search was incomplete, with guidance on what to try next; the lookup of a name starting with a number at the level set could not reach TIGERweb, was refused by it, or received no usable feature list, so the answer is the Census Geocoder\'s match of it as a street address; the matched addresses of a street address the Census Geocoder matched several times in the same state, county, county subdivision, tract, block group, and place, each with its own value of the district, ZCTA, or metro area codes they disagree on, which the result leaves out; a New York City borough ("Brooklyn", "The Bronx", "Queens borough") resolved to the county it is coextensive with; a county subdivision with its own government named exactly the input — beside a county auto-detected in one of the twelve town-and-township states, or a census-designated place resolved at geography_type "place" there — named with its county and code, or a statement that the check could not run; a Connecticut county from before 2022, which vintages through 2021 publish in place of the planning regions; a geography in an Island Area (state 60, 66, 69, or 78), naming the few datasets that publish values for it, with no tract note there; or a census tract, which is a 2020 tract that earlier vintages, drawn on earlier tracts, can lack — and in Connecticut sits under its planning region, where vintages through 2021 publish the same code under an earlier county.',
       ),
   },
   // The notice quotes place names and the "*" a tract listing takes.

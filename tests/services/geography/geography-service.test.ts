@@ -5838,6 +5838,27 @@ describe('GeographyService.resolveGeography — economic places', () => {
     expect(requestedUrls.some((u) => u.includes('tigerWMS_ACS2022'))).toBe(false);
   });
 
+  it('uses the subdivision county even when the place boundary omits its feature list', async () => {
+    route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%EDISON%' AND STATE='34'", {
+      features: [econPlace('Edison township', 'Edison', '34', '20230')],
+    });
+    route(PLACES_2022, "STATE='34' AND PLACE='20230'", {});
+    route(COUSUBS_2022, "STATE='34' AND COUSUB='20230'", {
+      features: [feature({ NAME: 'Edison township', STATE: '34', COUNTY: '023', COUSUB: '20230' })],
+    });
+    await expect(resolve('Edison, NJ', ECON)).resolves.toMatchObject({ fipsSummary: '02320230' });
+  });
+
+  it('reports an incomplete county lookup if the boundary omits its feature list', async () => {
+    route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%GONE%' AND STATE='53'", {
+      features: [econPlace('Gone city', 'Gone', '53', '99990')],
+    });
+    route(PLACES_2022, "STATE='53' AND PLACE='99990'", {});
+    await expect(resolve('Gone, WA', ECON)).rejects.toMatchObject({
+      data: { reason: 'resolution_unavailable' },
+    });
+  });
+
   it('fails as no_match rather than guessing a county when the 2022 boundary is missing', async () => {
     route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%GONE%' AND STATE='53'", {
       features: [econPlace('Gone city', 'Gone', '53', '99990')],
@@ -5890,6 +5911,16 @@ describe('GeographyService.resolveGeography — economic places', () => {
     expect(hintOf(err)).not.toContain('68785');
     expect(requestedUrls.some((u) => u.includes(CDPS_2022))).toBe(true);
     expect(requestedUrls.some((u) => u.includes(COUSUBS_2022))).toBe(false);
+  });
+
+  it('reports a CDP boundary without a feature list as unavailable', async () => {
+    route(ECON_CDP, "UPPER(NAME) LIKE '%SUNNYSLOPE%' AND STATE='53'", {
+      features: [econPlace('Sunnyslope CDP', 'Sunnyslope', '53', '68785')],
+    });
+    route(CDPS_2022, "STATE='53' AND PLACE='68785'", {});
+    await expect(resolve('Sunnyslope, WA', ECON)).rejects.toMatchObject({
+      data: { reason: 'resolution_unavailable' },
+    });
   });
 
   it('lists ambiguous candidates with their place code, never a county it did not look up', async () => {
@@ -6544,6 +6575,17 @@ describe('GeographyService.resolveGeography — county subdivisions', () => {
     expect(whereClauses().at(-1)).toBe(whole);
   });
 
+  it('keeps the whole numbered name when the scoped query omits its feature list', async () => {
+    route(SUBDIVISION_LAYER, subdivisionClause('15025', '49'), {});
+    route(SUBDIVISION_LAYER, subdivisionClause('15025 UT'), {
+      features: [subdivisionRow('15025 UT', '15025', '27', '061', '00097')],
+    });
+    await expect(resolve('15025 UT', 'county subdivision')).resolves.toMatchObject({
+      stateFips: '27',
+      countySubdivisionFips: '00097',
+    });
+  });
+
   it('resolves "Cherry Hill, NJ" to Cherry Hill township, past a CDP that only contains the name', async () => {
     route(CDP_LAYER, likeClause('CHERRY HILL', '34'), {
       features: [placeRow('Cherry Hill Mall CDP', 'Cherry Hill Mall', '34', '12385')],
@@ -7122,6 +7164,16 @@ describe('GeographyService.resolveGeography — county subdivisions', () => {
         fipsSummary: '023',
         namesakes: { kind: 'unavailable' },
       });
+    });
+
+    it('keeps an absent feature list in the namesake check separate from respelling', async () => {
+      route(COUNTY_LAYER, likeClause('PLYMOUTH', '25'), {
+        features: [countyRow('Plymouth', '25', '023')],
+      });
+      route(SUBDIVISION_LAYER, subdivisionClause('PLYMOUTH', '25'), {});
+      const result = await resolve('Plymouth, MA');
+      expect(result).toMatchObject({ fipsSummary: '023', namesakes: { kind: 'unavailable' } });
+      expect(result).not.toHaveProperty('respellingUnavailable');
     });
 
     it('makes the check one attempt — an unreadable answer is not retried', async () => {
@@ -7769,6 +7821,8 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     | 'timeout'
     | 'an HTML page'
     | 'a body that is not JSON'
+    | 'a missing feature list'
+    | 'a malformed feature list'
     | 'an ArcGIS error';
   const fail = (failure: Failure, init?: RequestInit): Promise<Response> => {
     switch (failure) {
@@ -7804,6 +7858,10 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
             headers: { 'content-type': 'text/plain' },
           }),
         );
+      case 'a missing feature list':
+        return Promise.resolve(Response.json({}));
+      case 'a malformed feature list':
+        return Promise.resolve(Response.json({ features: null }));
       // ArcGIS answers a query it cannot run with a 200 carrying an error in place of features.
       case 'an ArcGIS error':
         return Promise.resolve(
@@ -7982,6 +8040,20 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);
     });
 
+    it('leaves retryability unknown when the name lookup has no feature list', async () => {
+      route('', '', ADDRESS_LOCATED);
+      failHost(TIGERWEB_HOST, 'a missing feature list');
+      const result = await runToolContract(censusResolveGeography, {
+        name: ADDRESS,
+        geography_type: 'county',
+      });
+      const notice = readNotice(result);
+      expect(result.structuredContent).toMatchObject({ notice, tract_fips: '007101' });
+      expect(notice).toContain('feature list');
+      expect(notice).toContain('street address');
+      expect(notice).not.toMatch(/refused|retrying checks/);
+    });
+
     it('keeps every retry when county_fips leaves no geocoder to fall through to', async () => {
       failHost(TIGERWEB_HOST, '503');
 
@@ -8108,27 +8180,116 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     const respellingRequests = (respelling = RESPELLING) =>
       requestedUrls.filter((url) => isRespelling(url, respelling)).length;
 
-    it.each([
-      '400',
-      '403',
-      '404',
-      '429',
-      '500',
-      '503',
-      '504',
-      'network error',
-      'timeout',
-      'an HTML page',
-      'a body that is not JSON',
-      'an ArcGIS error',
-    ] as const)('answers with those rows when the respelling meets a %s', async (failure) => {
-      failRespelling(failure);
-
-      const outcome = await settle(resolve('Kalb, IL'));
-
-      expect(outcome).toEqual({ value: DEKALB });
+    it('keeps a completed mid-word search free of warnings', async () => {
+      const result = await runToolContract(censusResolveGeography, { name: 'Kalb, IL' });
+      expect(result.structuredContent).toMatchObject({ name: 'DeKalb city', place_fips: '19161' });
+      expect(result.structuredContent).not.toHaveProperty('notice');
       expect(respellingRequests()).toBeGreaterThan(0);
     });
+
+    it('keeps searching after a missing feature list and lets a better spelling win', async () => {
+      table(
+        INCORPORATED,
+        { NAME: 'New Haven city', BASENAME: 'New Haven', STATE: '09', PLACE: '52000' },
+        { NAME: 'West Haven city', BASENAME: 'West Haven', STATE: '09', PLACE: '82800' },
+      );
+      failRespelling('a missing feature list', 'WEST HAVEN');
+      const result = await resolve('W Haven, CT', 'place');
+      expect(respellingRequests('WEST HAVEN')).toBeGreaterThan(0);
+      expect(result.placeFips).toBe('82800');
+      expect(result).not.toHaveProperty('respellingUnavailable');
+    });
+
+    it('reports an incomplete lookup when no spelling found an answer', async () => {
+      failRespelling('a missing feature list', 'MISSINGTOWN');
+      expect(await settle(resolve('Missingtown, IL', 'place'))).toMatchObject({
+        error: { data: { reason: 'resolution_unavailable' } },
+      });
+    });
+
+    it('keeps a winning whole name free of warnings from a failed state respelling', async () => {
+      table(
+        INCORPORATED,
+        { NAME: 'DeKalb city', BASENAME: 'DeKalb', STATE: '30', PLACE: '10000' },
+        { NAME: 'Kalb Mont city', BASENAME: 'Kalb Mont', STATE: '51', PLACE: '20000' },
+      );
+      failRespelling('403');
+      const result = await runToolContract(censusResolveGeography, { name: 'Kalb Mont.' });
+      expect(result.structuredContent).toMatchObject({
+        name: 'Kalb Mont city',
+        place_fips: '20000',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(respellingRequests()).toBeGreaterThan(0);
+    });
+
+    it('warns on both surfaces when the expansion of W Hartford fails', async () => {
+      table('Places_CouSub_ConCity_SubMCD/MapServer/5', {
+        NAME: 'New Hartford Center CDP',
+        BASENAME: 'New Hartford Center',
+        STATE: '09',
+        PLACE: '51420',
+      });
+      failRespelling('503', 'WEST HARTFORD');
+      const outcome = await settle(
+        runToolContract(censusResolveGeography, { name: 'W Hartford, CT' }),
+      );
+      if ('error' in outcome) throw outcome.error;
+      const result = outcome.value;
+      expect(result.structuredContent).toMatchObject({
+        name: 'New Hartford Center CDP',
+        state_fips: '09',
+        place_fips: '51420',
+        notice: expect.stringContaining('inside a word'),
+      });
+      expect(result.structuredContent).toMatchObject({ notice: readNotice(result) });
+      expect(readNotice(result)).toContain('Retry');
+    });
+
+    it('keeps the warning when the whole name finds nothing', async () => {
+      failRespelling('403');
+      expect(await settle(resolve('Kalb Ill.'))).toEqual({
+        value: { ...DEKALB, respellingUnavailable: 'refused' },
+      });
+    });
+
+    it('distinguishes a missing code on the respelled row from a refusal', async () => {
+      table(
+        INCORPORATED,
+        { NAME: 'New Haven city', BASENAME: 'New Haven', STATE: '09', PLACE: '52000' },
+        { NAME: 'West Haven city', BASENAME: 'West Haven', STATE: '09' },
+      );
+      expect(await settle(resolve('W Haven, CT', 'place'))).toMatchObject({
+        value: { placeFips: '52000', respellingUnavailable: 'incomplete' },
+      });
+    });
+
+    it.each([
+      ['400', 'refused'],
+      ['403', 'refused'],
+      ['404', 'refused'],
+      ['429', 'transient'],
+      ['500', 'transient'],
+      ['503', 'transient'],
+      ['504', 'transient'],
+      ['network error', 'transient'],
+      ['timeout', 'transient'],
+      ['an HTML page', 'unknown'],
+      ['a body that is not JSON', 'unknown'],
+      ['a missing feature list', 'unknown'],
+      ['a malformed feature list', 'unknown'],
+      ['an ArcGIS error', 'unknown'],
+    ] as const)(
+      'answers with those rows when the respelling meets %s',
+      async (failure, respellingUnavailable) => {
+        failRespelling(failure);
+
+        const outcome = await settle(resolve('Kalb, IL'));
+
+        expect(outcome).toEqual({ value: { ...DEKALB, respellingUnavailable } });
+        expect(respellingRequests()).toBeGreaterThan(0);
+      },
+    );
 
     it('answers with those rows when the budget is spent before the respelling starts', async () => {
       const fetchStub = vi.mocked(globalThis.fetch);
@@ -8141,7 +8302,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
 
       const outcome = await settle(resolve('Kalb, IL'));
 
-      expect(outcome).toEqual({ value: DEKALB });
+      expect(outcome).toEqual({ value: { ...DEKALB, respellingUnavailable: 'deadline' } });
       expect(respellingRequests()).toBe(0);
     });
 
@@ -8169,7 +8330,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
         }),
       );
 
-      expect(outcome).toEqual({ value: DEKALB });
+      expect(outcome).toEqual({ value: { ...DEKALB, respellingUnavailable: 'deadline' } });
       expect(respellingRequests()).toBeGreaterThan(0);
       expect(settledAt - startedAt).toBeLessThanOrEqual(50_000);
       expect(settledAt - startedAt).toBeGreaterThan(40_000);
@@ -8292,6 +8453,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
             stateFips: '17',
             placeFips: '19161',
             fipsSummary: '03719161',
+            respellingUnavailable: 'deadline',
           },
         });
         const firstRespelling = requestedUrls.findIndex((url) => isRespelling(url, RESPELLING));

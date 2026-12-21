@@ -134,9 +134,9 @@ export interface ResolvedGeography {
    * The explicit level a name starting with a number was to be looked up at by name, when that
    * lookup failed at TIGERweb and the Census Geocoder answered the name as a street address, and
    * whether the failure was transient — a refusal answers a retry the same way, so only a transient
-   * one means retrying checks the name at that level. Absent otherwise.
+   * one means retrying checks the name at that level. An absent feature list leaves it unknown.
    */
-  nameLookupUnavailable?: { level: GeographyType; retryable: boolean };
+  nameLookupUnavailable?: { level: GeographyType; retryable: boolean | undefined };
   /**
    * Governing county subdivisions named exactly the input, checked beside a county answer
    * auto-detected in one of the twelve states where they are governments, or a CDP answer at the
@@ -148,6 +148,8 @@ export interface ResolvedGeography {
    * incorporated place it sits in.
    */
   placeFips?: string;
+  /** A later spelling could not be resolved, leaving a match only inside a word. */
+  respellingUnavailable?: 'deadline' | 'transient' | 'refused' | 'incomplete' | 'unknown';
   /** 5-digit elementary school district a street address sits in, within its state. */
   schoolDistrictElementaryFips?: string;
   /** 5-digit secondary school district a street address sits in, within its state. */

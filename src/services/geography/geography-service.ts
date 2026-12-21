@@ -176,6 +176,14 @@ function budgetLeftMs(ctx: Context, upstream: GeographyUpstream): number {
 const upstreamUnavailable = (error: unknown): error is McpError =>
   error instanceof McpError && error.data?.reason === 'resolution_unavailable';
 
+/** A missing code is nonretryable too. Only a failed HTTP request carries a status. */
+function respellingFailure({ data }: McpError) {
+  if (data?.callDeadlineExceeded) return 'deadline';
+  if (data?.retryable === true) return 'transient';
+  if (data?.retryable === false) return data.status === undefined ? 'incomplete' : 'refused';
+  return 'unknown';
+}
+
 /**
  * The whole statement the Census Geocoder answers with when it refuses a request parameter this
  * server sets — "Invalid vintage in request", "Invalid benchmark in request". Matched whole, since a
@@ -829,6 +837,23 @@ interface SearchTerm {
 /** A TIGERweb row, tagged with the layer it came from. */
 type LayerFeature = TigerwebFeature & { layer: number };
 
+/** Each reading of a name can outlast a missing layer if another spelling resolves it. */
+interface LayerSearch {
+  unavailable?: McpError;
+}
+
+/** A completed query with no matches has an empty features array. */
+function layerFeatures(response: TigerwebResponse, search?: LayerSearch): TigerwebFeature[] {
+  if (Array.isArray(response?.features)) return response.features;
+  const error = serviceUnavailable('TIGERweb returned no feature list for the layer.', {
+    reason: 'resolution_unavailable',
+    recovery: { hint: 'Try the full name or another geography type.' },
+  });
+  if (!search) throw error;
+  search.unavailable = error;
+  return [];
+}
+
 /**
  * The rows one level query narrowed to, before {@link GeographyService.settle} resolves them —
  * one row is the geography, several are `ambiguous_name`.
@@ -867,6 +892,7 @@ interface LevelMatch {
 interface NameLookup {
   countyFips: string | undefined;
   ctx: Context;
+  layerSearch?: LayerSearch;
   /** The name as the caller gave it — for `ambiguous_name` and a row with no `NAME`. */
   name: string;
   /** The level the caller set, when they set one — auto-detection leaves it undefined. */
@@ -1408,8 +1434,7 @@ export class GeographyService {
    * Each attempt, backoff, and body read stops where the budget ends, and a request it runs out on
    * fails the resolution as `resolution_unavailable`; only the advisory namesake check reports
    * itself unavailable instead, a respelling tried past rows that hold the name inside a word
-   * gives way to those rows, and the name read whole gives way to the outcome its state reached,
-   * each keeping the answer already found.
+   * gives way to those rows with a warning. A failed whole-name reading still fails the call.
    */
   async resolveGeography(
     params: { name: string; geographyType?: GeographyType; countyFips?: string },
@@ -1485,31 +1510,34 @@ export class GeographyService {
     unmarked?: UnmarkedReading,
   ): Promise<ResolvedGeography> {
     const { split } = lookup;
+    const layerSearch: LayerSearch = {};
+    const search = { ...lookup, layerSearch };
     // The name as given at every level, then its respellings — a level's respellings are tried in
     // order and its first hit stands for the level — then the whole name as a subdivision's. The
     // first stage with a row the name starts a word of answers.
     const stages: MatchStage[] = [
       () =>
-        this.preferredLevel(types.map((type) => () => this.resolvePrimary(spelling, type, lookup))),
+        this.preferredLevel(types.map((type) => () => this.resolvePrimary(spelling, type, search))),
       () =>
         this.preferredLevel(
           types.map((type) => async () => {
             for (const term of this.retryTerms(split, type)) {
-              const respelled = await this.resolveTerm(type, term, lookup);
+              const respelled = await this.resolveTerm(type, term, search);
               if (respelled) return respelled;
             }
             return null;
           }),
         ),
-      () => this.resolveWholeSubdivision(spelling, lookup),
+      () => this.resolveWholeSubdivision(spelling, search),
     ];
     for (const [at, stage] of stages.entries()) {
       const match = await stage();
       if (!match) continue;
       return match.midWord
-        ? this.outlastMidWord(match, stages.slice(at + 1), types, lookup, unmarked)
+        ? this.outlastMidWord(match, stages.slice(at + 1), types, lookup, layerSearch, unmarked)
         : this.answer(match, types, lookup);
     }
+    if (layerSearch.unavailable) throw layerSearch.unavailable;
     const noMatch = this.noMatch(
       lookup.name,
       spelling,
@@ -1583,6 +1611,7 @@ export class GeographyService {
     later: MatchStage[],
     types: GeographyType[],
     lookup: NameLookup,
+    layerSearch: LayerSearch,
     unmarked?: UnmarkedReading,
   ): Promise<ResolvedGeography> {
     const { ctx } = lookup;
@@ -1600,12 +1629,19 @@ export class GeographyService {
         const match = await stage();
         if (match && !match.midWord) return await this.answer(match, types, lookup);
       }
+      if (layerSearch.unavailable) throw layerSearch.unavailable;
     } catch (err) {
       if (ctx.signal.aborted || !upstreamUnavailable(err)) throw err;
-      ctx.log.warning(
-        'TIGERweb did not answer a respelling of the name; answering with the rows that hold it inside a word',
-        { name: lookup.name },
-      );
+      const fallback = () => {
+        const result = settled();
+        result.respellingUnavailable = respellingFailure(err);
+        ctx.log.warning('A respelling failed, leaving a match only inside a word', {
+          name: lookup.name,
+          failure: result.respellingUnavailable,
+        });
+        return result;
+      };
+      return unmarked ? unmarked(fallback) : fallback();
     }
     return unmarked ? unmarked(settled) : settled();
   }
@@ -1700,9 +1736,15 @@ export class GeographyService {
       return this.resolveAddress(name, ctx);
     }
 
-    const byName = async (scope: NameLookup) =>
-      (await this.resolvePrimary(spelling, requestedType, scope)) ??
-      this.resolveWholeSubdivision(spelling, scope);
+    const layerSearch: LayerSearch = {};
+    const byName = async (scope: NameLookup) => {
+      const search = { ...scope, layerSearch };
+      const match =
+        (await this.resolvePrimary(spelling, requestedType, search)) ??
+        (await this.resolveWholeSubdivision(spelling, search));
+      if (!match && layerSearch.unavailable) throw layerSearch.unavailable;
+      return match;
+    };
 
     if (countyFips) {
       const match = await byName(lookup);
@@ -1727,10 +1769,11 @@ export class GeographyService {
     try {
       const address = await this.resolveAddress(name, ctx);
       if (unchecked) {
-        // Only a refusal sets retryable false; every other failure here is transient.
+        // A missing feature list says nothing about whether a retry can complete this lookup.
         address.nameLookupUnavailable = {
           level: requestedType,
-          retryable: unchecked.data?.retryable !== false,
+          retryable:
+            unchecked === layerSearch.unavailable ? undefined : unchecked.data?.retryable !== false,
         };
       }
       return address;
@@ -2119,6 +2162,7 @@ export class GeographyService {
   private async findMatches(opts: {
     ctx: Context;
     geographyType: GeographyType;
+    layerSearch?: LayerSearch;
     /**
      * The uppercased `LIKE` bodies the WHERE clause matched `NAME` by, which a row is read against
      * for where the term starts a word. Absent on a lookup by code, whose rows that reading never
@@ -2146,14 +2190,14 @@ export class GeographyService {
 
     const perLayer = await Promise.all(
       spec.layers.map(async (layer) => {
-        const { features = [] } = await this.queryLayer(
+        const response = await this.queryLayer(
           `${spec.service}/MapServer/${layer}`,
           whereClause,
           spec.outFields,
           ctx,
           { ...(singleAttempt && { singleAttempt }) },
         );
-        return features.map((f) => ({ ...f, layer }));
+        return layerFeatures(response, opts.layerSearch).map((f) => ({ ...f, layer }));
       }),
     );
     const fetched = perLayer.flat();
@@ -2290,7 +2334,8 @@ export class GeographyService {
       ctx,
       { returnGeometry: true },
     );
-    const geometry = boundary.features?.[0]?.geometry;
+    const layerSearch: LayerSearch = {};
+    const geometry = layerFeatures(boundary, layerSearch)[0]?.geometry;
 
     if (geometry) {
       const url = `${TIGERWEB_SERVICES}/${service}/MapServer/${counties}/query`;
@@ -2310,7 +2355,7 @@ export class GeographyService {
           f: 'json',
         }),
       });
-      const codes = (within.features ?? []).flatMap((f) => {
+      const codes = layerFeatures(within).flatMap((f) => {
         const code = this.levelCode(f.attributes, 'COUNTY', 3);
         return code ? [code] : [];
       });
@@ -2328,15 +2373,20 @@ export class GeographyService {
       return codes.length === 1 ? codes[0] : '000';
     }
 
-    if (cdp) return;
+    if (cdp) {
+      if (layerSearch.unavailable) throw layerSearch.unavailable;
+      return;
+    }
     const subdivision = await this.queryLayer(
       `${service}/MapServer/${countySubdivisions}`,
       `STATE='${stateFips}' AND COUSUB='${placeFips}'`,
       'COUNTY',
       ctx,
     );
-    const attrs = subdivision.features?.[0]?.attributes;
-    return attrs && this.levelCode(attrs, 'COUNTY', 3);
+    const attrs = layerFeatures(subdivision)[0]?.attributes;
+    const county = attrs && this.levelCode(attrs, 'COUNTY', 3);
+    if (!county && layerSearch.unavailable) throw layerSearch.unavailable;
+    return county;
   }
 
   /**
@@ -2389,7 +2439,7 @@ export class GeographyService {
       singleAttempt,
     );
 
-    if (data.error) {
+    if (data?.error) {
       throw serviceUnavailable(`TIGERweb error: ${data.error.message}`, {
         reason: 'resolution_unavailable',
       });

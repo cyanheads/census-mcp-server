@@ -936,6 +936,42 @@ describe('censusResolveGeography', () => {
     expect(result.structuredContent).not.toHaveProperty('namesakes');
   });
 
+  it.each([
+    ['transient', 'Retry later'],
+    ['deadline', 'ran out of time. Retry'],
+    ['refused', 'refused'],
+    ['incomplete', 'incomplete'],
+    ['unknown', 'unclear whether trying again will help'],
+  ])(
+    'preserves the namesake notice when a respelling fails (%s)',
+    async (respellingUnavailable, guidance) => {
+      mockResolveGeography.mockResolvedValue({
+        name: 'New Hartford Center CDP',
+        geographyType: 'place',
+        stateFips: '09',
+        placeFips: '51420',
+        fipsSummary: '51420',
+        respellingUnavailable,
+        namesakes: { kind: 'unavailable' },
+      });
+      const result = await runToolContract(censusResolveGeography, {
+        name: 'W Hartford, CT',
+        geography_type: 'place',
+      });
+      const notice = readNotice(result);
+      expect(result.structuredContent).toMatchObject({ notice, place_fips: '51420' });
+      expect(notice).toContain('inside a word');
+      expect(notice).toContain('different place');
+      expect(notice).toContain('another spelling');
+      expect(notice).toContain(guidance);
+      expect(notice).toContain('Whether a county subdivision');
+      if (respellingUnavailable !== 'transient' && respellingUnavailable !== 'deadline') {
+        expect(notice).not.toMatch(/retry/i);
+        expect(notice).toContain('full name');
+      }
+    },
+  );
+
   it('joins every notice a result carries into the one notice field', async () => {
     mockResolveGeography.mockResolvedValue({
       name: 'Kings County',

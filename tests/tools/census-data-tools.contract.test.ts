@@ -11051,7 +11051,7 @@ describe('code columns keep the codes the dataset writes (#141)', () => {
     expect(structured(pl).rows[0]?.variables).toEqual({
       P001001: { estimate: 6724540, suppressed: false },
     });
-    expect(textOf(acs)).toContain('- **B25035_001E:** 1,983');
+    expect(textOf(acs)).toContain('- **B25035_001E:** 1983');
     expect(textOf(pl)).toContain('- **P001001:** 6,724,540');
   });
 
@@ -12304,7 +12304,8 @@ describe('an open-ended ACS median, quartile, or quintile is flagged from its an
     }
     const text = textOf(result);
     expect(text).toMatch(/\*\*B25077_001E:\*\* 1,000,001 \(open-ended/);
-    expect(text).toMatch(/\*\*B25035_001E:\*\* 1,939 \(open-ended/);
+    expect(text).toContain('**B25035_001E:** 1952 ± 3');
+    expect(text).toMatch(/\*\*B25035_001E:\*\* 1939 \(open-ended/);
     expect(text).not.toContain('± 0');
     expect(text).toContain('**B25077_001E:** 412,300 ± 30,120');
   });
@@ -12792,7 +12793,7 @@ describe('an open-ended ACS median, quartile, or quintile is flagged from its an
       expect(variables.B25035_001M?.suppression_reason).toMatch(/open-ended/);
       expect(variables.B25035_001EA).toEqual({ estimate: null, suppressed: false, value: '1939-' });
       const text = textOf(result);
-      expect(text).toMatch(/\*\*B25035_001E:\*\* 1,939 \(open-ended/);
+      expect(text).toMatch(/\*\*B25035_001E:\*\* 1939 \(open-ended/);
       expect(text).toContain('**B25035_001EA:** 1939-');
     });
 
@@ -12826,6 +12827,7 @@ describe('an open-ended ACS median, quartile, or quintile is flagged from its an
         open_ended: true,
       });
       expect(variables.B25039_001M?.suppression_reason).toMatch(/open-ended/);
+      expect(textOf(result)).toContain('**B25039_001E:** 2005 (open-ended');
       expect(textOf(result)).not.toContain('± 1');
     });
 
@@ -13003,7 +13005,8 @@ describe('an open-ended ACS median, quartile, or quintile is flagged from its an
       expect(rows[4]?.variables.B25035_001E?.suppression_reason).toMatch(
         /^Estimate not computable/,
       );
-      expect(textOf(result).match(/1,939 \(open-ended/g)).toHaveLength(2);
+      expect(textOf(result).match(/1939 \(open-ended/g)).toHaveLength(2);
+      expect(textOf(result)).toContain('**B25035_001E:** 1985');
       expect(structured(result).notice ?? '').not.toContain('not ranked');
     });
   });

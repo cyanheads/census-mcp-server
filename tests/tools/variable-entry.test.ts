@@ -93,6 +93,29 @@ describe('renderVariable gives content[] every digit structuredContent carries',
     expect(valueText(entry)).toBe(expected);
   });
 
+  it.each(['B25034_002E', 'B25038_003E', 'B25035_001M', 'B25037_003M', 'B25039_002M'])(
+    'groups a count or margin even when its value looks like a year (%s)',
+    (code) => {
+      expect(renderVariable(code, { estimate: 1945, suppressed: false })).toBe(
+        `- **${code}:** 1,945`,
+      );
+    },
+  );
+
+  it.each([
+    'B25035_001E',
+    'B25037_001E',
+    'B25037_002E',
+    'B25037_003E',
+    'B25039_001E',
+    'B25039_002E',
+    'B25039_003E',
+  ])('leaves the median year ungrouped while grouping its margin (%s)', (code) => {
+    expect(renderVariable(code, { estimate: 1945, moe: 1234, suppressed: false })).toBe(
+      `- **${code}:** 1945 ± 1,234`,
+    );
+  });
+
   it('a number with no estimate still reads N/A', () => {
     expect(valueText({ estimate: null, suppressed: false })).toBe('N/A');
   });

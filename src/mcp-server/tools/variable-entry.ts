@@ -81,6 +81,17 @@ function formatNumber(value: number): string {
   return fraction === undefined ? grouped : `${grouped}.${fraction}`;
 }
 
+/** ACS medians measured in calendar years. Nearby B25034 and B25038 count units by year. */
+const MEDIAN_YEAR_ESTIMATES = new Set([
+  'B25035_001E',
+  'B25037_001E',
+  'B25037_002E',
+  'B25037_003E',
+  'B25039_001E',
+  'B25039_002E',
+  'B25039_003E',
+]);
+
 /**
  * Render one entry as the markdown line `format()` emits: the value — or why there is none — with
  * its margin, open-ended marker, and flag.
@@ -94,12 +105,13 @@ export function renderVariable(code: string, entry: VariableEntry): string {
   } else if (entry.value !== undefined) {
     text = entry.value;
   } else {
+    const formatEstimate = MEDIAN_YEAR_ESTIMATES.has(code) ? String : formatNumber;
     const moe = entry.moe != null ? ` ± ${formatNumber(entry.moe)}` : '';
     const openEnded = entry.open_ended
       ? ' (open-ended: it falls in the lowest or highest interval of its distribution, so this figure stands for that interval rather than an exact value)'
       : '';
     const flag = entry.flag ? ` [flag ${entry.flag.code}: ${entry.flag.meaning}]` : '';
-    text = `${entry.estimate === null ? 'N/A' : formatNumber(entry.estimate)}${moe}${openEnded}${flag}`;
+    text = `${entry.estimate === null ? 'N/A' : formatEstimate(entry.estimate)}${moe}${openEnded}${flag}`;
   }
   return `- **${code}:** ${text}`;
 }

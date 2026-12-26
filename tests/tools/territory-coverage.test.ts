@@ -232,4 +232,24 @@ describe('statesNamedBy — the states a geography_fips reading names', () => {
       ),
     ).toEqual([]);
   });
+
+  it('extracts states from cross-state full GEOIDs with omitted or wildcard state (#162)', () => {
+    expect(statesNamedBy('county', readGeoids('county', '39049,60010', scope(), vintage))).toEqual([
+      '39',
+      '60',
+    ]);
+    expect(
+      statesNamedBy('county', readGeoids('county', '60010,66010', scope('*'), vintage)),
+    ).toEqual(['60', '66']);
+    expect(statesNamedBy('county', readGeoids('county', '60010', scope('*'), vintage))).toEqual([
+      '60',
+    ]);
+  });
+
+  it('extracts states from dec/pl 2000 short cross-state tract GEOIDs (#162)', () => {
+    const pl2000 = { dataset: 'dec/pl', year: 2000 };
+    expect(
+      statesNamedBy('tract', readGeoids('tract', '660109501,530330071', scope(), pl2000), pl2000),
+    ).toEqual(['66', '53']);
+  });
 });

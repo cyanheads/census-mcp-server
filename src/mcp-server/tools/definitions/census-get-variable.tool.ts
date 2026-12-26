@@ -41,8 +41,12 @@ export const censusGetVariable = tool('census_get_variable', {
       .optional()
       .describe('Vintage year (default: latest available for the dataset).'),
   }),
-  // The name census_list_datasets returns the code under.
-  inputAliases: { dataset_id: 'dataset' },
+  // Names census_list_datasets and variable outputs return these codes under.
+  inputAliases: {
+    dataset_id: 'dataset',
+    variable_codes: 'variables',
+    variable_code: 'variables',
+  },
   output: z.object({
     variables: z
       .array(

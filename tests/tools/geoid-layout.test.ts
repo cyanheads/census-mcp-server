@@ -10,12 +10,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   describeShortenedTracts,
+  fixedUcgidDisplay,
   GEOID_LEVELS,
   type GeoidScope,
   listedForm,
   listedGeographyFips,
   readGeoids,
   splitGeoid,
+  synthesizeUcgidList,
   type Vintage,
 } from '@/mcp-server/tools/geoid-layout.js';
 
@@ -646,5 +648,89 @@ describe('dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits 
     ).toBe(
       'dec/pl (2000) lists a census tract whose 6-digit code ends in 00 by its first 4 digits, so "007100" was read as "0071" and "012300" was read as "0123".',
     );
+  });
+});
+
+describe('fixedUcgidDisplay & synthesizeUcgidList (#162)', () => {
+  it.each([
+    ['county', '050'],
+    ['county subdivision', '060'],
+    ['block', '100'],
+    ['tract', '140'],
+    ['block group', '150'],
+    ['place', '160'],
+    ['economic place', 'E60'],
+    ['school district (elementary)', '950'],
+    ['school district (secondary)', '960'],
+    ['school district (unified)', '970'],
+    [' County ', '050'],
+  ])('returns fixed 0000-variant summary level %s → %s', (level, display) => {
+    expect(fixedUcgidDisplay(level)).toBe(display);
+  });
+
+  it.each([
+    'congressional district',
+    'state legislative district (upper chamber)',
+    'state legislative district (lower chamber)',
+    'state',
+    'zip code tabulation area',
+  ])('excludes vintage-variant or unmapped level %s', (level) => {
+    expect(fixedUcgidDisplay(level)).toBeUndefined();
+  });
+
+  it('builds a deduplicated comma-separated ucgid list for cross-parent GEOIDs', () => {
+    const reading = readGeoids('county', ' 39049 , , 18097 , 39049 ', NO_SCOPE, ACS);
+    expect(synthesizeUcgidList('county', '050', reading, ACS)).toBe(
+      '0500000US39049,0500000US18097',
+    );
+  });
+
+  it('canonicalizes and deduplicates dec/pl 2000 short and canonical tract/block GEOIDs', () => {
+    const tracts = readGeoids('tract', '530330071,53033007100,41051000100', NO_SCOPE, PL_2000);
+    expect(synthesizeUcgidList('tract', '140', tracts, PL_2000)).toBe(
+      '1400000US53033007100,1400000US41051000100',
+    );
+    const blocks = readGeoids('block', '5303300711000,410510001001000', NO_SCOPE, PL_2000);
+    expect(synthesizeUcgidList('block', '100', blocks, PL_2000)).toBe(
+      '1000000US530330071001000,1000000US410510001001000',
+    );
+  });
+
+  it('rejects mismatched display codes (ecnbasic 2012/2017 place E60), bare/mixed members, and conflicts', () => {
+    expect(
+      synthesizeUcgidList(
+        'place',
+        'E60',
+        readGeoids('place', '5363000,4159000', NO_SCOPE, ACS),
+        ACS,
+      ),
+    ).toBeUndefined();
+    expect(
+      synthesizeUcgidList('county', '050', readGeoids('county', '39049,097', NO_SCOPE, ACS), ACS),
+    ).toBeUndefined();
+    expect(
+      synthesizeUcgidList(
+        'county',
+        '050',
+        readGeoids('county', '033', scope({ state: '*' }), ACS),
+        ACS,
+      ),
+    ).toBeUndefined();
+    expect(
+      synthesizeUcgidList(
+        'tract',
+        '140',
+        readGeoids('tract', '53033000101,41051000101', scope({ state: '53' }), ACS),
+        ACS,
+      ),
+    ).toBeUndefined();
+    expect(
+      synthesizeUcgidList(
+        'congressional district',
+        '500',
+        readGeoids('congressional district', '4101,5301', NO_SCOPE, ACS),
+        ACS,
+      ),
+    ).toBeUndefined();
   });
 });

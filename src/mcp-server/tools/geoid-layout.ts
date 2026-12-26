@@ -102,6 +102,38 @@ const LAYOUTS: ReadonlyMap<string, GeoidLayout> = new Map([
 /** Every level a GEOID is read at, in table order — the list a tool description names. */
 export const GEOID_LEVELS: readonly string[] = [...LAYOUTS.keys()];
 
+/**
+ * The 10 levels in `LAYOUTS` whose Census `ucgid` uses a fixed `0000` variant
+ * (`<display>0000US<geoid>`), mapped to the exact `geoLevelDisplay` from `geography.json` that
+ * confirms it. Matching `geoLevelDisplay` excludes `ecnbasic` 2012/2017 `place`, which publishes
+ * `E60` with an embedded county code (`E600000US<state><county><place>`) rather than `160`.
+ *
+ * The remaining 3 levels in `LAYOUTS` (`congressional district`, `state legislative district (upper
+ * chamber)`, `state legislative district (lower chamber)`) use vintage-specific 4-character
+ * variants (`5001800`, `610U800`, `620L800`, …) not published in `geography.json` or
+ * `variables.json`, so `<display>0000US...` returns HTTP 204 and they stay excluded.
+ */
+const FIXED_UCGID_DISPLAYS: ReadonlyMap<string, string> = new Map([
+  ['county', '050'],
+  ['county subdivision', '060'],
+  ['block', '100'],
+  ['tract', '140'],
+  ['block group', '150'],
+  ['place', '160'],
+  ['economic place', 'E60'],
+  ['school district (elementary)', '950'],
+  ['school district (secondary)', '960'],
+  ['school district (unified)', '970'],
+]);
+
+/**
+ * The fixed `0000`-variant summary-level code for `level` when cross-parent `ucgid` synthesis is
+ * supported, or undefined for levels with vintage-specific variants or no GEOID layout.
+ */
+export function fixedUcgidDisplay(level: string): string | undefined {
+  return FIXED_UCGID_DISPLAYS.get(level.trim().toLowerCase());
+}
+
 /** The GEOID layout of a level, matched the way the Census API matches level names. */
 export function geoidLayout(level: string): GeoidLayout | undefined {
   return LAYOUTS.get(level.trim().toLowerCase());
@@ -340,4 +372,27 @@ export function readGeoids(
     disagreements,
     shortened,
   };
+}
+
+/**
+ * Build a comma-separated `ucgid` list (`<display>0000US<canonicalGeoid>,...`) when `reading`
+ * consists solely of conflict-free full GEOIDs of `level` and `display` matches the level's fixed
+ * `0000`-variant summary level. Returns undefined if `level` has no fixed `0000` variant, `display`
+ * does not match it, or any member is not a conflict-free full GEOID of `level`.
+ */
+export function synthesizeUcgidList(
+  level: string,
+  display: string,
+  reading: GeoidReading,
+  vintage: Vintage,
+): string | undefined {
+  if (fixedUcgidDisplay(level) !== display) return;
+  if (reading.members.length === 0) return;
+  const geoids: string[] = [];
+  for (const member of reading.members) {
+    if (member.conflict) return;
+    if (!splitGeoid(level, member.given, vintage)) return;
+    geoids.push(canonicalGeoid(level, member.given, vintage));
+  }
+  return [...new Set(geoids)].map((geoid) => `${display}0000US${geoid}`).join(',');
 }

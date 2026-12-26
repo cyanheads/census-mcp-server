@@ -1434,13 +1434,13 @@ describe('censusQueryData', () => {
     );
   });
 
-  it('rejects a non-numeric parent at the schema boundary', () => {
+  it('rejects an unrecognized parent or over-width county at the schema boundary', () => {
     expect(
       censusQueryData.input.safeParse({
         variables: ['B19013_001E'],
         geography_level: 'county',
         geography_fips: '051',
-        parent_fips: 'WA',
+        parent_fips: 'XX',
       }).success,
     ).toBe(false);
     expect(
@@ -2705,7 +2705,149 @@ describe('censusQueryData — declared input and contract text', () => {
     const entry = censusQueryData.errors?.find((e) => e.reason === 'upstream_error');
 
     expect(entry?.when).toContain(
-      'A request the Census API refused outright, rather than failing transiently, is marked not retryable, as is a ucgid response whose row echo cannot be read as a collection identifier.',
+      'A request the Census API refused outright, rather than failing transiently, is marked not retryable, as is a ucgid response whose row echo cannot be read as a fully qualified geography identifier.',
     );
+  });
+});
+
+describe('censusQueryData — state postal code and name parent_fips (#164)', () => {
+  const kingCountyRow = {
+    geographyName: 'King County, Washington',
+    geographyFips: '033',
+    geographyGeoid: '53033',
+    variables: { B01003_001E: { estimate: 2_262_713, suppressed: false } },
+  };
+
+  it.each([
+    ['parent_fips', 'WA', '53'],
+    ['parent_fips', 'Washington', '53'],
+    ['parent_fips', ' North Carolina ', '37'],
+    ['parent_fips', 53, '53'],
+    ['parent_fips', 6, '06'],
+    ['state_fips', 'wa', '53'],
+    ['within', 'CM', '69'],
+  ] as const)(
+    'forwards %s=%j as parentFips %s and renders both structuredContent and content',
+    async (field, value, expectedFips) => {
+      mockQueryData.mockResolvedValue([kingCountyRow]);
+
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        geography_fips: '033',
+        [field]: value,
+      } as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(mockCheckGeography).toHaveBeenCalledWith(
+        expect.objectContaining({ parentFips: expectedFips }),
+        expect.anything(),
+      );
+      expect(mockQueryData).toHaveBeenCalledWith(
+        expect.objectContaining({ parentFips: expectedFips }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        totalRows: 1,
+        rows: [{ geography_name: 'King County, Washington', geography_geoid: '53033' }],
+      });
+      expect(textOf(result)).toContain('### King County, Washington');
+    },
+  );
+
+  it('omits parentFips when parent_fips is null or empty string', async () => {
+    for (const value of ['', null]) {
+      mockQueryData.mockResolvedValue([kingCountyRow]);
+      const result = await runToolContract(censusQueryData, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        geography_fips: '53033',
+        parent_fips: value,
+      } as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(mockQueryData).toHaveBeenLastCalledWith(
+        expect.objectContaining({ geographyFips: '033', parentFips: '53' }),
+        expect.anything(),
+      );
+    }
+  });
+
+  it('integrates resolved parent_fips with readGeoids for matching and conflicting GEOIDs', async () => {
+    mockQueryData.mockResolvedValue([kingCountyRow]);
+    const matched = await runToolContract(censusQueryData, {
+      variables: ['B01003_001E'],
+      geography_level: 'county',
+      geography_fips: '53033',
+      parent_fips: 'WA',
+    });
+    expect(matched.isError).toBeFalsy();
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ geographyFips: '033', parentFips: '53' }),
+      expect.anything(),
+    );
+
+    mockQueryData.mockResolvedValue([]);
+    const conflicted = await runToolContract(censusQueryData, {
+      variables: ['B01003_001E'],
+      geography_level: 'county',
+      geography_fips: '41051',
+      parent_fips: 'WA',
+    });
+    expect(conflicted.isError).toBe(true);
+    expect(textOf(conflicted)).toContain('parent_fips "53"');
+  });
+
+  it('triggers territory notice when parent_fips names an Island Area on acs/acs5', async () => {
+    mockQueryData.mockResolvedValue([]);
+
+    const result = await runToolContract(censusQueryData, {
+      variables: ['B01003_001E'],
+      dataset: 'acs/acs5',
+      year: 2023,
+      geography_level: 'county',
+      geography_fips: '*',
+      parent_fips: 'Guam',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ parentFips: '66' }),
+      expect.anything(),
+    );
+    expect(textOf(result)).toContain('Guam');
+  });
+
+  it('triggers Connecticut boundary guidance when parent_fips is Connecticut on a 2021 vintage', async () => {
+    mockQueryData.mockResolvedValue([]);
+
+    const result = await runToolContract(censusQueryData, {
+      variables: ['B01003_001E'],
+      dataset: 'acs/acs5',
+      year: 2021,
+      geography_level: 'county',
+      geography_fips: '110',
+      parent_fips: 'Connecticut',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ parentFips: '09', geographyFips: '110' }),
+      expect.anything(),
+    );
+    expect(textOf(result)).toContain('Connecticut');
+  });
+
+  it('raises ucgid_scope_conflict when parent_fips is a state postal code alongside ucgid', async () => {
+    const result = await runToolContract(censusQueryData, {
+      variables: ['B01003_001E'],
+      ucgid: 'pseudo(310M700US42660$0500000)',
+      parent_fips: 'WA',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(
+      (result.structuredContent as { error?: { data?: { reason?: string } } })?.error?.data?.reason,
+    ).toBe('ucgid_scope_conflict');
   });
 });

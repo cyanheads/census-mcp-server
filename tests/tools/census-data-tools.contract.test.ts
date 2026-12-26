@@ -9830,7 +9830,7 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
       'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen.',
     );
     expect(description).toContain(
-      'The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row.',
+      'Full GEOIDs spanning several states or counties also work in one call (with parents omitted or "*") on ucgid-capable vintages for county, county subdivision, block, tract, block group, place (except ecnbasic 2012/2017), economic place, and school districts; congressional and state legislative districts and vintages without ucgid (such as nonemp 1997–2007) still need one parent per call.',
     );
   });
 
@@ -13008,6 +13008,1046 @@ describe('an open-ended ACS median, quartile, or quintile is flagged from its an
       expect(textOf(result).match(/1939 \(open-ended/g)).toHaveLength(2);
       expect(textOf(result)).toContain('**B25035_001E:** 1985');
       expect(structured(result).notice ?? '').not.toContain('not ranked');
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #162 — Cross-parent full GEOIDs via synthesized ucgid list
+// ---------------------------------------------------------------------------------------------
+
+describe('cross-parent full GEOIDs in census_query_data (#162)', () => {
+  const ucgidAcsVariables = {
+    ucgid: {
+      label: 'Uniform Census Geography Identifier clause',
+      predicateType: 'ucgid',
+      predicateOnly: true,
+      hasGeoCollectionSupport: true,
+    },
+    B01003_001E: {
+      label: 'Estimate!!Total',
+      concept: 'Total Population',
+      predicateType: 'int',
+      group: 'B01003',
+    },
+    B01003_001M: {
+      label: 'Margin of Error!!Total',
+      concept: 'Total Population',
+      predicateType: 'int',
+      group: 'B01003',
+    },
+    GEO_ID: { label: 'Geography', predicateType: 'string' },
+    NAME: { label: 'Geographic Area Name', predicateType: 'string' },
+  };
+
+  const fullGeographies = [
+    { name: 'us', geoLevelDisplay: '010' },
+    { name: 'state', geoLevelDisplay: '040' },
+    {
+      name: 'county',
+      geoLevelDisplay: '050',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'county subdivision',
+      geoLevelDisplay: '060',
+      requires: ['state', 'county'],
+      wildcard: ['county'],
+      optionalWithWCFor: 'county',
+    },
+    {
+      name: 'block',
+      geoLevelDisplay: '100',
+      requires: ['state', 'county', 'tract'],
+      wildcard: ['county', 'tract'],
+      optionalWithWCFor: 'tract',
+    },
+    {
+      name: 'tract',
+      geoLevelDisplay: '140',
+      requires: ['state', 'county'],
+      wildcard: ['county'],
+      optionalWithWCFor: 'county',
+    },
+    {
+      name: 'block group',
+      geoLevelDisplay: '150',
+      requires: ['state', 'county', 'tract'],
+      wildcard: ['county', 'tract'],
+      optionalWithWCFor: 'tract',
+    },
+    {
+      name: 'place',
+      geoLevelDisplay: '160',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'congressional district',
+      geoLevelDisplay: '500',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'state legislative district (upper chamber)',
+      geoLevelDisplay: '610',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'state legislative district (lower chamber)',
+      geoLevelDisplay: '620',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'school district (elementary)',
+      geoLevelDisplay: '950',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'school district (secondary)',
+      geoLevelDisplay: '960',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+    {
+      name: 'school district (unified)',
+      geoLevelDisplay: '970',
+      requires: ['state'],
+      wildcard: ['state'],
+      optionalWithWCFor: 'state',
+    },
+  ];
+
+  const serveUcgidVintage = (
+    dataset: string,
+    year: number,
+    variables: Record<string, unknown>,
+    fips: unknown[],
+    dataHandler: (url: URL) => Body,
+  ) => {
+    routes.push(
+      {
+        match: (u) => u.pathname === `${at(dataset, year)}/variables.json`,
+        respond: () => ({ variables }),
+      },
+      {
+        match: (u) => u.pathname === `${at(dataset, year)}/geography.json`,
+        respond: () => ({ fips }),
+      },
+    );
+    serveData(dataset, year, dataHandler);
+  };
+
+  describe('characterization — same-parent and negative-control routes preserved', () => {
+    beforeEach(() => {
+      serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, (url) => {
+        const forParam = url.searchParams.get('for') ?? '';
+        const inParam = url.searchParams.get('in') ?? '';
+        if (forParam === 'county:049,035' && inParam === 'state:39') {
+          return [
+            ['NAME', 'B01003_001E', 'state', 'county'],
+            ['Franklin County, Ohio', '1321635', '39', '049'],
+            ['Cuyahoga County, Ohio', '1249387', '39', '035'],
+          ];
+        }
+        if (forParam === 'county:049,18097' && inParam === 'state:39') {
+          return [
+            ['NAME', 'B01003_001E', 'state', 'county'],
+            ['Franklin County, Ohio', '1321635', '39', '049'],
+          ];
+        }
+        return new Response(null, { status: 204 });
+      });
+    });
+
+    it('keeps same-state county GEOIDs on for=/in= (no ucgid)', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,39035',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(structured(result).rows.map((r) => r.geography_geoid)).toEqual(['39035', '39049']);
+      const [req] = dataCalls('acs/acs5', 2023);
+      expect(req?.searchParams.get('for')).toBe('county:049,035');
+      expect(req?.searchParams.get('in')).toBe('state:39');
+      expect(req?.searchParams.has('ucgid')).toBe(false);
+    });
+
+    it('preserves bare county under wildcard state refusal (#112)', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '033',
+        parent_fips: '*',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['state'],
+      });
+      expect(dataCalls('acs/acs5', 2023)).toHaveLength(0);
+    });
+
+    it('preserves bare tract under wildcard county refusal (#112)', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'tract',
+        geography_fips: '000101',
+        parent_fips: '53',
+        county_fips: '*',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['county'],
+      });
+      expect(dataCalls('acs/acs5', 2023)).toHaveLength(0);
+    });
+
+    it('preserves concrete parent conflict on counties (39049,18097 + parent_fips "39")', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,18097',
+        parent_fips: '39',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(structured(result).rows.map((r) => r.geography_geoid)).toEqual(['39049']);
+      expect(structured(result).notice).toContain(
+        '"18097" is a GEOID in state 18, not parent_fips "39"',
+      );
+      const [req] = dataCalls('acs/acs5', 2023);
+      expect(req?.searchParams.get('for')).toBe('county:049,18097');
+      expect(req?.searchParams.has('ucgid')).toBe(false);
+    });
+
+    it('preserves concrete parent conflict on cross-state tracts (parent_fips "41")', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'tract',
+        geography_fips: '53033000101,53053060200',
+        parent_fips: '41',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['county'],
+      });
+      expect(dataCalls('acs/acs5', 2023)).toHaveLength(0);
+    });
+
+    it('preserves unacceptedParents refusal when tract_fips is passed on county', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,18097',
+        tract_fips: '007101',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['state'],
+        unacceptedParents: ['tract'],
+      });
+      expect(dataCalls('acs/acs5', 2023)).toHaveLength(0);
+    });
+
+    it('preserves mixed bare + GEOID parent_required refusal', async () => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,097',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['state'],
+      });
+      expect(dataCalls('acs/acs5', 2023)).toHaveLength(0);
+    });
+
+    it.each([
+      ['congressional district', '4101,5301'],
+      ['state legislative district (upper chamber)', '0200B,53001'],
+      ['state legislative district (lower chamber)', '50A-1,53001'],
+    ])('keeps vintage-variant %s on parent_required', async (level, fips) => {
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: level,
+        geography_fips: fips,
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['state'],
+      });
+      expect(dataCalls('acs/acs5', 2023)).toHaveLength(0);
+    });
+
+    it('keeps nonemp 2002 (no ucgid in variables.json) on parent_required', async () => {
+      serveUcgidVintage(
+        'nonemp',
+        2002,
+        {
+          NESTAB: { label: 'Number of nonemployer establishments', predicateType: 'int' },
+          NAICS2002: { label: '2002 NAICS code', predicateType: 'string' },
+          NAICS_TTL: { label: 'Meaning of 2002 NAICS code', predicateType: 'string' },
+        },
+        [
+          {
+            name: 'county',
+            geoLevelDisplay: '050',
+            requires: ['state'],
+            wildcard: ['state'],
+            optionalWithWCFor: 'state',
+          },
+        ],
+        () => new Response(null, { status: 204 }),
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'nonemp',
+        year: 2002,
+        geography_level: 'county',
+        geography_fips: '39049,18097',
+        variables: ['NESTAB'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['state'],
+      });
+      expect(dataCalls('nonemp', 2002)).toHaveLength(0);
+    });
+
+    it('keeps ecnbasic 2017 place (geoLevelDisplay E60, not 160) on parent_required', async () => {
+      serveUcgidVintage(
+        'ecnbasic',
+        2017,
+        {
+          ucgid: { label: 'Uniform Census Geography Identifier clause', predicateOnly: true },
+          ESTAB: { label: 'Number of establishments', predicateType: 'int' },
+        },
+        [
+          {
+            name: 'place',
+            geoLevelDisplay: 'E60',
+            requires: ['state'],
+            wildcard: ['state'],
+            optionalWithWCFor: 'state',
+          },
+        ],
+        () => new Response(null, { status: 204 }),
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'ecnbasic',
+        year: 2017,
+        geography_level: 'place',
+        geography_fips: '5363000,4159000',
+        variables: ['ESTAB'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'parent_required',
+        missingParents: ['state'],
+      });
+      expect(dataCalls('ecnbasic', 2017)).toHaveLength(0);
+    });
+  });
+
+  describe('synthesized ucgid list — core routing, all 10 levels, seam parity, and combinations', () => {
+    it.each([
+      ['omitted parent_fips', {}],
+      ['wildcard parent_fips "*"', { parent_fips: '*' }],
+    ])(
+      'answers cross-state counties 39049,18097 with %s in 1 data call and 0 extra metadata calls',
+      async (_label, extra) => {
+        serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, (url) => {
+          expect(url.href).toContain('&ucgid=0500000US39049,0500000US18097&');
+          expect(url.searchParams.has('for')).toBe(false);
+          expect(url.searchParams.has('in')).toBe(false);
+          return [
+            ['NAME', 'B01003_001E', 'ucgid'],
+            ['Marion County, Indiana', '971822', '0500000US18097'],
+            ['Franklin County, Ohio', '1321635', '0500000US39049'],
+          ];
+        });
+
+        const result = await runToolContract(censusQueryData, {
+          dataset: 'acs/acs5',
+          year: 2023,
+          geography_level: 'county',
+          geography_fips: '39049,18097',
+          variables: ['B01003_001E'],
+          ...extra,
+        });
+
+        expect(result.isError).toBeFalsy();
+        const out = result.structuredContent as Record<string, unknown> & {
+          rows: Array<{
+            geography_name: string;
+            geography_fips: string;
+            geography_geoid: string;
+            variables: Record<string, { estimate: number | null }>;
+          }>;
+          totalCount: number;
+          totalRows: number;
+        };
+        expect(out).not.toHaveProperty('ucgid');
+        expect(out.totalCount).toBe(2);
+        expect(out.totalRows).toBe(2);
+        expect(out.rows).toEqual([
+          {
+            geography_name: 'Marion County, Indiana',
+            geography_fips: '097',
+            geography_geoid: '18097',
+            variables: { B01003_001E: { estimate: 971822, suppressed: false } },
+          },
+          {
+            geography_name: 'Franklin County, Ohio',
+            geography_fips: '049',
+            geography_geoid: '39049',
+            variables: { B01003_001E: { estimate: 1321635, suppressed: false } },
+          },
+        ]);
+        const text = textOf(result);
+        expect(text).toContain('Marion County, Indiana');
+        expect(text).toContain('971,822');
+        expect(text).toContain('Franklin County, Ohio');
+        expect(text).toContain('1,321,635');
+        expect(text).not.toContain('**ucgid:**');
+
+        expect(dataCalls('acs/acs5', 2023)).toHaveLength(1);
+        const metadataCalls = calls.filter((u) => u.pathname.endsWith('.json'));
+        expect(metadataCalls.map((u) => u.pathname).sort()).toEqual([
+          '/data/2023/acs/acs5/geography.json',
+          '/data/2023/acs/acs5/variables.json',
+        ]);
+      },
+    );
+
+    it.each([
+      [
+        'county subdivision',
+        '5303391056,4105190663',
+        {},
+        '0600000US5303391056,0600000US4105190663',
+        [
+          ['Corbett CCD, Multnomah County, Oregon', '4038', '0600000US4105190663'],
+          ['Enumclaw Plateau CCD, King County, Washington', '71962', '0600000US5303391056'],
+        ],
+        [
+          { fips: '90663', geoid: '4105190663' },
+          { fips: '91056', geoid: '5303391056' },
+        ],
+      ],
+      [
+        'tract',
+        '53033000101,53053060200',
+        {},
+        '1400000US53033000101,1400000US53053060200',
+        [
+          ['Census Tract 1.01; King County; Washington', '3370', '1400000US53033000101'],
+          ['Census Tract 602; Pierce County; Washington', '1294', '1400000US53053060200'],
+        ],
+        [
+          { fips: '000101', geoid: '53033000101' },
+          { fips: '060200', geoid: '53053060200' },
+        ],
+      ],
+      [
+        'tract',
+        '53033000101,53053060200',
+        { parent_fips: '53', county_fips: '*' },
+        '1400000US53033000101,1400000US53053060200',
+        [
+          ['Census Tract 1.01; King County; Washington', '3370', '1400000US53033000101'],
+          ['Census Tract 602; Pierce County; Washington', '1294', '1400000US53053060200'],
+        ],
+        [
+          { fips: '000101', geoid: '53033000101' },
+          { fips: '060200', geoid: '53053060200' },
+        ],
+      ],
+      [
+        'block group',
+        '530330001011,410510001011',
+        {},
+        '1500000US530330001011,1500000US410510001011',
+        [
+          [
+            'Block Group 1; Census Tract 1.01; Multnomah County; Oregon',
+            '1819',
+            '1500000US410510001011',
+          ],
+          [
+            'Block Group 1; Census Tract 1.01; King County; Washington',
+            '1235',
+            '1500000US530330001011',
+          ],
+        ],
+        [
+          { fips: '1', geoid: '410510001011' },
+          { fips: '1', geoid: '530330001011' },
+        ],
+      ],
+      [
+        'block',
+        '530330001011000,410510001011000',
+        {},
+        '1000000US530330001011000,1000000US410510001011000',
+        [
+          ['Block 1000, Multnomah County, Oregon', '110', '1000000US410510001011000'],
+          ['Block 1000, King County, Washington', '74', '1000000US530330001011000'],
+        ],
+        [
+          { fips: '1000', geoid: '410510001011000' },
+          { fips: '1000', geoid: '530330001011000' },
+        ],
+      ],
+      [
+        'place',
+        '5363000,4159000',
+        {},
+        '1600000US5363000,1600000US4159000',
+        [
+          ['Portland city, Oregon', '642715', '1600000US4159000'],
+          ['Seattle city, Washington', '741440', '1600000US5363000'],
+        ],
+        [
+          { fips: '59000', geoid: '4159000' },
+          { fips: '63000', geoid: '5363000' },
+        ],
+      ],
+      [
+        'school district (elementary)',
+        '0600012,0400004',
+        {},
+        '9500000US0600012,9500000US0400004',
+        [
+          ['Clarkdale-Jerome Elementary District, Arizona', '4012', '9500000US0400004'],
+          ['Twin Ridges Elementary School District, California', '2217', '9500000US0600012'],
+        ],
+        [
+          { fips: '00004', geoid: '0400004' },
+          { fips: '00012', geoid: '0600012' },
+        ],
+      ],
+      [
+        'school district (secondary)',
+        '0601650,0400082',
+        {},
+        '9600000US0601650,9600000US0400082',
+        [
+          ['Colorado River Union High School District, Arizona', '68967', '9600000US0400082'],
+          ['Acalanes Union High School District, California', '118942', '9600000US0601650'],
+        ],
+        [
+          { fips: '00082', geoid: '0400082' },
+          { fips: '01650', geoid: '0601650' },
+        ],
+      ],
+      [
+        'school district (unified)',
+        '5300001,4100001',
+        {},
+        '9700000US5300001,9700000US4100001',
+        [
+          ['Adel School District 21, Oregon', '120', '9700000US4100001'],
+          ['Enumclaw School District, Washington', '28118', '9700000US5300001'],
+        ],
+        [
+          { fips: '00001', geoid: '4100001' },
+          { fips: '00001', geoid: '5300001' },
+        ],
+      ],
+    ] as const)(
+      'routes cross-parent %s (%s) through synthesized ucgid',
+      async (level, fips, extra, expectedUcgid, fixtureRows, expectedIds) => {
+        serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, (url) => {
+          expect(url.searchParams.get('ucgid')).toBe(expectedUcgid);
+          return [['NAME', 'B01003_001E', 'ucgid'], ...fixtureRows.map((row) => [...row])];
+        });
+
+        const result = await runToolContract(censusQueryData, {
+          dataset: 'acs/acs5',
+          year: 2023,
+          geography_level: level,
+          geography_fips: fips,
+          variables: ['B01003_001E'],
+          ...extra,
+        });
+
+        expect(result.isError).toBeFalsy();
+        const rows = (
+          result.structuredContent as {
+            rows: Array<{ geography_fips: string; geography_geoid: string }>;
+          }
+        ).rows;
+        expect(rows.map((r) => ({ fips: r.geography_fips, geoid: r.geography_geoid }))).toEqual(
+          expectedIds,
+        );
+        expect(result.structuredContent).not.toHaveProperty('ucgid');
+      },
+    );
+
+    it('routes ecnbasic 2022 economic place (geoLevelDisplay E60) through synthesized ucgid', async () => {
+      serveUcgidVintage(
+        'ecnbasic',
+        2022,
+        {
+          ucgid: { label: 'Uniform Census Geography Identifier clause', predicateOnly: true },
+          ESTAB: { label: 'Number of establishments', predicateType: 'int' },
+          NAICS2022: { label: '2022 NAICS code', predicateType: 'string' },
+        },
+        [
+          {
+            name: 'economic place',
+            geoLevelDisplay: 'E60',
+            requires: ['state'],
+            wildcard: ['state'],
+            optionalWithWCFor: 'state',
+          },
+        ],
+        (url) => {
+          expect(url.searchParams.get('ucgid')).toBe('E600000US5300003180,E600000US4100001000');
+          return [
+            ['NAME', 'ESTAB', 'NAICS2022', 'ucgid'],
+            ['Albany city, Oregon', '136', '72', 'E600000US4100001000'],
+            ['Auburn city, Washington', '164', '72', 'E600000US5300003180'],
+          ];
+        },
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'ecnbasic',
+        year: 2022,
+        geography_level: 'economic place',
+        geography_fips: '5300003180,4100001000',
+        predicates: { NAICS2022: '72' },
+        variables: ['ESTAB'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      const rows = (
+        result.structuredContent as {
+          rows: Array<{ geography_fips: string; geography_geoid: string }>;
+        }
+      ).rows;
+      expect(rows.map((r) => [r.geography_fips, r.geography_geoid])).toEqual([
+        ['00001000', '4100001000'],
+        ['00003180', '5300003180'],
+      ]);
+    });
+
+    it('sends canonical 6-digit tract ucgids on dec/pl 2000 and returns 4-digit geography_fips', async () => {
+      serveUcgidVintage(
+        'dec/pl',
+        2000,
+        {
+          ucgid: { label: 'Uniform Census Geography Identifier clause', predicateOnly: true },
+          PL001001: { label: 'Total', predicateType: 'int' },
+        },
+        fullGeographies,
+        (url) => {
+          expect(url.searchParams.get('ucgid')).toBe('1400000US53033007100,1400000US41051000100');
+          return [
+            ['NAME', 'PL001001', 'ucgid'],
+            ['Census Tract 1, Multnomah County, Oregon', '5923', '1400000US41051000100'],
+            ['Census Tract 71, King County, Washington', '1809', '1400000US53033007100'],
+          ];
+        },
+      );
+
+      for (const fips of [
+        '53033007100,41051000100',
+        '530330071,41051000100',
+        '530330071,53033007100,41051000100',
+      ]) {
+        const result = await runToolContract(censusQueryData, {
+          dataset: 'dec/pl',
+          year: 2000,
+          geography_level: 'tract',
+          geography_fips: fips,
+          variables: ['PL001001'],
+        });
+
+        expect(result.isError).toBeFalsy();
+        const out = result.structuredContent as {
+          rows: Array<{ geography_fips: string; geography_geoid: string }>;
+          notice?: string;
+        };
+        expect(out.rows.map((r) => [r.geography_fips, r.geography_geoid])).toEqual([
+          ['0001', '41051000100'],
+          ['0071', '53033007100'],
+        ]);
+        expect(out.notice).toBeUndefined();
+      }
+    });
+
+    it('matches unmatched codes by canonical GEOID so 53033,99033 flags 99033', async () => {
+      serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, () => [
+        ['NAME', 'B01003_001E', 'ucgid'],
+        ['King County, Washington', '2271380', '0500000US53033'],
+      ]);
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '53033,99033',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      const notice = structured(result).notice as string;
+      expect(notice).toContain('No row came back for 1 of the 2 geography_fips codes: 99033.');
+      expect(readNotice(result)).toBe(notice);
+    });
+
+    it('includes territory guidance on cross-state partial misses and no_data (39049,60010 and 60010,66010)', async () => {
+      serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, (url) => {
+        if (url.searchParams.get('ucgid')?.includes('39049')) {
+          return [
+            ['NAME', 'B01003_001E', 'ucgid'],
+            ['Franklin County, Ohio', '1321635', '0500000US39049'],
+          ];
+        }
+        return new Response(null, { status: 204 });
+      });
+
+      const partial = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,60010',
+        variables: ['B01003_001E'],
+      });
+      expect(partial.isError).toBeFalsy();
+      const notice = structured(partial).notice as string;
+      expect(notice).toContain('No row came back for 1 of the 2 geography_fips codes: 60010.');
+      expect(notice).toContain('American Samoa (state 60)');
+      expect(notice).not.toContain('matches each code literally');
+      expect(readNotice(partial)).toBe(notice);
+
+      const empty = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '60010,66010',
+        variables: ['B01003_001E'],
+      });
+      expect(empty.isError).toBe(true);
+      const err = errorOf(empty);
+      expect(err.data.reason).toBe('no_data');
+      expect(err.data).not.toHaveProperty('ucgid');
+      const hint = (err.data.recovery as { hint: string }).hint;
+      expect(hint).toContain('American Samoa (state 60)');
+      expect(hint).toContain('Guam (state 66)');
+      expect(hint).not.toContain('collection');
+    });
+
+    it('includes Connecticut county-scheme guidance on cross-state partial misses and no_data (39049,09001 and 09001,99999)', async () => {
+      serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, (url) => {
+        if (url.searchParams.get('ucgid')?.includes('39049')) {
+          return [
+            ['NAME', 'B01003_001E', 'ucgid'],
+            ['Franklin County, Ohio', '1321635', '0500000US39049'],
+          ];
+        }
+        return new Response(null, { status: 204 });
+      });
+
+      const partial = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,09001',
+        variables: ['B01003_001E'],
+      });
+      expect(partial.isError).toBeFalsy();
+      const notice = structured(partial).notice as string;
+      expect(notice).toContain('No row came back for 1 of the 2 geography_fips codes: 09001.');
+      expect(notice).toContain("Connecticut's county 001 is among the eight counties");
+      expect(readNotice(partial)).toBe(notice);
+
+      const empty = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '09001,99999',
+        variables: ['B01003_001E'],
+      });
+      expect(empty.isError).toBe(true);
+      const err = errorOf(empty);
+      expect(err.data.reason).toBe('no_data');
+      expect(err.data).not.toHaveProperty('ucgid');
+      expect((err.data.recovery as { hint: string }).hint).toContain(
+        "Connecticut's county 001 is among the eight counties",
+      );
+    });
+
+    it('handles all-invalid cross-state GEOIDs with standard no_data copy (no ucgid collection text)', async () => {
+      serveUcgidVintage(
+        'acs/acs5',
+        2023,
+        ucgidAcsVariables,
+        fullGeographies,
+        () => new Response(null, { status: 204 }),
+      );
+
+      const result = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '99999,98998',
+        variables: ['B01003_001E'],
+      });
+
+      expect(result.isError).toBe(true);
+      const err = errorOf(result);
+      expect(err.data.reason).toBe('no_data');
+      expect(err.data).not.toHaveProperty('ucgid');
+      expect(err.message).toBe('No data returned for county in acs/acs5 (2023).');
+      expect((err.data.recovery as { hint: string }).hint).not.toContain('collection');
+      expect(dataCalls('acs/acs5', 2023)[0]?.searchParams.get('ucgid')).toBe(
+        '0500000US99999,0500000US98998',
+      );
+    });
+
+    it('supports combinations: group, repeated predicates, paging (including past-end), blanks & duplicates', async () => {
+      // 1. group(B01003) + blanks + duplicates
+      serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, (url) => {
+        expect(url.searchParams.get('get')).toBe('NAME,group(B01003)');
+        expect(url.searchParams.get('ucgid')).toBe('0500000US39049,0500000US18097');
+        return [
+          ['NAME', 'B01003_001E', 'B01003_001M', 'GEO_ID', 'NAME', 'ucgid'],
+          [
+            'Marion County, Indiana',
+            '971822',
+            '-555555555',
+            '0500000US18097',
+            'Marion County, Indiana',
+            '0500000US18097',
+          ],
+          [
+            'Franklin County, Ohio',
+            '1321635',
+            '-555555555',
+            '0500000US39049',
+            'Franklin County, Ohio',
+            '0500000US39049',
+          ],
+        ];
+      });
+      routes.push({
+        match: (u) => u.pathname === '/data/2023/acs/acs5/groups.json',
+        respond: () => ({ groups: [{ name: 'B01003', description: 'TOTAL POPULATION' }] }),
+      });
+      routes.push({
+        match: (u) => u.pathname === '/data/2023/acs/acs5/groups/B01003.json',
+        respond: () => ({
+          variables: {
+            B01003_001E: ucgidAcsVariables.B01003_001E,
+            B01003_001M: ucgidAcsVariables.B01003_001M,
+            GEO_ID: ucgidAcsVariables.GEO_ID,
+            NAME: ucgidAcsVariables.NAME,
+          },
+        }),
+      });
+
+      const grouped = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: ' 39049 , , 18097 , 39049 ',
+        group: 'B01003',
+      });
+      expect(grouped.isError).toBeFalsy();
+      expect(structured(grouped).rows.map((r) => r.geography_geoid)).toEqual(['18097', '39049']);
+      expect(structured(grouped).rows[0]?.variables.B01003_001E?.moe).toBe(0);
+      expect(structured(grouped)).not.toHaveProperty('notice');
+
+      // 2. Paging (first page + past-end offset) without offering parent_fips narrowing
+      const page1 = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,18097',
+        group: 'B01003',
+        limit: 1,
+        offset: 0,
+      });
+      expect(page1.isError).toBeFalsy();
+      expect(paged(page1).totalCount).toBe(2);
+      expect(paged(page1).truncated).toBe(true);
+      expect(paged(page1).nextOffset).toBe(1);
+      expect(paged(page1).notice).not.toContain('narrow the scope');
+
+      const pastEnd = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,18097',
+        group: 'B01003',
+        limit: 1,
+        offset: 5,
+      });
+      expect(pastEnd.isError).toBeFalsy();
+      expect(paged(pastEnd).rows).toEqual([]);
+      expect(paged(pastEnd).totalCount).toBe(2);
+      expect(paged(pastEnd).truncated).toBe(false);
+      expect(paged(pastEnd).notice).toContain('past the last');
+
+      // 3. Repeated predicates on pep/charv 2023
+      serveUcgidVintage(
+        'pep/charv',
+        2023,
+        {
+          ucgid: { label: 'Uniform Census Geography Identifier clause', predicateOnly: true },
+          POP: { label: 'Population', predicateType: 'int' },
+          YEAR: { label: 'Estimate Year', predicateType: 'string' },
+          MONTH: { label: 'Month', predicateType: 'string', attributes: 'MONTH_DESC' },
+          MONTH_DESC: { label: 'Month Description', predicateType: 'string' },
+        },
+        [
+          {
+            name: 'county',
+            geoLevelDisplay: '050',
+            requires: ['state'],
+            wildcard: ['state'],
+            optionalWithWCFor: 'state',
+          },
+        ],
+        (url) => {
+          expect(url.searchParams.get('ucgid')).toBe('0500000US39049,0500000US18097');
+          expect(url.searchParams.getAll('YEAR')).toEqual(['2022', '2023']);
+          expect(url.searchParams.get('MONTH')).toBe('7');
+          return [
+            ['NAME', 'POP', 'MONTH', 'MONTH_DESC', 'YEAR', 'ucgid'],
+            ['Marion County, Indiana', '969466', '7', 'July', '2022', '0500000US18097'],
+            ['Marion County, Indiana', '971822', '7', 'July', '2023', '0500000US18097'],
+            ['Franklin County, Ohio', '1316756', '7', 'July', '2022', '0500000US39049'],
+            ['Franklin County, Ohio', '1321635', '7', 'July', '2023', '0500000US39049'],
+          ];
+        },
+      );
+
+      const multiPred = await runToolContract(censusQueryData, {
+        dataset: 'pep/charv',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,18097',
+        predicates: { YEAR: ['2022', '2023'], MONTH: '7' },
+        variables: ['POP'],
+      });
+      expect(multiPred.isError).toBeFalsy();
+      expect(structured(multiPred).rows).toHaveLength(4);
+      expect(
+        structured(multiPred).rows.map((r) => [r.geography_geoid, r.record?.YEAR?.code]),
+      ).toEqual([
+        ['18097', '2022'],
+        ['18097', '2023'],
+        ['39049', '2022'],
+        ['39049', '2023'],
+      ]);
+    });
+
+    it('preserves remainder-row notices on cross-state ucgid lists', async () => {
+      serveUcgidVintage('acs/acs5', 2023, ucgidAcsVariables, fullGeographies, () => [
+        ['NAME', 'B01003_001E', 'ucgid'],
+        ['County subdivisions not defined, Adams County, Michigan', '0', '0600000US2600100000'],
+        ['Corbett CCD, Multnomah County, Oregon', '4038', '0600000US4105190663'],
+      ]);
+
+      const remainder = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county subdivision',
+        geography_fips: '2600100000,4105190663',
+        variables: ['B01003_001E'],
+      });
+      expect(remainder.isError).toBeFalsy();
+      expect(structured(remainder).notice).toContain('placeholder');
+      expect(structured(remainder).notice).toContain('"00000"');
+    });
+
+    it('preserves Puerto Rico twin notices on cross-state ucgid lists', async () => {
+      serveUcgidVintage(
+        'acs/acs5',
+        2023,
+        {
+          ...ucgidAcsVariables,
+          B05001_001E: {
+            label: 'Estimate!!Total:',
+            concept: 'Nativity and Citizenship Status in the United States',
+            predicateType: 'int',
+            group: 'B05001',
+          },
+          B05001PR_001E: {
+            label: 'Estimate!!Total:',
+            concept: 'Nativity and Citizenship Status in Puerto Rico',
+            predicateType: 'int',
+            group: 'B05001PR',
+          },
+        },
+        fullGeographies,
+        () => [
+          ['NAME', 'B05001_001E', 'ucgid'],
+          ['Franklin County, Ohio', '1321635', '0500000US39049'],
+          ['San Juan Municipio, Puerto Rico', null, '0500000US72127'],
+        ],
+      );
+
+      const pr = await runToolContract(censusQueryData, {
+        dataset: 'acs/acs5',
+        year: 2023,
+        geography_level: 'county',
+        geography_fips: '39049,72127',
+        variables: ['B05001_001E'],
+      });
+      expect(pr.isError).toBeFalsy();
+      expect(structured(pr).notice).toContain('B05001PR');
+      expect(readNotice(pr)).toBe(structured(pr).notice);
     });
   });
 });

@@ -65,6 +65,7 @@ import {
 import { censusCallContext } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import { preprocessStateScope } from '@/services/geography/us-states.js';
 import {
   codeColumnsFor,
   defaultLabelColumnsFor,
@@ -167,16 +168,19 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
         'The level to compare across (e.g., "state", "county", "tract"). Required for standard scopes; omit for ucgid. A blank value, empty or spaces only, is treated as omitted. Use census_list_geographies to see valid values for the dataset.',
       ),
     within: z
-      .union([
-        z.literal(''),
-        z
-          .string()
-          .regex(/^(\*|\d{1,2})$/, {
-            error:
-              'Use one state FIPS. To compare several states, omit within where the level supports a national comparison and pass full GEOIDs in geographies, or make one call per state.',
-          })
-          .describe('1 to 2 digits, zero-padded here to the 2 the Census stores, or "*".'),
-      ])
+      .preprocess(
+        preprocessStateScope,
+        z.union([
+          z.literal(''),
+          z
+            .string()
+            .regex(/^(\*|\d{1,2})$/, {
+              error:
+                'Use one state as a FIPS code, postal code, or name. To compare several states, omit within where the level supports a national comparison and pass full GEOIDs in geographies, or make one call per state.',
+            })
+            .describe('1 to 2 digits, zero-padded here to the 2 the Census stores, or "*".'),
+        ]),
+      )
       .optional()
       .describe(
         'State FIPS to constrain results (e.g., "53" to compare counties or tracts within WA only). Omit to compare all geographies at the level nationally. Use census_resolve_geography to get state_fips. Pass "*" to span every state on the levels whose hierarchy lets "*" stand in for the state, such as county and place; tract, block group, and county subdivision need one state. An empty string is treated as omitted.',

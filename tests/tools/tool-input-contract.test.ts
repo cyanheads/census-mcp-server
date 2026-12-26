@@ -378,6 +378,163 @@ describe('one state per explicit scope', () => {
 });
 
 /**
+ * #164: `within` and `parent_fips` resolve a single state postal code or name to its 2-digit FIPS
+ * via `z.preprocess()` while keeping the advertised `anyOf`/`pattern` schema, existing numeric/null
+ * coercions, and invalid-input rejections intact.
+ */
+describe('state postal code and name preprocessing (#164)', () => {
+  const compareBase = { variables: ['B01003_001E'], geography_level: 'county' };
+  const queryBase = {
+    variables: ['B01003_001E'],
+    geography_level: 'county',
+    geography_fips: '033',
+  };
+
+  it('preserves the advertised within and parent_fips JSON Schema (anyOf + pattern)', () => {
+    const compareWithin = (
+      censusCompareGeographies.input.toJSONSchema() as {
+        properties: Record<string, unknown>;
+      }
+    ).properties.within;
+    const queryParentFips = (
+      censusQueryData.input.toJSONSchema() as {
+        properties: Record<string, unknown>;
+      }
+    ).properties.parent_fips;
+
+    expect(compareWithin).toEqual({
+      description:
+        'State FIPS to constrain results (e.g., "53" to compare counties or tracts within WA only). Omit to compare all geographies at the level nationally. Use census_resolve_geography to get state_fips. Pass "*" to span every state on the levels whose hierarchy lets "*" stand in for the state, such as county and place; tract, block group, and county subdivision need one state. An empty string is treated as omitted.',
+      anyOf: [
+        { type: 'string', const: '' },
+        {
+          type: 'string',
+          pattern: '^(\\*|\\d{1,2})$',
+          description: '1 to 2 digits, zero-padded here to the 2 the Census stores, or "*".',
+        },
+      ],
+    });
+    expect(queryParentFips).toMatchObject({
+      description: expect.stringContaining('State FIPS code when querying sub-state levels'),
+      anyOf: [
+        { type: 'string', const: '' },
+        {
+          type: 'string',
+          pattern: '^(\\*|\\d{1,2})$',
+          description: '1 to 2 digits, zero-padded here to the 2 the Census stores, or "*".',
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ['WA', '53'],
+    ['wa', '53'],
+    [' Wa ', '53'],
+    ['Washington', '53'],
+    [' North Carolina ', '37'],
+    ['north   carolina', '37'],
+    ['DC', '11'],
+    ['District of Columbia', '11'],
+    ['PR', '72'],
+    ['Puerto Rico', '72'],
+    ['AS', '60'],
+    ['GU', '66'],
+    ['MP', '69'],
+    ['CM', '69'],
+    ['cm', '69'],
+    ['Northern Mariana Islands', '69'],
+    ['VI', '78'],
+    ['US Virgin Islands', '78'],
+    ['U.S. Virgin Islands', '78'],
+    ['Virgin Islands', '78'],
+    ['Hawai\u02BBi', '15'],
+    ["Hawai'i", '15'],
+    ['Hawai\u2018i', '15'],
+    ['Hawai\u2019i', '15'],
+    ['Hawai\u02BCi', '15'],
+    ['', ''],
+    ['*', '*'],
+    ['6', '6'],
+    ['53', '53'],
+  ])('parses %j to %j on both within and parent_fips', (input, expected) => {
+    expect(
+      censusCompareGeographies.input.safeParse({ ...compareBase, within: input }),
+    ).toMatchObject({ success: true, data: { within: expected } });
+    expect(censusQueryData.input.safeParse({ ...queryBase, parent_fips: input })).toMatchObject({
+      success: true,
+      data: { parent_fips: expected },
+    });
+  });
+
+  it.each([
+    '53,41',
+    'WA,OR',
+    '53033',
+    'US',
+    'XX',
+    'Wash.',
+    'Calif.',
+    'Washington, D.C.',
+    '   ',
+    ' 53 ',
+    'abc',
+    '__proto__',
+    'constructor',
+  ])('rejects invalid state scope %j with updated single-state guidance', async (value) => {
+    for (const [definition, base, field] of [
+      [censusCompareGeographies, compareBase, 'within'],
+      [censusQueryData, queryBase, 'parent_fips'],
+    ] as const) {
+      const { isError, text, code, data } = errorOf(
+        await runToolContract(definition as never, { ...base, [field]: value } as never),
+      );
+
+      expect(isError).toBe(true);
+      expect(code).toBe(INVALID_PARAMS);
+      expect(data.reason).toBe('invalid_arguments');
+      expect(data.issues).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: [field] })]),
+      );
+      expect(text).toContain('FIPS code, postal code, or name');
+      expect(text).toContain('one call per state');
+    }
+  });
+
+  it.each([
+    [censusCompareGeographies, compareBase, 'within', 'WA'],
+    [censusCompareGeographies, compareBase, 'state_fips', 'North Carolina'],
+    [censusCompareGeographies, compareBase, 'parent_fips', 'wa'],
+    [censusCompareGeographies, compareBase, 'within', 53],
+    [censusCompareGeographies, compareBase, 'within', 6],
+    [censusCompareGeographies, compareBase, 'within', null],
+    [censusQueryData, queryBase, 'parent_fips', 'WA'],
+    [censusQueryData, queryBase, 'state_fips', 'North Carolina'],
+    [censusQueryData, queryBase, 'within', 'wa'],
+    [censusQueryData, queryBase, 'parent_fips', 53],
+    [censusQueryData, queryBase, 'parent_fips', 6],
+    [censusQueryData, queryBase, 'parent_fips', null],
+  ] as const)(
+    '%s accepts %s=%j through runToolContract (including aliases and coercions)',
+    async (definition, base, field, value) => {
+      // Unknown dataset fails inside the handler right after argument validation, proving the
+      // scope value passed pre-validation, alias mapping, coercion, and z.preprocess without
+      // hitting any upstream API.
+      const { isError, code, data } = errorOf(
+        await runToolContract(
+          definition as never,
+          { ...base, [field]: value, dataset: 'nope/nope' } as never,
+        ),
+      );
+
+      expect(isError).toBe(true);
+      expect(code).not.toBe(INVALID_PARAMS);
+      expect(data.reason).toBe('dataset_not_found');
+    },
+  );
+});
+
+/**
  * #99: a caller copying a name another tool emits — census_list_datasets' dataset_id,
  * census_resolve_geography's state_fips, fips_summary, and geography_type — or a sibling tool's
  * spelling of the same input reaches the declared key instead of failing as an unrecognized one.
@@ -415,18 +572,132 @@ describe('input aliases (#99)', () => {
     expect(text).toContain('Unknown dataset: "nope/nope"');
   });
 
-  it.each(['place_name', 'place', 'query'])(
+  it.each(['place_name', 'place', 'query', 'address'])(
     'census_resolve_geography reads %s as name',
     async (alias) => {
-      const { isError, text, code } = errorOf(
+      const { isError, text, code, data } = errorOf(
         await runToolContract(censusResolveGeography, { [alias]: ' ' } as never),
       );
 
       expect(isError).toBe(true);
       expect(code).not.toBe(INVALID_PARAMS);
+      expect(data.reason).toBe('name_required');
       expect(text).toContain('Place name is required.');
     },
   );
+
+  it('census_resolve_geography rejects address beside name or a sibling alias and is case-sensitive (#163)', async () => {
+    const besideTarget = errorOf(
+      await runToolContract(censusResolveGeography, {
+        address: '400 Broad St, Seattle, WA 98109',
+        name: 'Seattle, WA',
+      } as never),
+    );
+    expect(besideTarget.code).toBe(INVALID_PARAMS);
+    expect(besideTarget.text).toContain('address is an alias of name; send one of them, not both.');
+
+    const besideSibling = errorOf(
+      await runToolContract(censusResolveGeography, {
+        address: '400 Broad St, Seattle, WA 98109',
+        place: 'Seattle, WA',
+      } as never),
+    );
+    expect(besideSibling.code).toBe(INVALID_PARAMS);
+    expect(besideSibling.text).toContain('address and place are aliases of name');
+
+    const wrongCase = errorOf(
+      await runToolContract(censusResolveGeography, {
+        Address: '400 Broad St, Seattle, WA 98109',
+      } as never),
+    );
+    expect(wrongCase.code).toBe(INVALID_PARAMS);
+    expect(wrongCase.data.issues).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: 'unrecognized_keys' })]),
+    );
+    expect(wrongCase.text).toContain('Address');
+  });
+
+  it.each([
+    ['variable_codes', ['B19013_001E']],
+    ['variable_code', ['B19013_001E']],
+    ['variable_code', 'B19013_001E'],
+    ['variable_codes', 'B19013_001E'],
+  ] as const)('census_get_variable reads %s=%j as variables (#163)', async (alias, value) => {
+    // Unknown dataset fails inside the handler after alias rewrite + framework string_as_array
+    // coercion, proving valid variable_codes/variable_code inputs pass validation cleanly.
+    const { isError, code, data } = errorOf(
+      await runToolContract(censusGetVariable, {
+        [alias]: value,
+        dataset: 'nope/nope',
+      } as never),
+    );
+
+    expect(isError).toBe(true);
+    expect(code).not.toBe(INVALID_PARAMS);
+    expect(data.reason).toBe('dataset_not_found');
+  });
+
+  it.each(['B19013_001E, B19013_001M', '', '   '])(
+    'census_get_variable rejects comma-separated or blank scalar variable_code %j (#163)',
+    async (value) => {
+      const { isError, code, data, text } = errorOf(
+        await runToolContract(censusGetVariable, { variable_code: value } as never),
+      );
+
+      expect(isError).toBe(true);
+      expect(code).toBe(INVALID_PARAMS);
+      expect(data.issues).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: ['variables'] })]),
+      );
+      expect(text).toContain('Validated variable_code as variables.');
+    },
+  );
+
+  it('census_get_variable rejects variable_codes/variable_code collisions and wrong case (#163)', async () => {
+    const pluralBesideTarget = errorOf(
+      await runToolContract(censusGetVariable, {
+        variable_codes: ['B19013_001E'],
+        variables: ['B19013_001E'],
+      } as never),
+    );
+    expect(pluralBesideTarget.code).toBe(INVALID_PARAMS);
+    expect(pluralBesideTarget.text).toContain(
+      'variable_codes is an alias of variables; send one of them, not both.',
+    );
+
+    const singularBesideTarget = errorOf(
+      await runToolContract(censusGetVariable, {
+        variable_code: 'B19013_001E',
+        variables: ['B19013_001E'],
+      } as never),
+    );
+    expect(singularBesideTarget.code).toBe(INVALID_PARAMS);
+    expect(singularBesideTarget.text).toContain(
+      'variable_code is an alias of variables; send one of them, not both.',
+    );
+
+    const siblingCollision = errorOf(
+      await runToolContract(censusGetVariable, {
+        variable_code: 'B19013_001E',
+        variable_codes: ['B19013_001E'],
+      } as never),
+    );
+    expect(siblingCollision.code).toBe(INVALID_PARAMS);
+    expect(siblingCollision.text).toContain(
+      'variable_code and variable_codes are aliases of variables',
+    );
+
+    for (const badKey of ['Variable_Code', 'Variable_Codes']) {
+      const wrongCase = errorOf(
+        await runToolContract(censusGetVariable, { [badKey]: ['B19013_001E'] } as never),
+      );
+      expect(wrongCase.code).toBe(INVALID_PARAMS);
+      expect(wrongCase.data.issues).toEqual(
+        expect.arrayContaining([expect.objectContaining({ code: 'unrecognized_keys' })]),
+      );
+      expect(wrongCase.text).toContain(badKey);
+    }
+  });
 
   it('census_resolve_geography reads geography_level as geography_type', async () => {
     // An explicit place level leaves county_fips nothing to scope, refused before any request;

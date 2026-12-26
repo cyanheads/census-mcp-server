@@ -430,6 +430,84 @@ describe('CensusApiService.parseResponse — GEOID composition', () => {
     ).rejects.toMatchObject({ data: { reason: 'upstream_error', retryable: false } });
   });
 
+  it('sends comma-separated ucgid lists with literal commas and parses local FIPS + canonical GEOID (#162)', async () => {
+    queue([
+      ['NAME', 'B01003_001E', 'ucgid'],
+      ['Marion County, Indiana', '971822', '0500000US18097'],
+      ['Franklin County, Ohio', '1321635', '0500000US39049'],
+    ]);
+
+    const rows = await query('county', {
+      variables: ['B01003_001E'],
+      dataset: 'acs/acs5',
+      year: 2023,
+      geographyFips: '39049,18097',
+      ucgid: '0500000US39049,0500000US18097',
+    });
+
+    expect(requestedUrls[0]).toContain('&ucgid=0500000US39049,0500000US18097&');
+    expect(requestedUrls[0]).not.toContain('0500000US39049%2C');
+    expect(rows).toEqual([
+      {
+        geographyName: 'Marion County, Indiana',
+        geographyFips: '097',
+        geographyGeoid: '18097',
+        variables: { B01003_001E: { estimate: 971822, suppressed: false } },
+      },
+      {
+        geographyName: 'Franklin County, Ohio',
+        geographyFips: '049',
+        geographyGeoid: '39049',
+        variables: { B01003_001E: { estimate: 1321635, suppressed: false } },
+      },
+    ]);
+  });
+
+  it('does not trigger direct VTD handling on a dec/pl 2000/2010 synthesized ucgid list whose tail contains 700 (#162)', async () => {
+    queue([
+      ['NAME', 'P001001', 'ucgid'],
+      ['Census Tract 10.01, County 070, Washington', '4200', '1400000US53070001001'],
+    ]);
+
+    const rows = await query('tract', {
+      variables: ['P001001'],
+      dataset: 'dec/pl',
+      year: 2010,
+      geographyFips: '53070001001',
+      ucgid: '1400000US53070001001',
+    });
+
+    const sentGet = new URL(requestedUrls[0]!).searchParams.get('get');
+    expect(sentGet).toBe('NAME,P001001');
+    expect(rows[0]).not.toHaveProperty('directGeography');
+  });
+
+  it('uses non-collection wording when a synthesized ucgid list echoes a malformed ucgid (#162)', async () => {
+    queue([
+      ['NAME', 'B01003_001E', 'ucgid'],
+      ['Franklin County, Ohio', '1321635', 'bad-echo'],
+    ]);
+
+    const error = await query('county', {
+      variables: ['B01003_001E'],
+      dataset: 'acs/acs5',
+      year: 2023,
+      geographyFips: '39049,18097',
+      ucgid: '0500000US39049,0500000US18097',
+    }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(McpError);
+    expect((error as McpError).message).not.toContain('collection');
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'upstream_error',
+        retryable: false,
+        recovery: { hint: expect.not.stringContaining('collection') },
+      },
+    });
+  });
+
   it('composes the state-qualified GEOID for a nationwide county query', async () => {
     queue([
       ['NAME', 'B19013_001E', 'state', 'county'],

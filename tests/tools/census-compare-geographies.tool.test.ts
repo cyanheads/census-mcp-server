@@ -2314,12 +2314,12 @@ describe('censusCompareGeographies — FIPS scope widths', () => {
     );
   });
 
-  it('rejects a non-numeric scope at the schema boundary', () => {
+  it('rejects an unrecognized scope or over-width county at the schema boundary', () => {
     expect(
       censusCompareGeographies.input.safeParse({
         variables: ['B19013_001E'],
         geography_level: 'county',
-        within: 'WA',
+        within: 'XX',
       }).success,
     ).toBe(false);
     expect(
@@ -2883,5 +2883,119 @@ describe('censusCompareGeographies — ranking on a share (#148)', () => {
       '2600100000',
     ]);
     expect(mockRelateShareParts).not.toHaveBeenCalled();
+  });
+});
+
+describe('censusCompareGeographies — state postal code and name within (#164)', () => {
+  const waRow = {
+    geographyName: 'King County, Washington',
+    geographyFips: '033',
+    geographyGeoid: '53033',
+    variables: { B01003_001E: { estimate: 2_262_713, suppressed: false } },
+  };
+
+  it.each([
+    ['within', 'WA', '53'],
+    ['within', 'Washington', '53'],
+    ['within', ' North Carolina ', '37'],
+    ['within', 53, '53'],
+    ['within', 6, '06'],
+    ['state_fips', 'wa', '53'],
+    ['parent_fips', 'Hawai\u2019i', '15'],
+  ] as const)(
+    'forwards %s=%j as parentFips %s and renders both structuredContent and content',
+    async (field, value, expectedFips) => {
+      mockQueryData.mockResolvedValue([waRow]);
+
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        [field]: value,
+      } as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(mockCheckGeography).toHaveBeenCalledWith(
+        expect.objectContaining({ parentFips: expectedFips }),
+        expect.anything(),
+      );
+      expect(mockQueryData).toHaveBeenCalledWith(
+        expect.objectContaining({ parentFips: expectedFips }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1,
+        rows: [{ geography_name: 'King County, Washington', geography_geoid: '53033', rank: 1 }],
+      });
+      expect(textOf(result)).toContain('### 1. King County, Washington');
+    },
+  );
+
+  it('omits parentFips when within is null or empty string', async () => {
+    for (const value of ['', null]) {
+      mockQueryData.mockResolvedValue([waRow]);
+      const result = await runToolContract(censusCompareGeographies, {
+        variables: ['B01003_001E'],
+        geography_level: 'county',
+        within: value,
+      } as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(mockQueryData).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ parentFips: expect.anything() }),
+        expect.anything(),
+      );
+    }
+  });
+
+  it('triggers territory gap notice when within names an Island Area on acs/acs5', async () => {
+    mockQueryData.mockResolvedValue([]);
+
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B01003_001E'],
+      dataset: 'acs/acs5',
+      year: 2023,
+      geography_level: 'county',
+      within: 'GU',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ parentFips: '66' }),
+      expect.anything(),
+    );
+    expect(textOf(result)).toContain('Guam');
+  });
+
+  it('triggers Connecticut boundary guidance when within is CT on a 2021 vintage', async () => {
+    mockQueryData.mockResolvedValue([]);
+
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B01003_001E'],
+      dataset: 'acs/acs5',
+      year: 2021,
+      geography_level: 'tract',
+      within: 'CT',
+      within_county: '110',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockQueryData).toHaveBeenCalledWith(
+      expect.objectContaining({ parentFips: '09', countyFips: '110' }),
+      expect.anything(),
+    );
+    expect(textOf(result)).toContain('Connecticut');
+  });
+
+  it('raises ucgid_scope_conflict when within is a state postal code alongside ucgid', async () => {
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B01003_001E'],
+      ucgid: 'pseudo(310M700US42660$0500000)',
+      within: 'WA',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(
+      (result.structuredContent as { error?: { data?: { reason?: string } } })?.error?.data?.reason,
+    ).toBe('ucgid_scope_conflict');
   });
 });

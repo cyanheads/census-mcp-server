@@ -90,7 +90,12 @@ const COLLECTION_UCGID = /^([A-Z0-9]{3})[A-Z0-9]{4}US([!-~]*)$/;
 
 /** These collections echo a six-character suffix that can differ from the direct VTD code. */
 export function needsDirectVtd(dataset: string, year: number, ucgid?: string): boolean {
-  return dataset === 'dec/pl' && (year === 2000 || year === 2010) && ucgid?.slice(-8, -5) === '700';
+  return (
+    dataset === 'dec/pl' &&
+    (year === 2000 || year === 2010) &&
+    Boolean(ucgid?.startsWith('pseudo(')) &&
+    ucgid?.slice(-8, -5) === '700'
+  );
 }
 
 /** Longest one data-endpoint attempt may run, response body included. */
@@ -1068,8 +1073,10 @@ export class CensusApiService {
       )
       .join('');
 
+    // Keep literal commas between comma-separated ucgid items so multi-GEOID queries do not spend
+    // 2 extra bytes per item on `%2C` against the Census API's ~7.5 KB URL length ceiling.
     const geographyClause = params.ucgid
-      ? `&ucgid=${encodeURIComponent(params.ucgid)}`
+      ? `&ucgid=${params.ucgid.split(',').map(encodeURIComponent).join(',')}`
       : `&for=${encodeURIComponent(forClause)}${inClause}`;
     const url = `${CENSUS_API_BASE}/${params.year}/${params.dataset}?get=${encodeURIComponent(varList)}${geographyClause}${predicateClause}&key=${censusApiKey}`;
 
@@ -1545,14 +1552,19 @@ export class CensusApiService {
         // from the child's selector, and the suffix is the row's own unprefixed GEOID.
         const [, summary, id] = row[ucgidIdx]?.match(COLLECTION_UCGID) ?? [];
         if (summary === undefined || id === undefined || (id === '' && summary !== '010')) {
+          const isCollection = params.ucgid.startsWith('pseudo(');
           throw serviceUnavailable(
-            'Census API collection response is missing a fully qualified ucgid.',
+            isCollection
+              ? 'Census API collection response is missing a fully qualified ucgid.'
+              : 'Census API response is missing a fully qualified ucgid.',
             {
               reason: 'upstream_error',
               // The Census answers the same request the same way, so the step is a different one.
               retryable: false,
               recovery: {
-                hint: 'The response could not be read as a collection. Request the same child geographies with geography_level and the standard geography inputs in place of ucgid.',
+                hint: isCollection
+                  ? 'The response could not be read as a collection. Request the same child geographies with geography_level and the standard geography inputs in place of ucgid.'
+                  : 'The response could not be read as ucgid geographies. Query each parent scope separately with geography_level and explicit parent codes.',
               },
             },
           );

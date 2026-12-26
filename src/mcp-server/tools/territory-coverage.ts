@@ -5,7 +5,7 @@
  * @module mcp-server/tools/territory-coverage
  */
 
-import type { GeoidReading, Vintage } from '@/mcp-server/tools/geoid-layout.js';
+import { type GeoidReading, splitGeoid, type Vintage } from '@/mcp-server/tools/geoid-layout.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
 
 /** The territory state codes, each with the name the Census publishes it under. */
@@ -220,12 +220,25 @@ export function explainTerritoryMisses<T>(
 /**
  * The state codes a `geography_fips` reading names: each code at the state level; below it, the
  * concrete state the call is scoped by — given, or read from its GEOIDs — and the state of each
- * GEOID sent as written because it names another. `level` is lowercase, as geography.json names it.
+ * full GEOID member (whether conflicting with the scope or spanning states). `level` is lowercase,
+ * as geography.json names it.
  */
-export function statesNamedBy(level: string, reading: GeoidReading): string[] {
+export function statesNamedBy(
+  level: string,
+  reading: GeoidReading,
+  vintage: Vintage = { dataset: '', year: 0 },
+): string[] {
   if (level === 'state') return reading.members.map((member) => member.sent);
   return [
-    reading.scope.state,
-    ...reading.members.map((member) => member.conflict?.geoid.parents.state),
-  ].filter((code): code is string => code !== undefined && code !== '*');
+    ...new Set(
+      [
+        reading.scope.state,
+        ...reading.members.map(
+          (member) =>
+            member.conflict?.geoid.parents.state ??
+            splitGeoid(level, member.given, vintage)?.parents.state,
+        ),
+      ].filter((code): code is string => code !== undefined && code !== '*'),
+    ),
+  ];
 }

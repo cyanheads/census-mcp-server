@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-16 22:19:01
+Generated on: 2026-12-26 23:31:49
 
 ```text
 census-mcp-server/
@@ -187,7 +187,8 @@ census-mcp-server/
 │   │   │   └── types.ts
 │   │   ├── geography/
 │   │   │   ├── geography-service.ts
-│   │   │   └── types.ts
+│   │   │   ├── types.ts
+│   │   │   └── us-states.ts
 │   │   └── variable-cache/
 │   │       ├── types.ts
 │   │       ├── variable-cache-service.ts
@@ -210,7 +211,8 @@ census-mcp-server/
 │   │   │   ├── census-api-service.test.ts
 │   │   │   └── errors.test.ts
 │   │   ├── geography/
-│   │   │   └── geography-service.test.ts
+│   │   │   ├── geography-service.test.ts
+│   │   │   └── us-states.test.ts
 │   │   └── variable-cache/
 │   │       └── variable-cache-service.test.ts
 │   ├── tools/

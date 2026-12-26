@@ -144,21 +144,26 @@ const expectLinearCpuTime = async (
   }
 };
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 /**
  * A TIGERweb answer as TIGERweb serves it: each row carries only the attributes its request's
  * `outFields` names, so a field the service reads but never asks for never reaches it.
  */
 const servedFields = (body: unknown, outFields: string[]): unknown => {
-  const { features } = body as { features?: Array<{ attributes: Record<string, unknown> }> };
-  if (!Array.isArray(features)) return body;
+  if (!isPlainRecord(body) || !Array.isArray(body.features)) return body;
   return {
-    ...(body as object),
-    features: features.map((f) => ({
-      ...f,
-      attributes: Object.fromEntries(
-        Object.entries(f.attributes).filter(([field]) => outFields.includes(field)),
-      ),
-    })),
+    ...body,
+    features: body.features.map((f) => {
+      if (!isPlainRecord(f) || !isPlainRecord(f.attributes)) return f;
+      return {
+        ...f,
+        attributes: Object.fromEntries(
+          Object.entries(f.attributes).filter(([field]) => outFields.includes(field)),
+        ),
+      };
+    }),
   };
 };
 
@@ -9639,6 +9644,681 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       ).toBeUndefined();
       expect(requestedLayers()).toEqual([INCORPORATED_LAYER, CDP_LAYER, COUNTY_LAYER]);
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+});
+
+/**
+ * #161: TIGERweb feature elements without a plain-object `attributes` record (`{}`, `null`,
+ * primitives, arrays, `attributes: null`, `attributes: []`) and `findMatches` rows lacking both a
+ * non-empty `NAME` and `spec.codeField` (`attributes: {}`) must degrade cleanly as
+ * `resolution_unavailable` / incomplete layer searches rather than crashing with `-32603`,
+ * misreporting `no_match`, or emitting empty-string `ambiguous_name` candidates.
+ */
+describe('GeographyService — malformed TIGERweb feature rows (#161)', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDP = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const SUBDIVISION = 'Places_CouSub_ConCity_SubMCD/MapServer/1';
+  const COUNTY = 'State_County/MapServer/1';
+  const CBSA_METRO = 'CBSA/MapServer/3';
+  const ZCTA_LAYER = 'PUMA_TAD_TAZ_UGA_ZCTA/MapServer/1';
+  const ECON_INCORPORATED = 'Econ/EconPlaces/MapServer/2';
+  const ECON_CDP = 'Econ/EconPlaces/MapServer/3';
+  const PLACES_2022 = 'tigerWMS_ACS2022/MapServer/24';
+  const CDPS_2022 = 'tigerWMS_ACS2022/MapServer/26';
+  const COUSUBS_2022 = 'tigerWMS_ACS2022/MapServer/18';
+  const COUNTIES_2022 = 'tigerWMS_ACS2022/MapServer/78';
+
+  const NEW_HARTFORD_CDP = {
+    attributes: {
+      NAME: 'New Hartford Center CDP',
+      BASENAME: 'New Hartford Center',
+      STATE: '09',
+      PLACE: '51420',
+    },
+  };
+  const NEW_HARTFORD_TOWN = {
+    attributes: {
+      NAME: 'New Hartford town',
+      BASENAME: 'New Hartford',
+      STATE: '09',
+      COUNTY: '160',
+      COUSUB: '51350',
+      FUNCSTAT: 'A',
+    },
+  };
+  const WEST_HARTFORD_CDP = {
+    attributes: {
+      NAME: 'West Hartford CDP',
+      BASENAME: 'West Hartford',
+      STATE: '09',
+      PLACE: '82660',
+    },
+  };
+  const WEST_HARTFORD_TOWN = {
+    attributes: {
+      NAME: 'West Hartford town',
+      BASENAME: 'West Hartford',
+      STATE: '09',
+      COUNTY: '110',
+      COUSUB: '82590',
+      FUNCSTAT: 'A',
+    },
+  };
+  const BROAD_ST_ADDRESS = '400 Broad St, Seattle, WA 98109';
+  const BROAD_ST_GEOCODED = {
+    result: {
+      addressMatches: [
+        {
+          matchedAddress: '400 BROAD ST, SEATTLE, WA, 98109',
+          geographies: { 'Census Tracts': [{ STATE: '53', COUNTY: '033', TRACT: '007101' }] },
+        },
+      ],
+    },
+  };
+  const SEATTLE_POLYGON = {
+    spatialReference: { wkid: 102100 },
+    features: [
+      {
+        attributes: { PLACE: '63000' },
+        geometry: {
+          rings: [
+            [
+              [0, 0],
+              [0, 1],
+              [1, 0],
+              [0, 0],
+            ],
+          ],
+        },
+      },
+    ],
+  };
+
+  /** Live-captured Stage 0 routes for "W Hartford, CT". */
+  const routeWHartfordStage0 = () => {
+    route(CDP, "UPPER(NAME) LIKE '%W HARTFORD%' AND STATE='09'", {
+      features: [NEW_HARTFORD_CDP],
+    });
+    route(SUBDIVISION, "UPPER(NAME) LIKE '%W HARTFORD%' AND STATE='09' AND COUSUB<>'00000'", {
+      features: [NEW_HARTFORD_TOWN],
+    });
+  };
+
+  const routeWHartfordWildcardWin = () => {
+    route(
+      SUBDIVISION,
+      `${wildcardWhere(['WEST_H_RTF_RD'], " AND STATE='09'")} AND COUSUB<>'00000'`,
+      { features: [WEST_HARTFORD_TOWN] },
+    );
+  };
+
+  const MALFORMED_ELEMENTS: ReadonlyArray<[label: string, body: unknown]> = [
+    ['an empty feature object ({})', { features: [{}] }],
+    ['a null feature element', { features: [null] }],
+    ['a numeric feature element', { features: [42] }],
+    ['a string feature element', { features: ['x'] }],
+    ['an array feature element', { features: [[]] }],
+    ['null attributes', { features: [{ attributes: null }] }],
+    ['array attributes', { features: [{ attributes: [] }] }],
+    ['primitive attributes', { features: [{ attributes: 'bad' }] }],
+    ['a valid row mixed with null', { features: [WEST_HARTFORD_TOWN, null] }],
+  ];
+
+  const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.map((c) => c.text ?? '').join('\n');
+
+  describe('characterization — valid rows and empty responses stay intact', () => {
+    it('replays the live-captured 9-request W Hartford, CT trace cleanly without warning', async () => {
+      routeWHartfordStage0();
+      route(CDP, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", {
+        features: [WEST_HARTFORD_CDP],
+      });
+      route(SUBDIVISION, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09' AND COUSUB<>'00000'", {
+        features: [WEST_HARTFORD_TOWN],
+      });
+
+      const result = await runToolContract(censusResolveGeography, { name: 'W Hartford, CT' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        name: 'West Hartford town',
+        geography_type: 'county subdivision',
+        state_fips: '09',
+        county_fips: '110',
+        county_subdivision_fips: '82590',
+        fips_summary: '82590',
+      });
+      expect(textOf(result)).toContain('West Hartford town');
+      expect(textOf(result)).toContain('`82590`');
+      expect(requestedUrls).toHaveLength(9);
+    });
+
+    it('accepts valid rows carrying extra attributes', async () => {
+      const fetchStub = vi.mocked(globalThis.fetch);
+      fetchStub.mockImplementation((url) => {
+        requestedUrls.push(String(url));
+        const href = String(url);
+        return Promise.resolve(
+          Response.json({
+            features: href.includes(INCORPORATED)
+              ? [
+                  {
+                    attributes: {
+                      NAME: 'Seattle city',
+                      BASENAME: 'Seattle',
+                      STATE: '53',
+                      PLACE: '63000',
+                      OBJECTID: 123,
+                      EXTRA_NOTE: 'extra',
+                      EMPTY_META: null,
+                    },
+                  },
+                ]
+              : [],
+          }),
+        );
+      });
+
+      const result = await runToolContract(censusResolveGeography, { name: 'Seattle, WA' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        name: 'Seattle city',
+        geography_type: 'place',
+        state_fips: '53',
+        place_fips: '63000',
+        fips_summary: '63000',
+      });
+      expect(requestedUrls).toHaveLength(2);
+    });
+
+    it('preserves rows with codeField only (missing NAME) via attrs.NAME ?? name', async () => {
+      route(ZCTA_LAYER, "GEOID='98109'", {
+        features: [{ attributes: { GEOID: '98109' } }],
+      });
+
+      const zcta = await resolve('98109');
+      expect(zcta).toEqual({
+        name: '98109',
+        geographyType: 'zip code tabulation area',
+        fipsSummary: '98109',
+      });
+
+      route(INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
+        features: [{ attributes: { STATE: '53', PLACE: '63000' } }],
+      });
+
+      const place = await resolve('Seattle, WA', 'place');
+      expect(place).toMatchObject({
+        name: 'Seattle, WA',
+        geographyType: 'place',
+        stateFips: '53',
+        placeFips: '63000',
+        fipsSummary: '63000',
+      });
+      expect(place).not.toHaveProperty('respellingUnavailable');
+    });
+
+    it('preserves rows with numeric codeField only and zero-pads them', async () => {
+      route(COUNTY, "UPPER(NAME) LIKE '%WASHINGTON%' AND STATE='05'", {
+        features: [{ attributes: { STATE: 5, COUNTY: 143 } }],
+      });
+
+      const county = await resolve('Washington, AR', 'county');
+      expect(county).toMatchObject({
+        name: 'Washington, AR',
+        geographyType: 'county',
+        stateFips: '05',
+        countyFips: '143',
+        fipsSummary: '143',
+      });
+    });
+
+    it('preserves rows with NAME only (missing codeField) as non-retryable missing-code errors', async () => {
+      route(INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
+        features: [{ attributes: { NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53' } }],
+      });
+
+      await expect(resolve('Seattle, WA', 'place')).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: 'TIGERweb returned a place row without its PLACE code.',
+        data: { reason: 'resolution_unavailable', retryable: false },
+      });
+    });
+
+    it('keeps {"features":[]} as a completed empty search with no warning', async () => {
+      routeWHartfordStage0();
+      routeWHartfordWildcardWin();
+
+      const result = await runToolContract(censusResolveGeography, { name: 'W Hartford, CT' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        name: 'West Hartford town',
+        county_subdivision_fips: '82590',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      await expect(resolve('Nonexistentville, WA', 'place')).rejects.toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'no_match' },
+      });
+    });
+
+    it('keeps valid multi-county economicPlaceCounty boundary and intersection rows unchanged', async () => {
+      route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%AUBURN%' AND STATE='53'", {
+        features: [
+          feature({ NAME: 'Auburn city', BASENAME: 'Auburn', STATE: '53', PLACE: '03180' }),
+        ],
+      });
+      route(PLACES_2022, "STATE='53' AND PLACE='03180'", {
+        spatialReference: { wkid: 102100 },
+        features: [
+          {
+            attributes: { PLACE: '03180' },
+            geometry: SEATTLE_POLYGON.features[0]?.geometry,
+          },
+        ],
+      });
+      route(COUNTIES_2022, "STATE='53'", {
+        features: [feature({ COUNTY: '033' }), feature({ COUNTY: '053' })],
+      });
+
+      const result = await resolve('Auburn, WA', 'economic place');
+      expect(result).toEqual({
+        name: 'Auburn city',
+        geographyType: 'economic place',
+        stateFips: '53',
+        placeFips: '03180',
+        fipsSummary: '00003180',
+      });
+      expect(requestedUrls).toHaveLength(5);
+    });
+  });
+
+  describe('malformed feature elements in layerFeatures', () => {
+    it.each(MALFORMED_ELEMENTS)(
+      'clears the warning on W Hartford, CT when WEST HARTFORD returns %s and a later spelling wins',
+      async (_label, malformed) => {
+        routeWHartfordStage0();
+        route(INCORPORATED, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", malformed);
+        route(CDP, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", malformed);
+        route(COUNTY, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", malformed);
+        route(
+          SUBDIVISION,
+          "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09' AND COUSUB<>'00000'",
+          malformed,
+        );
+        routeWHartfordWildcardWin();
+
+        const result = await runToolContract(censusResolveGeography, { name: 'W Hartford, CT' });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toEqual({
+          name: 'West Hartford town',
+          geography_type: 'county subdivision',
+          state_fips: '09',
+          county_fips: '110',
+          county_subdivision_fips: '82590',
+          fips_summary: '82590',
+        });
+        expect(result.structuredContent).not.toHaveProperty('notice');
+        expect(textOf(result)).not.toContain('incomplete');
+      },
+    );
+
+    it.each(MALFORMED_ELEMENTS)(
+      'keeps New Hartford Center CDP with an incomplete-search warning on both surfaces when WEST HARTFORD returns %s and no later spelling wins',
+      async (_label, malformed) => {
+        routeWHartfordStage0();
+        route(INCORPORATED, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", malformed);
+        route(CDP, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", malformed);
+        route(COUNTY, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", malformed);
+        route(
+          SUBDIVISION,
+          "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09' AND COUSUB<>'00000'",
+          malformed,
+        );
+
+        const result = await runToolContract(censusResolveGeography, { name: 'W Hartford, CT' });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          name: 'New Hartford Center CDP',
+          geography_type: 'place',
+          state_fips: '09',
+          place_fips: '51420',
+          fips_summary: '51420',
+          notice: expect.stringContaining('inside a word'),
+        });
+        const notice = (result.structuredContent as { notice: string }).notice;
+        expect(notice).toContain('TIGERweb search was incomplete');
+        expect(readNotice(result)).toBe(notice);
+      },
+    );
+
+    it.each(MALFORMED_ELEMENTS)(
+      'returns resolution_unavailable on primary place lookup when TIGERweb returns %s',
+      async (_label, malformed) => {
+        route(INCORPORATED, "UPPER(NAME) LIKE '%NONEXISTENTVILLE%' AND STATE='53'", malformed);
+        route(CDP, "UPPER(NAME) LIKE '%NONEXISTENTVILLE%' AND STATE='53'", malformed);
+
+        const result = await runToolContract(censusResolveGeography, {
+          name: 'Nonexistentville, WA',
+          geography_type: 'place',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            data: { reason: 'resolution_unavailable' },
+          },
+        });
+        expect(textOf(result)).toContain('reason resolution_unavailable');
+      },
+    );
+
+    it.each([
+      ['{}', { features: [{}] }],
+      ['null', { features: [null] }],
+      ['attributes: null', { features: [{ attributes: null }] }],
+      ['attributes: []', { features: [{ attributes: [] }] }],
+    ] as const)(
+      'returns resolution_unavailable on CBSA lookup (filterByStateInName) when TIGERweb returns %s',
+      async (_label, malformed) => {
+        route(CBSA_METRO, "UPPER(NAME) LIKE '%SEATTLE%'", malformed);
+
+        await expect(
+          resolve('Seattle, WA', 'metropolitan statistical area/micropolitan statistical area'),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'resolution_unavailable' },
+        });
+      },
+    );
+
+    it.each([
+      ['{}', { features: [{}] }],
+      ['null', { features: [null] }],
+      ['attributes: []', { features: [{ attributes: [] }] }],
+      ['attributes: {}', { features: [{ attributes: {} }] }],
+    ] as const)(
+      'falls back to the geocoder with nameLookupUnavailable when a numbered-name lookup returns %s',
+      async (_label, malformed) => {
+        route('', '', BROAD_ST_GEOCODED);
+        route(INCORPORATED, "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE%' AND STATE='53'", malformed);
+        route(CDP, "UPPER(NAME) LIKE '%400 BROAD ST, SEATTLE%' AND STATE='53'", malformed);
+
+        const result = await runToolContract(censusResolveGeography, {
+          name: BROAD_ST_ADDRESS,
+          geography_type: 'place',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          geography_type: 'tract',
+          state_fips: '53',
+          county_fips: '033',
+          tract_fips: '007101',
+        });
+        const notice = readNotice(result);
+        expect(result.structuredContent).toMatchObject({ notice });
+        expect(notice).toContain('no usable feature list');
+        expect(notice).toContain('street address');
+      },
+    );
+
+    it.each([
+      ['{}', { features: [{}] }],
+      ['null', { features: [null] }],
+      ['attributes: null', { features: [{ attributes: null }] }],
+      ['attributes: []', { features: [{ attributes: [] }] }],
+      ['attributes: {}', { features: [{ attributes: {} }] }],
+    ] as const)(
+      'degrades namesakeSubdivisions to unavailable on both surfaces when the subdivision layer returns %s',
+      async (_label, malformed) => {
+        route(COUNTY, "UPPER(NAME) LIKE '%PLYMOUTH%' AND STATE='25'", {
+          features: [
+            feature({ NAME: 'Plymouth County', BASENAME: 'Plymouth', STATE: '25', COUNTY: '023' }),
+          ],
+        });
+        route(
+          SUBDIVISION,
+          "UPPER(NAME) LIKE '%PLYMOUTH%' AND STATE='25' AND COUSUB<>'00000'",
+          malformed,
+        );
+
+        const result = await runToolContract(censusResolveGeography, { name: 'Plymouth, MA' });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          name: 'Plymouth County',
+          geography_type: 'county',
+          state_fips: '25',
+          county_fips: '023',
+          fips_summary: '023',
+        });
+        const notice = readNotice(result);
+        expect(result.structuredContent).toMatchObject({ notice });
+        expect(notice).toContain('Whether a county subdivision with its own government');
+        expect(notice).not.toContain('inside a word');
+      },
+    );
+  });
+
+  describe('economicPlaceCounty malformed and incomplete rows', () => {
+    it.each([
+      ['{}', { features: [{}] }],
+      ['null', { features: [null] }],
+      ['attributes: null', { features: [{ attributes: null }] }],
+      ['attributes: []', { features: [{ attributes: [] }] }],
+      ['valid county mixed with null', { features: [feature({ COUNTY: '033' }), null] }],
+      [
+        'valid county mixed with empty attributes',
+        { features: [feature({ COUNTY: '033' }), { attributes: {} }] },
+      ],
+    ] as const)(
+      'throws resolution_unavailable when county intersection returns %s',
+      async (_label, malformed) => {
+        route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
+          features: [
+            feature({ NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53', PLACE: '63000' }),
+          ],
+        });
+        route(PLACES_2022, "STATE='53' AND PLACE='63000'", SEATTLE_POLYGON);
+        route(COUNTIES_2022, "STATE='53'", malformed);
+
+        await expect(resolve('Seattle, WA', 'economic place')).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'resolution_unavailable' },
+        });
+      },
+    );
+
+    it.each([
+      ['{}', { features: [{}] }],
+      ['null', { features: [null] }],
+      ['attributes: []', { features: [{ attributes: [] }] }],
+      ['attributes: {} (missing COUNTY)', { features: [{ attributes: {} }] }],
+    ] as const)(
+      'throws resolution_unavailable (never no_match) when subdivision fallback returns %s',
+      async (_label, malformed) => {
+        route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%EDISON%' AND STATE='34'", {
+          features: [
+            feature({ NAME: 'Edison township', BASENAME: 'Edison', STATE: '34', PLACE: '20230' }),
+          ],
+        });
+        route(COUSUBS_2022, "STATE='34' AND COUSUB='20230'", malformed);
+
+        await expect(resolve('Edison, NJ', 'economic place')).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'resolution_unavailable' },
+        });
+      },
+    );
+
+    it.each([
+      ['null', { features: [null] }],
+      ['{}', { features: [{}] }],
+      ['attributes: null', { features: [{ attributes: null }] }],
+      ['attributes: {} without geometry', { features: [{ attributes: {} }] }],
+    ] as const)(
+      'throws resolution_unavailable (never no_match) when CDP boundary returns %s',
+      async (_label, malformed) => {
+        route(ECON_CDP, "UPPER(NAME) LIKE '%SUNNYSLOPE%' AND STATE='53'", {
+          features: [
+            feature({
+              NAME: 'Sunnyslope CDP',
+              BASENAME: 'Sunnyslope',
+              STATE: '53',
+              PLACE: '68785',
+            }),
+          ],
+        });
+        route(CDPS_2022, "STATE='53' AND PLACE='68785'", malformed);
+
+        await expect(resolve('Sunnyslope, WA', 'economic place')).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'resolution_unavailable' },
+        });
+      },
+    );
+
+    it('falls back to subdivision county when incorporated boundary has a malformed row, and fails unavailable if subdivision is empty', async () => {
+      route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%EDISON%' AND STATE='34'", {
+        features: [
+          feature({ NAME: 'Edison township', BASENAME: 'Edison', STATE: '34', PLACE: '20230' }),
+        ],
+      });
+      route(PLACES_2022, "STATE='34' AND PLACE='20230'", { features: [null] });
+      route(COUSUBS_2022, "STATE='34' AND COUSUB='20230'", {
+        features: [feature({ COUNTY: '023' })],
+      });
+
+      await expect(resolve('Edison, NJ', 'economic place')).resolves.toMatchObject({
+        fipsSummary: '02320230',
+      });
+
+      route(ECON_INCORPORATED, "UPPER(NAME) LIKE '%GONE%' AND STATE='53'", {
+        features: [feature({ NAME: 'Gone city', BASENAME: 'Gone', STATE: '53', PLACE: '99990' })],
+      });
+      route(PLACES_2022, "STATE='53' AND PLACE='99990'", { features: [{}] });
+
+      await expect(resolve('Gone, WA', 'economic place')).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'resolution_unavailable' },
+      });
+    });
+  });
+
+  describe('Finding 161-A — findMatches rejects rows lacking both NAME and codeField', () => {
+    it('does not short-circuit retryTerms on W Hartford, CT when WEST HARTFORD returns empty attributes', async () => {
+      routeWHartfordStage0();
+      route(INCORPORATED, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", {
+        features: [{ attributes: {} }],
+      });
+      route(CDP, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", {
+        features: [{ attributes: {} }],
+      });
+      route(COUNTY, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", {
+        features: [{ attributes: {} }],
+      });
+      route(SUBDIVISION, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09' AND COUSUB<>'00000'", {
+        features: [{ attributes: {} }],
+      });
+      routeWHartfordWildcardWin();
+
+      const result = await runToolContract(censusResolveGeography, { name: 'W Hartford, CT' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        name: 'West Hartford town',
+        geography_type: 'county subdivision',
+        state_fips: '09',
+        county_fips: '110',
+        county_subdivision_fips: '82590',
+        fips_summary: '82590',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('warns on both surfaces when WEST HARTFORD returns empty attributes and no later spelling wins', async () => {
+      routeWHartfordStage0();
+      route(INCORPORATED, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", {
+        features: [{ attributes: {} }],
+      });
+      route(CDP, "UPPER(NAME) LIKE '%WEST HARTFORD%' AND STATE='09'", {
+        features: [{ attributes: {} }],
+      });
+
+      const result = await runToolContract(censusResolveGeography, { name: 'W Hartford, CT' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        name: 'New Hartford Center CDP',
+        state_fips: '09',
+        place_fips: '51420',
+        notice: expect.stringContaining('inside a word'),
+      });
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toContain('TIGERweb search was incomplete');
+      expect(readNotice(result)).toBe(notice);
+    });
+
+    it.each([
+      ['empty attributes {}', { features: [{ attributes: {} }] }],
+      ['blank NAME and PLACE', { features: [{ attributes: { NAME: '   ', PLACE: '' } }] }],
+      [
+        'BASENAME only without NAME or PLACE',
+        { features: [{ attributes: { BASENAME: 'Foo', STATE: '53' } }] },
+      ],
+    ] as const)(
+      'returns resolution_unavailable instead of empty-string ambiguous_name candidates for multi-layer %s',
+      async (_label, malformed) => {
+        route(INCORPORATED, "UPPER(NAME) LIKE '%NONEXISTENTVILLE%' AND STATE='53'", malformed);
+        route(CDP, "UPPER(NAME) LIKE '%NONEXISTENTVILLE%' AND STATE='53'", malformed);
+
+        const result = await runToolContract(censusResolveGeography, {
+          name: 'Nonexistentville, WA',
+          geography_type: 'place',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            data: { reason: 'resolution_unavailable' },
+          },
+        });
+        expect(textOf(result)).not.toContain('ambiguous_name');
+      },
+    );
+
+    it('lets a valid sibling layer win when the other layer of a multi-layer level returns a malformed row', async () => {
+      route(INCORPORATED, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
+        features: [
+          feature({ NAME: 'Seattle city', BASENAME: 'Seattle', STATE: '53', PLACE: '63000' }),
+        ],
+      });
+      route(CDP, "UPPER(NAME) LIKE '%SEATTLE%' AND STATE='53'", {
+        features: [{ attributes: {} }],
+      });
+
+      const result = await runToolContract(censusResolveGeography, {
+        name: 'Seattle, WA',
+        geography_type: 'place',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        name: 'Seattle city',
+        geography_type: 'place',
+        state_fips: '53',
+        place_fips: '63000',
+        fips_summary: '63000',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
     });
   });
 });

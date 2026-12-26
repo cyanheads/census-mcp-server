@@ -35,6 +35,13 @@ import type {
   TigerwebResponse,
 } from './types.js';
 import { ADDRESS_AREA_FIELDS, GEOGRAPHY_TYPES } from './types.js';
+import {
+  currentPostalCode,
+  STATE_ABBR_TO_FIPS,
+  STATE_FIPS_TO_ABBR,
+  STATE_NAME_TO_ABBR,
+  statePostalCode,
+} from './us-states.js';
 
 /** Root of the TIGERweb ArcGIS services — the `TIGERweb` folder and the `Econ` folder beside it. */
 const TIGERWEB_SERVICES = 'https://tigerweb.geo.census.gov/arcgis/rest/services';
@@ -484,80 +491,6 @@ const TIGERWEB_LAYERS = {
   },
 } satisfies Record<GeographyType, TigerwebLayerSpec>;
 
-/** States, DC, and territories — the single source for the FIPS/abbreviation/name lookups below. */
-const US_STATES: ReadonlyArray<{ abbr: string; fips: string; name: string }> = [
-  { abbr: 'AL', fips: '01', name: 'Alabama' },
-  { abbr: 'AK', fips: '02', name: 'Alaska' },
-  { abbr: 'AZ', fips: '04', name: 'Arizona' },
-  { abbr: 'AR', fips: '05', name: 'Arkansas' },
-  { abbr: 'CA', fips: '06', name: 'California' },
-  { abbr: 'CO', fips: '08', name: 'Colorado' },
-  { abbr: 'CT', fips: '09', name: 'Connecticut' },
-  { abbr: 'DE', fips: '10', name: 'Delaware' },
-  { abbr: 'DC', fips: '11', name: 'District of Columbia' },
-  { abbr: 'FL', fips: '12', name: 'Florida' },
-  { abbr: 'GA', fips: '13', name: 'Georgia' },
-  { abbr: 'HI', fips: '15', name: 'Hawaii' },
-  { abbr: 'ID', fips: '16', name: 'Idaho' },
-  { abbr: 'IL', fips: '17', name: 'Illinois' },
-  { abbr: 'IN', fips: '18', name: 'Indiana' },
-  { abbr: 'IA', fips: '19', name: 'Iowa' },
-  { abbr: 'KS', fips: '20', name: 'Kansas' },
-  { abbr: 'KY', fips: '21', name: 'Kentucky' },
-  { abbr: 'LA', fips: '22', name: 'Louisiana' },
-  { abbr: 'ME', fips: '23', name: 'Maine' },
-  { abbr: 'MD', fips: '24', name: 'Maryland' },
-  { abbr: 'MA', fips: '25', name: 'Massachusetts' },
-  { abbr: 'MI', fips: '26', name: 'Michigan' },
-  { abbr: 'MN', fips: '27', name: 'Minnesota' },
-  { abbr: 'MS', fips: '28', name: 'Mississippi' },
-  { abbr: 'MO', fips: '29', name: 'Missouri' },
-  { abbr: 'MT', fips: '30', name: 'Montana' },
-  { abbr: 'NE', fips: '31', name: 'Nebraska' },
-  { abbr: 'NV', fips: '32', name: 'Nevada' },
-  { abbr: 'NH', fips: '33', name: 'New Hampshire' },
-  { abbr: 'NJ', fips: '34', name: 'New Jersey' },
-  { abbr: 'NM', fips: '35', name: 'New Mexico' },
-  { abbr: 'NY', fips: '36', name: 'New York' },
-  { abbr: 'NC', fips: '37', name: 'North Carolina' },
-  { abbr: 'ND', fips: '38', name: 'North Dakota' },
-  { abbr: 'OH', fips: '39', name: 'Ohio' },
-  { abbr: 'OK', fips: '40', name: 'Oklahoma' },
-  { abbr: 'OR', fips: '41', name: 'Oregon' },
-  { abbr: 'PA', fips: '42', name: 'Pennsylvania' },
-  { abbr: 'RI', fips: '44', name: 'Rhode Island' },
-  { abbr: 'SC', fips: '45', name: 'South Carolina' },
-  { abbr: 'SD', fips: '46', name: 'South Dakota' },
-  { abbr: 'TN', fips: '47', name: 'Tennessee' },
-  { abbr: 'TX', fips: '48', name: 'Texas' },
-  { abbr: 'UT', fips: '49', name: 'Utah' },
-  { abbr: 'VT', fips: '50', name: 'Vermont' },
-  { abbr: 'VA', fips: '51', name: 'Virginia' },
-  { abbr: 'WA', fips: '53', name: 'Washington' },
-  { abbr: 'WV', fips: '54', name: 'West Virginia' },
-  { abbr: 'WI', fips: '55', name: 'Wisconsin' },
-  { abbr: 'WY', fips: '56', name: 'Wyoming' },
-  { abbr: 'AS', fips: '60', name: 'American Samoa' },
-  { abbr: 'GU', fips: '66', name: 'Guam' },
-  { abbr: 'MP', fips: '69', name: 'Commonwealth of the Northern Mariana Islands' },
-  { abbr: 'PR', fips: '72', name: 'Puerto Rico' },
-  { abbr: 'VI', fips: '78', name: 'United States Virgin Islands' },
-];
-
-/**
- * Everyday spellings of the territories, whose TIGERweb `NAME` is the long legal form, and Hawaii
- * as written with its ʻokina, or an apostrophe for it ("Hawaiʻi", "Hawai'i"; a curly one reads as
- * straight).
- */
-const STATE_NAME_ALIASES: Record<string, string> = {
-  'northern mariana islands': 'MP',
-  'us virgin islands': 'VI',
-  'u.s. virgin islands': 'VI',
-  'virgin islands': 'VI',
-  hawaiʻi: 'HI',
-  "hawai'i": 'HI',
-};
-
 /**
  * New York City's five boroughs, keyed by their folded name, each coextensive with one New York
  * county — TIGERweb holds exactly one county subdivision, the borough, in each of the five. Three
@@ -590,35 +523,6 @@ const CONNECTICUT_COUNTIES_BEFORE_2022 = new Map<string, { name: string; countyF
   ['new london', { name: 'New London County', countyFips: '011' }],
   ['tolland', { name: 'Tolland County', countyFips: '013' }],
   ['windham', { name: 'Windham County', countyFips: '015' }],
-]);
-
-/** Two-letter postal abbreviation → 2-digit state FIPS, for WHERE clauses on non-state layers. */
-const STATE_ABBR_TO_FIPS: Record<string, string> = Object.fromEntries(
-  US_STATES.map((s) => [s.abbr, s.fips]),
-);
-
-/**
- * Retired postal codes still read as the state they named: CM, the Northern Mariana Islands' code
- * until MP replaced it.
- */
-const POSTAL_CODE_ALIASES: ReadonlyMap<string, string> = new Map([['CM', 'MP']]);
-
-/** The current postal code an uppercase two-letter code reads as — itself, or the code it was retired for. */
-const currentPostalCode = (code: string) => POSTAL_CODE_ALIASES.get(code) ?? code;
-
-/** 2-digit state FIPS → postal abbreviation, for naming the state on layers without `STUSAB`. */
-const STATE_FIPS_TO_ABBR: Record<string, string> = Object.fromEntries(
-  US_STATES.map((s) => [s.fips, s.abbr]),
-);
-
-/**
- * Lowercased full state name → postal abbreviation, for detecting spelled-out state inputs. A
- * `Map`, since the key is the caller's text: on an object, "constructor" and "__proto__" would
- * read as states.
- */
-const STATE_NAME_TO_ABBR = new Map<string, string>([
-  ...US_STATES.map((s): [string, string] => [s.name.toLowerCase(), s.abbr]),
-  ...Object.entries(STATE_NAME_ALIASES),
 ]);
 
 /** An AP abbreviation as {@link AP_ABBREVIATIONS} keys it: lowercase, its periods and spaces dropped. */
@@ -680,16 +584,6 @@ const AP_SEGMENT = /^(?:W\.? ?Va|[A-Za-z]+)\.?$/i;
  */
 const apSegmentState = (segment: string) =>
   AP_SEGMENT.test(segment) ? AP_ABBREVIATIONS.get(apKey(segment)) : undefined;
-
-/**
- * The postal code a whole name reads as a state by — an uppercase two-letter code as given, or a
- * legal name or territory alias in any case — which auto-detects the state level and which the
- * state layer is then searched by.
- */
-const statePostalCode = (trimmed: string): string | undefined =>
-  /^[A-Z]{2}$/.test(trimmed)
-    ? currentPostalCode(trimmed)
-    : STATE_NAME_TO_ABBR.get(trimmed.toLowerCase());
 
 /** Candidates listed in an `ambiguous_name` error. */
 const MAX_CANDIDATES = 10;
@@ -842,16 +736,44 @@ interface LayerSearch {
   unavailable?: McpError;
 }
 
-/** A completed query with no matches has an empty features array. */
-function layerFeatures(response: TigerwebResponse, search?: LayerSearch): TigerwebFeature[] {
-  if (Array.isArray(response?.features)) return response.features;
-  const error = serviceUnavailable('TIGERweb returned no feature list for the layer.', {
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isTigerwebFeature = (value: unknown): value is TigerwebFeature =>
+  isPlainObject(value) && isPlainObject(value.attributes);
+
+const hasNonEmptyString = (value: unknown): boolean =>
+  typeof value === 'string' && value.trim().length > 0;
+
+/**
+ * Every `findMatches` layer requests both `NAME` and its level's `codeField`; a row carrying
+ * neither (such as `{ attributes: {} }`) is incomplete rather than a matchable geography.
+ */
+const hasLayerIdentity = (attrs: TigerwebFeature['attributes'], codeField: string): boolean => {
+  if (hasNonEmptyString(attrs.NAME)) return true;
+  const code = attrs[codeField];
+  return hasNonEmptyString(code) || (typeof code === 'number' && Number.isFinite(code));
+};
+
+function unusableLayer(message: string, search?: LayerSearch): TigerwebFeature[] {
+  const error = serviceUnavailable(message, {
     reason: 'resolution_unavailable',
     recovery: { hint: 'Try the full name or another geography type.' },
   });
   if (!search) throw error;
   search.unavailable = error;
   return [];
+}
+
+/** A completed query with no matches has an empty features array. */
+function layerFeatures(response: TigerwebResponse, search?: LayerSearch): TigerwebFeature[] {
+  if (!isPlainObject(response) || !Array.isArray(response.features)) {
+    return unusableLayer('TIGERweb returned no feature list for the layer.', search);
+  }
+  if (!response.features.every(isTigerwebFeature)) {
+    return unusableLayer('TIGERweb returned a malformed feature row for the layer.', search);
+  }
+  return response.features;
 }
 
 /**
@@ -2197,7 +2119,15 @@ export class GeographyService {
           ctx,
           { ...(singleAttempt && { singleAttempt }) },
         );
-        return layerFeatures(response, opts.layerSearch).map((f) => ({ ...f, layer }));
+        const rows = layerFeatures(response, opts.layerSearch);
+        if (!rows.every((f) => hasLayerIdentity(f.attributes, spec.codeField))) {
+          unusableLayer(
+            'TIGERweb returned an incomplete feature row for the layer.',
+            opts.layerSearch,
+          );
+          return [];
+        }
+        return rows.map((f) => ({ ...f, layer }));
       }),
     );
     const fetched = perLayer.flat();
@@ -2335,7 +2265,22 @@ export class GeographyService {
       { returnGeometry: true },
     );
     const layerSearch: LayerSearch = {};
-    const geometry = layerFeatures(boundary, layerSearch)[0]?.geometry;
+    const boundaryFeatures = layerFeatures(boundary, layerSearch);
+    const geometry = boundaryFeatures[0]?.geometry;
+    if (boundaryFeatures.length > 0 && !geometry) {
+      unusableLayer('TIGERweb returned a boundary row without geometry.', layerSearch);
+    }
+
+    const economicPlaceUnavailable = (message: string) =>
+      serviceUnavailable(
+        message,
+        {
+          reason: 'resolution_unavailable',
+          retryable: false,
+          recovery: { hint: economicPlaceListing(`"${stateFips}"`) },
+        },
+        { literals: ['*', stateFips] },
+      );
 
     if (geometry) {
       const url = `${TIGERWEB_SERVICES}/${service}/MapServer/${counties}/query`;
@@ -2355,19 +2300,19 @@ export class GeographyService {
           f: 'json',
         }),
       });
-      const codes = layerFeatures(within).flatMap((f) => {
+      const withinFeatures = layerFeatures(within);
+      const codes = withinFeatures.flatMap((f) => {
         const code = this.levelCode(f.attributes, 'COUNTY', 3);
         return code ? [code] : [];
       });
+      if (codes.length < withinFeatures.length) {
+        throw economicPlaceUnavailable(
+          `TIGERweb returned a county intersection row for place ${placeFips} of state ${stateFips} without its COUNTY code.`,
+        );
+      }
       if (codes.length === 0) {
-        throw serviceUnavailable(
+        throw economicPlaceUnavailable(
           `TIGERweb placed place ${placeFips} of state ${stateFips} in no county.`,
-          {
-            reason: 'resolution_unavailable',
-            retryable: false,
-            recovery: { hint: economicPlaceListing(`"${stateFips}"`) },
-          },
-          { literals: ['*', stateFips] },
         );
       }
       return codes.length === 1 ? codes[0] : '000';
@@ -2383,8 +2328,14 @@ export class GeographyService {
       'COUNTY',
       ctx,
     );
-    const attrs = layerFeatures(subdivision)[0]?.attributes;
+    const subdivisionFeatures = layerFeatures(subdivision);
+    const attrs = subdivisionFeatures[0]?.attributes;
     const county = attrs && this.levelCode(attrs, 'COUNTY', 3);
+    if (subdivisionFeatures.length > 0 && !county) {
+      throw economicPlaceUnavailable(
+        `TIGERweb returned a county subdivision row for place ${placeFips} of state ${stateFips} without its COUNTY code.`,
+      );
+    }
     if (!county && layerSearch.unavailable) throw layerSearch.unavailable;
     return county;
   }
@@ -2513,8 +2464,14 @@ export class GeographyService {
     length: number,
   ): string | undefined {
     const raw = attrs[field];
-    if (raw === undefined || raw === null || raw === '') return;
-    return String(raw).padStart(length, '0');
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      return trimmed === '' ? undefined : trimmed.padStart(length, '0');
+    }
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return String(raw).padStart(length, '0');
+    }
+    return undefined;
   }
 
   /**

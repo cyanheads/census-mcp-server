@@ -858,6 +858,10 @@ describe('censusResolveGeography', () => {
       false,
       "TIGERweb refused the place lookup of the name as given, so this is the Census Geocoder's match of the name read as a street address; the name was not checked at the place level.",
     ],
+    [
+      undefined,
+      "TIGERweb returned no usable feature list for the place lookup. This is the Census Geocoder's match for the street address. It is unclear whether trying again will help.",
+    ],
   ] as const)(
     'words the street-address fallback from whether the lookup failure was retryable (%s)',
     async (retryable, fallback) => {

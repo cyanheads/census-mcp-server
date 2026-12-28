@@ -19,8 +19,10 @@ import {
 } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusPredicateValue } from '@/services/census-api/types.js';
+import { isEstimateSeries } from '@/services/variable-cache/estimate-series.js';
 import type { CensusVariable } from '@/services/variable-cache/types.js';
 import {
+  DATASET_AVAILABLE_YEARS,
   describeNaicsSectorRange,
   getVariableCacheService,
   isFilterDimension,
@@ -206,7 +208,9 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     year: z
       .number()
       .optional()
-      .describe('Vintage year (default: latest available for the dataset).'),
+      .describe(
+        'Vintage year (default: latest available for the dataset). On SAIPE and SAHIE, year selects the estimate year.',
+      ),
     geography_level: z
       .string()
       .optional()
@@ -273,7 +277,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       .string()
       .describe('Label of the dimension itself (e.g., "Employment size of establishments code").'),
     dataset: z.string().describe('Dataset queried.'),
-    year: z.number().describe('Vintage year queried.'),
+    year: z.number().describe('Vintage or estimate year queried.'),
   }),
 
   enrichment: {
@@ -292,7 +296,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     source: z
       .string()
       .describe(
-        'Where the codes came from. "live_query" is a wildcard group-by against the data endpoint, which returns only codes the dataset publishes. "dataset_dictionary_verified" is the dataset\'s published value map with the codes it serves no rows for removed. Plain "dataset_dictionary" is that map unchecked — every code in it is declared by the dataset, but some of them return nothing at any geography, and the notice says why the check did not run.',
+        'Where the codes came from. "dataset_catalog" lists supported estimate years on SAIPE and SAHIE, including years absent from the Census dictionary. "live_query" is a wildcard group-by against the data endpoint, which returns only codes the dataset publishes. "dataset_dictionary_verified" is the dataset\'s published value map with the codes it serves no rows for removed. Plain "dataset_dictionary" is that map unchecked — every code in it is declared by the dataset, but some of them return nothing at any geography, and the notice says why the check did not run.',
       ),
     notice: z
       .string()
@@ -337,7 +341,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'year_not_available',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The dataset does not serve the requested vintage year.',
+      when: 'The dataset does not serve the requested vintage or estimate year.',
       thrownBy: 'service',
       recovery:
         'Retry with a year from available_years in census_list_datasets; the error names the years this dataset serves.',
@@ -432,7 +436,14 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     /** The dataset's own industry dimension, when it has one. */
     const naicsCode = dimensions.find((d) => NAICS_DIMENSION.test(d.code))?.code;
 
-    if (variable.values) {
+    if (isEstimateSeries(dataset) && predicate === 'YEAR') {
+      // SAIPE publishes more estimate years than its code list declares.
+      all = (DATASET_AVAILABLE_YEARS[dataset] ?? []).map((value) => ({
+        code: String(value),
+        label: String(value),
+      }));
+      source = 'dataset_catalog';
+    } else if (variable.values) {
       const declared = Object.entries(variable.values)
         .map(([code, label]) => ({ code, label }))
         .sort((a, b) => a.code.localeCompare(b.code));
@@ -566,6 +577,10 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
         : '';
       notices.push(
         `These codes cover geography level "${geographyLevel}"; codes can vary by geography level, industry and individual geography.${recordDefaults ? ` ${recordDefaults}` : ''} Keep geography_level unchanged when following nextOffset.`,
+      );
+    } else if (source === 'dataset_catalog') {
+      notices.push(
+        'These are estimate years for the series as a whole. Individual geographies can have fewer years. Use year or predicates.YEAR, or request YEAR in variables without a year filter to list all years at a geography.',
       );
     } else if (input.geography_level?.trim()) {
       notices.push(

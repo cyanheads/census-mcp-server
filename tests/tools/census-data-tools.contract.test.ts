@@ -634,7 +634,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
   const ISLAND_AREA_WHERE =
     'of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.';
   const PUERTO_RICO_WHERE =
-    'every dataset here but acs/acs1/spp, ecnbasic, and nonemp publishes values for it.';
+    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, and timeseries/healthins/sahie publishes values for it.';
   const guamGap = (dataset: string, year: number) =>
     `${dataset} (${year}) publishes no values for Guam (state 66): ${ISLAND_AREA_WHERE}`;
   const WIDTH = 'The Census API matches each code literally';
@@ -7951,6 +7951,31 @@ describe('no error repeats itself between its message and its recovery hint (#62
         },
         {
           tool: definition,
+          reason: 'invalid_year_selector',
+          label: 'competing estimate years',
+          input: {
+            ...base,
+            dataset: 'timeseries/poverty/saipe',
+            variables: ['SAEMHI_PT'],
+            year: 2024,
+            predicates: { YEAR: '2020' },
+          },
+        },
+        {
+          tool: definition,
+          reason: 'request_too_long',
+          label: 'a predicate alone exceeds the encoded request budget',
+          input: {
+            ...base,
+            dataset: 'cbp',
+            year: 2023,
+            variables: ['ESTAB'],
+            predicates: { EMPSZES: '1'.repeat(7500) },
+          },
+          serve: serveCbp,
+        },
+        {
+          tool: definition,
           reason: 'predicate_not_supported',
           label: 'a predicate the dataset does not define',
           input: { ...base, predicates: { FOO: '1' } },
@@ -8803,7 +8828,13 @@ describe('a code a vintage draws differently from the resolver is named as a pos
   };
 
   /** The King County tracts and block groups a 2019 vintage publishes around Tract 71. */
-  const king2019 = (dataset = 'acs/acs5', year = 2019) =>
+  const king2019 = (dataset = 'acs/acs5', year = 2019) => {
+    // The original boundary guidance must survive an unavailable relationship file.
+    routes.push({
+      match: (url) =>
+        url.pathname === '/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_st53.txt',
+      respond: () => new Response(null, { status: 404 }),
+    });
     servePublished(dataset, year, [
       ['53', '033'],
       ['53', '033', '007000'],
@@ -8811,6 +8842,7 @@ describe('a code a vintage draws differently from the resolver is named as a pos
       ['53', '033', '007100', '1'],
       ['53', '033', '007100', '2'],
     ]);
+  };
 
   const hintOf = (result: { structuredContent?: unknown }) =>
     (errorOf(result).data.recovery as { hint: string }).hint;
@@ -9827,7 +9859,7 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     const description = censusQueryData.input.shape.geography_fips.description;
 
     expect(description).toContain(
-      'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen.',
+      'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), school district administrative area, state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen.',
     );
     expect(description).toContain(
       'Full GEOIDs spanning several states or counties also work in one call (with parents omitted or "*") on ucgid-capable vintages for county, county subdivision, block, tract, block group, place (except ecnbasic 2012/2017), economic place, and school districts; congressional and state legislative districts and vintages without ucgid (such as nonemp 1997–2007) still need one parent per call.',
@@ -10278,22 +10310,22 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     [
       'census_query_data geography_fips',
       censusQueryData.input.shape.geography_fips.description,
-      'except that dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on dec/pl 2000 such a 6-digit code is sent in that form and the notice says so.',
+      'except that each 2000 Census file (dec/pl, dec/sf1, dec/sf3) lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on those files such a 6-digit code is sent in that form and the notice says so.',
     ],
     [
       'census_query_data geography_fips',
       censusQueryData.input.shape.geography_fips.description,
-      'On dec/pl 2000, legacy GEOIDs carrying a 4-digit tract still work.',
+      'On the 2000 Census files (dec/pl, dec/sf1, dec/sf3), legacy GEOIDs carrying a 4-digit tract still work.',
     ],
     [
       'census_query_data tract_fips',
       censusQueryData.input.shape.tract_fips.description,
-      'dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits, so there such a code is sent in that form ("007100" as "0071") and the notice says so.',
+      'Each 2000 Census file (dec/pl, dec/sf1, dec/sf3) lists a tract whose code ends in 00 by its first 4 digits, so there such a code is sent in that form ("007100" as "0071") and the notice says so.',
     ],
     [
       'census_compare_geographies geographies',
       censusCompareGeographies.input.shape.geographies.description,
-      'On dec/pl 2000, whole-number tracts have a 4-digit bare code ("0071") and a full GEOID ("53033007100"). The 6-digit bare code ("007100") and legacy short GEOID ("530330071") also match.',
+      'On the 2000 Census files (dec/pl, dec/sf1, dec/sf3), whole-number tracts have a 4-digit bare code ("0071") and a full GEOID ("53033007100"). The 6-digit bare code ("007100") and legacy short GEOID ("530330071") also match.',
     ],
   ])(
     '%s describes the 4-digit form dec/pl 2000 lists a tract by',

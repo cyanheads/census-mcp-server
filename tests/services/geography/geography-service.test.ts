@@ -7737,7 +7737,7 @@ describe('census_resolve_geography over the real GeographyService — subdivisio
       county_subdivision_fips: '12280',
       fips_summary: '603301',
       notice:
-        'Tract 603301 is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and dec/pl 2000 — where this code can be missing.',
+        'Tract 603301 is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and the 2000 dec/pl, dec/sf1 and dec/sf3 files — where this code can be missing.',
     });
     expect(textOf(result)).toContain(
       '**County subdivision FIPS:** `12280` — use as `geography_fips` at `geography_level` "county subdivision" in census_query_data, with the state and county',
@@ -8795,13 +8795,16 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
         error: {
           code: JsonRpcErrorCode.ServiceUnavailable,
           message,
-          data: { reason: 'resolution_unavailable', status, retryable: true, retryAfter: wait },
+          data: {
+            reason: 'resolution_unavailable',
+            status,
+            retryable: true,
+            retryAfter: Number(wait),
+          },
         },
       });
       const text = result.content.map((c) => c.text ?? '').join('\n');
-      expect(text).toContain(
-        `(reason resolution_unavailable · retryable · retry after \`${wait}\``,
-      );
+      expect(text).toContain(`(reason resolution_unavailable · retryable · retry after ${wait} s`);
       expect(attemptsAt(host)).toEqual([attempts]);
     },
   );
@@ -8811,12 +8814,12 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     [
       'Address cannot be empty and cannot exceed 100 characters',
       JsonRpcErrorCode.ValidationError,
-      '(reason address_rejected · retry after `120`',
+      '(reason address_rejected · retry after 120 s',
     ],
     [
       'Invalid vintage in request',
       JsonRpcErrorCode.ServiceUnavailable,
-      '(reason resolution_unavailable · not retryable · retry after `120`',
+      '(reason resolution_unavailable · not retryable · retry after 120 s',
     ],
   ] as const)(
     'carries the Retry-After of a geocoder 400 stating "%s" to both surfaces',
@@ -8843,7 +8846,7 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
 
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
-        error: { code, data: { status: 400, upstreamMessage: stated, retryAfter: '120' } },
+        error: { code, data: { status: 400, upstreamMessage: stated, retryAfter: 120 } },
       });
       expect(result.content.map((c) => c.text ?? '').join('\n')).toContain(terms);
       expect(attemptsAt(GEOCODER_HOST)).toEqual([1]);

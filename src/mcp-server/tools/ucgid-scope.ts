@@ -147,6 +147,7 @@ export async function resolveUcgidLevel(
   dataset: string,
   year: number,
   ctx: CensusRequestContext,
+  variableCache = getVariableCacheService(),
 ): Promise<string> {
   const scopes = Object.entries(competingScopes)
     .filter(([, value]) => value?.trim())
@@ -159,7 +160,7 @@ export async function resolveUcgidLevel(
     });
   }
 
-  if (!(await getVariableCacheService().supportsUcgid(dataset, year, ctx))) {
+  if (!(await variableCache.supportsUcgid(dataset, year, ctx))) {
     throw validationError(`${dataset} (${year}) does not support collection queries.`, {
       reason: 'ucgid_not_supported',
       dataset,

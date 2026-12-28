@@ -59,8 +59,8 @@ export function getDiscoveryConfig(): DiscoveryConfig {
 
 /**
  * Full server config — adds CENSUS_API_KEY. Parsed by `setup()` before any transport binds, then
- * read only by the Census API service's two keyed methods: `queryData` (census_query_data,
- * census_compare_geographies) and `fetchPredicateValues` (census_list_predicate_values, both its
+ * read by the Census API service for API-backed queries (census_query_data and
+ * census_compare_geographies) and for fetchPredicateValues (census_list_predicate_values, both its
  * live route and its dictionary publication check). The key is optional here so an unset one
  * reaches those paths as a typed `missing_api_key` rather than failing the parse; a malformed TTL
  * or clamp switch still fails it, and so stops startup.

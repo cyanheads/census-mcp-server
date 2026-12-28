@@ -6,6 +6,7 @@
  */
 
 import { type GeoidReading, splitGeoid, type Vintage } from '@/mcp-server/tools/geoid-layout.js';
+import { formatYears } from '@/services/census-api/errors.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
 
 /** The territory state codes, each with the name the Census publishes it under. */
@@ -71,7 +72,26 @@ const COVERAGE: ReadonlyArray<
   ],
   ['acs/acs1/spp', [2016, 2017], { listed: ALL_TERRITORIES, withoutValues: ALL_TERRITORIES }],
   ['pep/charv', [2023, 2025], PUERTO_RICO],
+  ['pep/subcounty', [2025], NO_TERRITORY],
+  ['pep/components', [2025], NO_TERRITORY],
+  // A territory can appear in office files even when no statewide total was released.
+  [
+    'bps',
+    [...span(1980, 2003), ...span(2007, 2011), 2014, 2015, 2016, 2018, 2019, ...span(2021, 2024)],
+    { listed: ['72', '78'] },
+  ],
+  ['bps', [2012, 2013, 2017, 2020], { listed: ['78'] }],
+  ['bps', span(2004, 2006), PUERTO_RICO],
+  ['bps', [2025], { listed: ['60', '72', '78'] }],
+  ['bps', [2026], NO_TERRITORY],
   ['dec/pl', [2000, 2010, 2020], PUERTO_RICO],
+  ['dec/sf1', [2000, 2010], PUERTO_RICO],
+  ['dec/sf3', [2000], PUERTO_RICO],
+  ['timeseries/poverty/saipe', [1989, 1993, ...span(1995, 2025)], NO_TERRITORY],
+  // The district series has no state level. Puerto Rico appears as unified district 00030.
+  ['timeseries/poverty/saipe/schdist', [1995, 1997, ...span(2000, 2025)], PUERTO_RICO],
+  ['timeseries/poverty/saipe/schdist', [1999], NO_TERRITORY],
+  ['timeseries/healthins/sahie', span(2006, 2024), NO_TERRITORY],
   ['dec/dhc', [2020], PUERTO_RICO],
   ['dec/dp', [2020], PUERTO_RICO],
   ['dec/sdhc', [2020], PUERTO_RICO],
@@ -99,7 +119,10 @@ const publishesValues = (coverage: TerritoryCoverage, code: TerritoryCode) =>
   coverage.listed.includes(code) && !coverage.withoutValues?.includes(code);
 
 /** What a dataset holds, where a caller looking for population counts would not find them. */
-const CONTENTS: Readonly<Record<string, string>> = { geoinfo: 'land and water area' };
+const CONTENTS: Readonly<Record<string, string>> = {
+  geoinfo: 'land and water area',
+  bps: 'building permits',
+};
 
 const AND = new Intl.ListFormat('en', { type: 'conjunction' });
 const OR = new Intl.ListFormat('en', { type: 'disjunction' });
@@ -116,7 +139,9 @@ function datasetsWhere(code: TerritoryCode, publish: boolean): string[] {
     });
     if (agreeing.length === 0) return [];
     const named =
-      agreeing.length === years.length ? dataset : `${dataset} ${AND.format(agreeing.map(String))}`;
+      agreeing.length === years.length
+        ? dataset
+        : `${dataset} ${dataset === 'bps' ? formatYears(agreeing) : AND.format(agreeing.map(String))}`;
     const contents = CONTENTS[dataset];
     return [contents ? `${named} (${contents})` : named];
   });

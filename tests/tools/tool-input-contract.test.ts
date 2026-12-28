@@ -550,6 +550,41 @@ describe('input aliases (#99)', () => {
   const queryBase = { variables: ['B01003_001E'], geography_level: 'state', geography_fips: '53' };
   const compareBase = { variables: ['B01003_001E'], geography_level: 'state' };
 
+  /** A handler-level rejection proves the repaired input reached the handler without a network call. */
+  it.each(
+    (
+      [
+        [censusResolveGeography, { name: ' ' }, 'geography_type', 'name_required'],
+        [censusResolveGeography, { name: ' ' }, 'geography_level', 'name_required'],
+        [censusResolveGeography, { name: ' ' }, 'county_fips', 'name_required'],
+        [censusQueryData, { ...queryBase, dataset: 'nope/nope' }, 'ucgid', 'dataset_not_found'],
+        [
+          censusCompareGeographies,
+          { ...compareBase, dataset: 'nope/nope' },
+          'ucgid',
+          'dataset_not_found',
+        ],
+        [
+          censusCompareGeographies,
+          { ...compareBase, dataset: 'nope/nope' },
+          'sort_dir',
+          'dataset_not_found',
+        ],
+      ] as const
+    ).map(([tool, base, field, reason]) => [tool.name, field, tool, base, reason] as const),
+  )('%s treats a blank %s as omitted (#145)', async (_tool, field, definition, base, reason) => {
+    const call = async (fields: Record<string, string>) =>
+      errorOf(await runToolContract(definition as never, { ...base, ...fields } as never));
+    const blank = await call({ [field]: '' });
+    expect(blank.data.reason).toBe(reason);
+    expect(blank.code).toBe((await call({})).code);
+    expect(blank.text).toContain(`(reason ${reason}`);
+    const invalid = await call({ [field]: 'invalid-value' });
+    expect(invalid.code).toBe(INVALID_PARAMS);
+    expect(invalid.data.reason).toBe('invalid_arguments');
+    expect(invalid.text).toContain(field === 'geography_level' ? 'geography_type' : field);
+  });
+
   it.each(
     (
       [
@@ -572,7 +607,7 @@ describe('input aliases (#99)', () => {
     expect(text).toContain('Unknown dataset: "nope/nope"');
   });
 
-  it.each(['place_name', 'place', 'query', 'address'])(
+  it.each(['place_name', 'place', 'query', 'address', 'Address'])(
     'census_resolve_geography reads %s as name',
     async (alias) => {
       const { isError, text, code, data } = errorOf(
@@ -586,7 +621,7 @@ describe('input aliases (#99)', () => {
     },
   );
 
-  it('census_resolve_geography rejects address beside name or a sibling alias and is case-sensitive (#163)', async () => {
+  it('census_resolve_geography rejects address beside name or a sibling alias (#163)', async () => {
     const besideTarget = errorOf(
       await runToolContract(censusResolveGeography, {
         address: '400 Broad St, Seattle, WA 98109',
@@ -604,21 +639,12 @@ describe('input aliases (#99)', () => {
     );
     expect(besideSibling.code).toBe(INVALID_PARAMS);
     expect(besideSibling.text).toContain('address and place are aliases of name');
-
-    const wrongCase = errorOf(
-      await runToolContract(censusResolveGeography, {
-        Address: '400 Broad St, Seattle, WA 98109',
-      } as never),
-    );
-    expect(wrongCase.code).toBe(INVALID_PARAMS);
-    expect(wrongCase.data.issues).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: 'unrecognized_keys' })]),
-    );
-    expect(wrongCase.text).toContain('Address');
   });
 
   it.each([
     ['variable_codes', ['B19013_001E']],
+    ['Variable_Codes', ['B19013_001E']],
+    ['Variable_Code', ['B19013_001E']],
     ['variable_code', ['B19013_001E']],
     ['variable_code', 'B19013_001E'],
     ['variable_codes', 'B19013_001E'],
@@ -653,7 +679,7 @@ describe('input aliases (#99)', () => {
     },
   );
 
-  it('census_get_variable rejects variable_codes/variable_code collisions and wrong case (#163)', async () => {
+  it('census_get_variable rejects variable_codes/variable_code collisions (#163)', async () => {
     const pluralBesideTarget = errorOf(
       await runToolContract(censusGetVariable, {
         variable_codes: ['B19013_001E'],
@@ -686,17 +712,6 @@ describe('input aliases (#99)', () => {
     expect(siblingCollision.text).toContain(
       'variable_code and variable_codes are aliases of variables',
     );
-
-    for (const badKey of ['Variable_Code', 'Variable_Codes']) {
-      const wrongCase = errorOf(
-        await runToolContract(censusGetVariable, { [badKey]: ['B19013_001E'] } as never),
-      );
-      expect(wrongCase.code).toBe(INVALID_PARAMS);
-      expect(wrongCase.data.issues).toEqual(
-        expect.arrayContaining([expect.objectContaining({ code: 'unrecognized_keys' })]),
-      );
-      expect(wrongCase.text).toContain(badKey);
-    }
   });
 
   it('census_resolve_geography reads geography_level as geography_type', async () => {
@@ -787,9 +802,17 @@ describe('input aliases (#99)', () => {
     expect(text).toContain('state_fips and within are aliases of parent_fips');
   });
 
-  it('matches an alias only as written', async () => {
+  it('matches Keyword as query but still rejects a misspelled alias', async () => {
+    const matched = errorOf(
+      await runToolContract(censusSearchVariables, {
+        Keyword: 'poverty',
+        dataset: 'nope/nope',
+      } as never),
+    );
+    expect(matched.data.reason).toBe('dataset_not_found');
+
     const { isError, code, data, text } = errorOf(
-      await runToolContract(censusSearchVariables, { Keyword: 'poverty' } as never),
+      await runToolContract(censusSearchVariables, { Keywrod: 'poverty' } as never),
     );
 
     expect(isError).toBe(true);
@@ -797,7 +820,7 @@ describe('input aliases (#99)', () => {
     expect(data.issues).toEqual(
       expect.arrayContaining([expect.objectContaining({ code: 'unrecognized_keys' })]),
     );
-    expect(text).toContain('Keyword');
+    expect(text).toContain('Keywrod');
   });
 
   /** Aliases are accepted, never advertised: the canonical key stays the one a client is told. */

@@ -27,13 +27,10 @@ describe('renderNotice', () => {
     ['a line break', 'first line\nsecond *line*'],
     ['a blank line between two lines', 'first\n\nsecond'],
     ['a closing line break', 'ends with a break\n'],
+    ['CRLF and a lone CR', 'a\r\nb\rc'],
     ['an empty notice', ''],
   ])('reads %s back exactly under a CommonMark parse', (_name, notice) => {
     expect(readBlockquotes(renderNotice(notice))).toEqual([notice]);
-  });
-
-  it('reads CRLF and a lone CR back as LF, as the escaper normalizes them', () => {
-    expect(readBlockquotes(renderNotice('a\r\nb\rc'))).toEqual(['a\nb\nc']);
   });
 
   it('quotes every line, so the notice stays one block quote', () => {

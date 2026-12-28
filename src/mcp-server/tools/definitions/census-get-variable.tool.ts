@@ -22,7 +22,7 @@ const partialLookups = createCounter(
 export const censusGetVariable = tool('census_get_variable', {
   title: 'Get Census Variable Metadata',
   description:
-    "Fetch full metadata for one or more Census variable codes — label, concept group, predicate type, the table's universe, and margin-of-error sibling references. Use to confirm a variable code before building a query, or to look up what a known code means. On ACS datasets it returns estimate_code and moe_code sibling references so you can request both without a separate search, and a margin-of-error code carries attribute_of (its estimate) and attribute_type MARGIN_OF_ERROR; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the other dataset families publish no margins of error and carry none of these fields. It also resolves the annotation and flag columns the data tools accept, such as B19013_001EA or EMP_F, naming the column each one belongs to, and predicate codes such as NAICS2017 or SEX, confirming a filter dimension exists in a dataset before a query uses it — for the values a dimension accepts rather than the dimension itself, call census_list_predicate_values.",
+    "Fetch full metadata for one or more Census variable codes — label, concept group, predicate type, the table's universe, and margin-of-error sibling references. Use to confirm a variable code before building a query, or to look up what a known code means. On ACS datasets it returns estimate_code and moe_code sibling references so you can request both without a separate search, and a margin-of-error code carries attribute_of (its estimate) and attribute_type MARGIN_OF_ERROR; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and other dataset families carry none of these fields. SAIPE and SAHIE list margins as separate _MOE variables where available. It also resolves the annotation and flag columns the data tools accept, such as B19013_001EA or EMP_F, naming the column each one belongs to, and predicate codes such as NAICS2017 or SEX, confirming a filter dimension exists in a dataset before a query uses it — for the values a dimension accepts rather than the dimension itself, call census_list_predicate_values.",
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     variables: z
@@ -39,7 +39,9 @@ export const censusGetVariable = tool('census_get_variable', {
     year: z
       .number()
       .optional()
-      .describe('Vintage year (default: latest available for the dataset).'),
+      .describe(
+        'Vintage year (default: latest available for the dataset). On SAIPE and SAHIE, year selects the estimate year.',
+      ),
   }),
   // Names census_list_datasets and variable outputs return these codes under.
   inputAliases: {
@@ -83,7 +85,7 @@ export const censusGetVariable = tool('census_get_variable', {
               .string()
               .optional()
               .describe(
-                'Estimate sibling variable code when this is a margin-of-error variable. ACS datasets only, apart from the comparison profiles — no other dataset publishes margins of error.',
+                'Estimate sibling variable code when this is a margin-of-error variable. ACS datasets only, apart from the comparison profiles — request published _MOE columns separately on SAIPE and SAHIE.',
               ),
             moe_code: z
               .string()
@@ -110,7 +112,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .optional()
       .describe('Missing codes when the lookup also found variables.'),
     dataset: z.string().describe('Dataset queried.'),
-    year: z.number().describe('Vintage year queried.'),
+    year: z.number().describe('Vintage or estimate year queried.'),
   }),
 
   enrichment: {
@@ -141,7 +143,7 @@ export const censusGetVariable = tool('census_get_variable', {
     {
       reason: 'year_not_available',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The dataset does not serve the requested vintage year.',
+      when: 'The dataset does not serve the requested vintage or estimate year.',
       thrownBy: 'service',
       recovery:
         'Retry with a year from available_years in census_list_datasets; the error names the years this dataset serves.',

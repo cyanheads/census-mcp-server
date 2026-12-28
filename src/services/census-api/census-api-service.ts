@@ -4,7 +4,12 @@
  * @module services/census-api/census-api-service
  */
 
-import { McpError, serviceUnavailable, unauthorized } from '@cyanheads/mcp-ts-core/errors';
+import {
+  McpError,
+  serviceUnavailable,
+  unauthorized,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import { getDiscoveryConfig, getServerConfig } from '@/config/server-config.js';
 import {
@@ -12,7 +17,14 @@ import {
   geoidLayout,
   listedForm,
   shortGeoidWidth,
+  splitGeoid,
 } from '@/mcp-server/tools/geoid-layout.js';
+import { CensusFiles, fileLevels, isFileDataset } from '@/services/census-files/census-files.js';
+import {
+  censusDatasetUrl,
+  geographyNameColumn,
+  isEstimateSeries,
+} from '@/services/variable-cache/estimate-series.js';
 import type { CensusGroup, CensusVariable } from '@/services/variable-cache/types.js';
 import {
   annotationColumnsFor,
@@ -49,7 +61,46 @@ import {
   CENSUS_FLAGS,
 } from './types.js';
 
-const CENSUS_API_BASE = 'https://api.census.gov/data';
+/**
+ * Census answers oversized requests with either a 400 or a retryable 5xx. Plan all chunks first,
+ * including the encoded get list, repeated predicates and key, so one bad member costs no requests.
+ * A literal comma separates ucgids, while a comma in the for clause is percent-encoded.
+ */
+function dataUrls(
+  prefix: string,
+  members: string,
+  separator: ',' | '%2C',
+  suffix: string,
+): string[] {
+  const room = 7400 - prefix.length - suffix.length;
+  const encoded = members.split(',').map((member) => encodeURIComponent(member));
+  const joined = encoded.join(separator);
+  if (joined.length <= room) return [`${prefix}${joined}${suffix}`];
+
+  const urls: string[] = [];
+  let chunk = '';
+  for (const member of new Set(encoded)) {
+    if (member.length > room || member === '*') {
+      throw validationError(
+        'The encoded Census request is too long even without a list of geographies.',
+        {
+          reason: 'request_too_long',
+          retryable: false,
+          recovery: {
+            hint: 'Send shorter geography codes, fewer variables or fewer predicate values. Send a wildcard by itself.',
+          },
+        },
+      );
+    }
+    if (chunk && chunk.length + separator.length + member.length > room) {
+      urls.push(`${prefix}${chunk}${suffix}`);
+      chunk = '';
+    }
+    chunk = chunk ? `${chunk}${separator}${member}` : member;
+  }
+  urls.push(`${prefix}${chunk}${suffix}`);
+  return urls;
+}
 
 /** The Census API rejects a request whose `get=` list names more than this many columns. */
 const GET_COLUMN_LIMIT = 50;
@@ -324,6 +375,8 @@ export interface QueryColumns {
    * table rather than sent. Fitted in the order it lists codes.
    */
   annotationColumns?: Record<string, string>;
+  /** The district series uses SD_NAME for the geography column. */
+  dataset?: string;
   /** Label attribute per filter dimension the query left unset, keyed by dimension code. */
   defaultLabelColumns?: Record<string, string>;
   /**
@@ -448,7 +501,7 @@ export function openEndedColumnsFor(
 export function getColumnsFor(columns: QueryColumns, includeVtd = false): string[] {
   const returned = new Set(columns.group?.columns);
   const sent = new Set([
-    'NAME',
+    columns.dataset ? geographyNameColumn(columns.dataset) : 'NAME',
     ...codesSentFor(columns),
     ...(columns.shareColumns ?? []),
     ...Object.values(columns.defaultLabelColumns ?? {}),
@@ -615,7 +668,8 @@ export function describeColumnLimit(
   group?: string,
 ): string {
   const share = plan.shareColumns ?? [];
-  const added = plan.addedColumns.filter((column) => column !== 'NAME' && !share.includes(column));
+  const [name, ...rest] = plan.addedColumns;
+  const added = rest.filter((column) => !share.includes(column));
   const addedPart =
     added.length > 0
       ? `, plus the ${added.length} label and record column${added.length === 1 ? '' : 's'} added for this dataset (${added.join(', ')})`
@@ -628,7 +682,7 @@ export function describeColumnLimit(
   const uncounted = group
     ? ' The table itself, and any code listed in variables that it returns, are not counted.'
     : '';
-  return `${requested} variable codes requested${beside}, but this query can carry at most ${plan.maxVariables}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request, and every query also sends NAME${addedPart}${sharePart}.${uncounted}`;
+  return `${requested} variable codes requested${beside}, but this query can carry at most ${plan.maxVariables}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request, and every query also sends ${name}${addedPart}${sharePart}.${uncounted}`;
 }
 
 /**
@@ -974,6 +1028,8 @@ interface PredicateValuesCacheEntry {
 }
 
 export class CensusApiService {
+  private readonly files = new CensusFiles();
+
   /** geography.json per dataset+year — immutable upstream, cached for the discovery TTL. */
   private readonly geographyLevelsCache = new Map<string, GeographyLevelsCacheEntry>();
 
@@ -1018,7 +1074,7 @@ export class CensusApiService {
       /** County FIPS code — required when querying tracts or block groups within a specific county. */
       countyFips?: string;
       /**
-       * Tract code in the form the vintage lists it — 6 digits, or on dec/pl 2000 the first 4 of a
+       * Tract code in the form the vintage lists it — 6 digits, or on 2000 Census files the first 4 of a
        * whole-number tract — scoping a block-group or block query to one tract of the county.
        */
       tractFips?: string;
@@ -1038,6 +1094,7 @@ export class CensusApiService {
     },
     ctx: Context,
   ): Promise<CensusDataRow[]> {
+    if (isFileDataset(params.dataset)) return this.files.query(params.dataset, params, ctx);
     const censusApiKey = this.requireApiKey();
 
     /**
@@ -1053,7 +1110,6 @@ export class CensusApiService {
     const directVtd = needsDirectVtd(params.dataset, params.year, params.ucgid);
     const columns = getColumnsFor(params, directVtd && params.vtdPublished !== false);
     const varList = columns.join(',');
-    const forClause = `${params.geographyLevel}:${params.geographyFips}`;
 
     // Build compound in= clause, outermost scope first: state, then county, then tract.
     // checkGeography has already refused a tract without a concrete county.
@@ -1073,12 +1129,16 @@ export class CensusApiService {
       )
       .join('');
 
-    // Keep literal commas between comma-separated ucgid items so multi-GEOID queries do not spend
-    // 2 extra bytes per item on `%2C` against the Census API's ~7.5 KB URL length ceiling.
-    const geographyClause = params.ucgid
-      ? `&ucgid=${params.ucgid.split(',').map(encodeURIComponent).join(',')}`
-      : `&for=${encodeURIComponent(forClause)}${inClause}`;
-    const url = `${CENSUS_API_BASE}/${params.year}/${params.dataset}?get=${encodeURIComponent(varList)}${geographyClause}${predicateClause}&key=${censusApiKey}`;
+    const base = `${censusDatasetUrl(params.dataset, params.year)}?get=${encodeURIComponent(varList)}`;
+    const suffix = `${predicateClause}&key=${censusApiKey}`;
+    const urls = params.ucgid
+      ? dataUrls(`${base}&ucgid=`, params.ucgid, ',', suffix)
+      : dataUrls(
+          `${base}&for=${encodeURIComponent(params.geographyLevel)}%3A`,
+          params.geographyFips,
+          '%2C',
+          `${inClause}${suffix}`,
+        );
 
     ctx.log.debug('Census API query', {
       dataset: params.dataset,
@@ -1090,40 +1150,46 @@ export class CensusApiService {
       predicates: predicateKeys,
     });
 
-    const raw = await withCensusRetry(
-      async ({ signal, remainingMs }) => {
-        let response: Response;
-        try {
-          response = await fetchWithTimeout(
-            url,
-            Math.min(DATA_ATTEMPT_TIMEOUT_MS, remainingMs),
-            ctx as unknown as RequestContext,
-            { signal },
-          );
-        } catch (error) {
-          throw censusHttpError(error, {
-            dataset: params.dataset,
-            year: params.year,
-            availableYears: DATASET_AVAILABLE_YEARS[params.dataset],
-            requestedCodes: params.variables,
-          });
-        }
-        return parseDataBody(response.status, await readCensusText(response, ctx));
-      },
-      {
-        operation: 'CensusApiService.queryData',
-        context: ctx as unknown as RequestContext,
-        baseDelayMs: 1000,
-        signal: ctx.signal,
-        deadlineMs: DATA_REQUEST_DEADLINE_MS,
-      },
-      ctx,
-      params,
-    ).catch(async (error: unknown) => {
-      throw await this.pointAtSibling(error, params, ctx);
-    });
-
-    return this.parseResponse(raw, params, columns, directVtd, ctx);
+    const rows: CensusDataRow[] = [];
+    const deadline = Date.now() + DATA_REQUEST_DEADLINE_MS;
+    for (const url of urls) {
+      const raw = await withCensusRetry(
+        async ({ signal, remainingMs }) => {
+          let response: Response;
+          try {
+            response = await fetchWithTimeout(
+              url,
+              Math.min(DATA_ATTEMPT_TIMEOUT_MS, remainingMs),
+              ctx as unknown as RequestContext,
+              { signal },
+            );
+          } catch (error) {
+            throw censusHttpError(error, {
+              dataset: params.dataset,
+              year: params.year,
+              availableYears: DATASET_AVAILABLE_YEARS[params.dataset],
+              requestedCodes: params.variables,
+            });
+          }
+          return parseDataBody(response.status, await readCensusText(response, ctx));
+        },
+        {
+          operation: 'CensusApiService.queryData',
+          context: ctx as unknown as RequestContext,
+          baseDelayMs: 1000,
+          signal: ctx.signal,
+          deadlineMs: Math.max(1, deadline - Date.now()),
+        },
+        ctx,
+        params,
+      ).catch(async (error: unknown) => {
+        throw await this.pointAtSibling(error, params, ctx);
+      });
+      const batch = this.parseResponse(raw, params, columns, directVtd, ctx);
+      if (urls.length === 1) return batch;
+      for (const row of batch) rows.push(row);
+    }
+    return rows;
   }
 
   /**
@@ -1214,8 +1280,12 @@ export class CensusApiService {
     if (params.tractFips) supplied.push('tract');
 
     const geographyFips = params.geographyFips.trim();
+    // A list of complete file GEOIDs already scopes every row, even across state boundaries.
+    const fullFileIds =
+      isFileDataset(params.dataset) &&
+      geographyFips.split(',').every((id) => splitGeoid(target, id.trim(), params) !== undefined);
     const verdicts = entries.map((entry) =>
-      judgeEntry(entry, { ...params, geographyFips, supplied }),
+      judgeEntry(entry, { ...params, geographyFips: fullFileIds ? '*' : geographyFips, supplied }),
     );
     const accepting = verdicts.find((verdict) => verdict.check.status === 'ok');
     if (accepting) return accepting.check;
@@ -1249,6 +1319,7 @@ export class CensusApiService {
     year: number,
     ctx: Context,
   ): Promise<CensusGeographyLevel[]> {
+    if (isFileDataset(dataset)) return fileLevels(dataset, year);
     const ttlMs = getDiscoveryConfig().variableCacheTtlHours * 60 * 60 * 1000;
     const cacheKey = `${dataset}|${year}`;
     const cached = this.geographyLevelsCache.get(cacheKey);
@@ -1257,7 +1328,7 @@ export class CensusApiService {
       return cached.levels;
     }
 
-    const url = `${CENSUS_API_BASE}/${year}/${dataset}/geography.json`;
+    const url = `${censusDatasetUrl(dataset, year)}/geography.json`;
 
     ctx.log.debug('Fetching geography levels', { dataset, year });
 
@@ -1306,6 +1377,12 @@ export class CensusApiService {
         }
 
         const obj = parsed as { fips?: CensusGeographyLevel[] };
+        // District geography.json spans every year. Administrative areas begin in 2021.
+        if (dataset === 'timeseries/poverty/saipe/schdist' && year < 2021) {
+          return (obj.fips ?? []).filter(
+            (level) => level.name !== 'school district administrative area',
+          );
+        }
         return obj.fips ?? [];
       },
       {
@@ -1383,9 +1460,17 @@ export class CensusApiService {
     const scopeClause = params.naicsScope
       ? `&${encodeURIComponent(params.naicsScope.code)}=${encodeURIComponent(params.naicsScope.value)}`
       : '';
-    const getColumn = params.measure ?? params.labelAttribute ?? params.code;
+    const series = isEstimateSeries(params.dataset);
+    // Selecting YEAR alone enumerates the series. YEAR=* is rejected by the API.
+    const enumerateYears = series && params.code === 'YEAR';
+    const getColumn = enumerateYears
+      ? 'YEAR'
+      : (params.measure ?? params.labelAttribute ?? params.code);
+    const filter = enumerateYears
+      ? ''
+      : `&${encodeURIComponent(params.code)}=*${series ? `&YEAR=${params.year}` : ''}`;
     const forClause = `${geographyLevel}:${geographyLevel === 'us' ? '1' : '*'}`;
-    const url = `${CENSUS_API_BASE}/${params.year}/${params.dataset}?get=${encodeURIComponent(getColumn)}&${encodeURIComponent(params.code)}=*${scopeClause}&for=${encodeURIComponent(forClause)}&key=${censusApiKey}`;
+    const url = `${censusDatasetUrl(params.dataset, params.year)}?get=${encodeURIComponent(getColumn)}${filter}${scopeClause}&for=${encodeURIComponent(forClause)}&key=${censusApiKey}`;
 
     ctx.log.debug('Enumerating predicate values', {
       dataset: params.dataset,
@@ -1462,7 +1547,7 @@ export class CensusApiService {
     const recordColumns = params.recordColumns ?? {};
     const flagColumns = params.flagColumns ?? {};
     const codeColumns = new Set(params.codeColumns);
-    const nameIdx = headers.indexOf('NAME');
+    const nameIdx = headers.indexOf(geographyNameColumn(params.dataset));
     // The Census API echoes the level name in its own casing, so match it the way
     // checkGeography does rather than requiring the caller's exact spelling.
     const geoTarget = params.geographyLevel.trim().toLowerCase();

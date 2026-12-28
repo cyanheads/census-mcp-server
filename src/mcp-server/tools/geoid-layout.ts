@@ -2,7 +2,7 @@
  * @fileoverview The layout of a full GEOID at each level whose GEOID carries its parents — the
  * parent codes its prefix holds and the width of the level's own code after them — and the reading
  * of a `geography_fips` list against a call's scope, which sends each GEOID member as its level
- * code under the parents it names. dec/pl 2000 lists a whole-number tract by 4 digits where every
+ * code under the parents it names. The 2000 Census files list a whole-number tract by 4 digits where every
  * other vintage lists 6, so a tract code, alone or inside a GEOID, goes out in the vintage's form.
  * @module mcp-server/tools/geoid-layout
  */
@@ -24,13 +24,13 @@ export interface Vintage {
 
 /**
  * Whether a vintage lists a whole-number tract — one whose 6-digit code ends in 00, as Tract 71 is
- * "007100" — by the 4 digits before the 00, answering the 6-digit code with nothing. Only dec/pl
- * 2000 does: swept across every state, DC, and Puerto Rico, it lists 40,786 of its 66,304 tracts in
+ * "007100" — by the 4 digits before the 00, answering the 6-digit code with nothing. The 2000 Census
+ * files do this. Across every state, DC, and Puerto Rico, dec/pl lists 40,786 of its 66,304 tracts in
  * 4 digits and none of the other 25,518 ends in 00, so the two forms never name different tracts.
- * acs/acs5 2009, drawn on the same 2000 tracts, and every other vintage list all 6 digits.
+ * acs/acs5 2009, drawn on the same 2000 tracts, lists all 6 digits.
  */
 function shortensWholeTracts({ dataset, year }: Vintage): boolean {
-  return dataset === 'dec/pl' && year === 2000;
+  return year === 2000 && (dataset === 'dec/pl' || dataset === 'dec/sf1' || dataset === 'dec/sf3');
 }
 
 /** A 6-digit tract code in the form the vintage lists it: "007100" is "0071" on dec/pl 2000. */
@@ -89,6 +89,7 @@ const LAYOUTS: ReadonlyMap<string, GeoidLayout> = new Map([
   ['school district (elementary)', layoutOf(['state'], 5)],
   ['school district (secondary)', layoutOf(['state'], 5)],
   ['school district (unified)', layoutOf(['state'], 5)],
+  ['school district administrative area', layoutOf(['state'], 5)],
   ['state legislative district (upper chamber)', layoutOf(['state'], 3, LEGISLATIVE_DISTRICT)],
   ['state legislative district (lower chamber)', layoutOf(['state'], 3, LEGISLATIVE_DISTRICT)],
   ['economic place', layoutOf(['state'], 8)],
@@ -108,7 +109,8 @@ export const GEOID_LEVELS: readonly string[] = [...LAYOUTS.keys()];
  * confirms it. Matching `geoLevelDisplay` excludes `ecnbasic` 2012/2017 `place`, which publishes
  * `E60` with an embedded county code (`E600000US<state><county><place>`) rather than `160`.
  *
- * The remaining 3 levels in `LAYOUTS` (`congressional district`, `state legislative district (upper
+ * School district administrative areas on SAIPE have no ucgid support. The legislative levels
+ * (`congressional district`, `state legislative district (upper
  * chamber)`, `state legislative district (lower chamber)`) use vintage-specific 4-character
  * variants (`5001800`, `610U800`, `620L800`, …) not published in `geography.json` or
  * `variables.json`, so `<display>0000US...` returns HTTP 204 and they stay excluded.
@@ -181,7 +183,9 @@ export function splitGeoid(
   if (!layout) return;
   const tract = tractPartOf(layout);
   const short = member.length === shortGeoidWidth(level, vintage);
-  if (member.length !== layout.width && !short) return;
+  const office =
+    vintage.dataset === 'bps' && level.trim().toLowerCase() === 'place' && member.length === 8;
+  if (member.length !== layout.width && !short && !office) return;
   // A whole-number tract's 4 digits are its 6-digit code without the trailing 00.
   const widened = (code: string) => (short ? `${code}00` : code);
   const parents: Partial<Record<SuppliedParent, string>> = {};
@@ -198,7 +202,7 @@ export function splitGeoid(
 }
 
 /**
- * Canonicalize a GEOID containing a 4-digit dec/pl 2000 tract, including a legacy input GEOID.
+ * Canonicalize a GEOID containing a 4-digit Census 2000 tract, including a legacy input GEOID.
  */
 export function canonicalGeoid(level: string, entry: string, vintage: Vintage): string {
   if (entry.length !== shortGeoidWidth(level, vintage)) return entry;
@@ -221,7 +225,7 @@ export function listedForm(level: string, entry: string, vintage: Vintage): stri
 const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
 
 /**
- * The sentence saying which codes were read in the 4-digit form dec/pl 2000 lists a whole-number
+ * The sentence saying which codes were read in the 4-digit form Census 2000 lists a whole-number
  * tract by, so a row carrying "0071" reads as the tract written "007100". `read` maps each code as
  * written to the form it was read as; an empty map says nothing.
  */

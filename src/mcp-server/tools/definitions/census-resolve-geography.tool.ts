@@ -89,7 +89,7 @@ function namesakeNotice(check: NamesakeCheck): string {
  * through 2021 do not publish, though the tract code itself is the same there.
  */
 function tractNotice({ tractFips, stateFips, countyFips }: ResolvedGeography): string {
-  const tract = `Tract ${tractFips} is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and dec/pl 2000 — where this code can be missing.`;
+  const tract = `Tract ${tractFips} is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and the 2000 dec/pl, dec/sf1 and dec/sf3 files — where this code can be missing.`;
   if (stateFips !== CONNECTICUT) return tract;
   return `${tract} In Connecticut it sits under its planning region, county ${countyFips}, which vintages from 2022 publish; vintages through 2021, the 2020 Census included, publish the same tract code under one of the eight counties from before 2022 (001–015) — census_query_data at the tract level with geography_fips "*", county_fips "*", and parent_fips "09" lists each under its county there.`;
 }
@@ -441,7 +441,9 @@ export const censusResolveGeography = tool('census_resolve_geography', {
 
     if (result.state_fips) {
       lines.push(
-        `**State FIPS:** \`${result.state_fips}\` — use as \`parent_fips\` in census_query_data`,
+        result.geography_type === 'state'
+          ? `**State FIPS:** \`${result.state_fips}\` — use as \`geography_fips\` for the state itself, or \`parent_fips\` for levels within it`
+          : `**State FIPS:** \`${result.state_fips}\` — use as \`parent_fips\` in census_query_data`,
       );
     } else if (result.geography_type === 'zip code tabulation area') {
       lines.push(

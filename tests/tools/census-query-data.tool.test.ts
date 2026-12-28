@@ -2448,17 +2448,97 @@ describe('censusQueryData — blank geography_fips members (#130)', () => {
   const error = (result: { structuredContent?: unknown }) =>
     (result.structuredContent as { error: { data: { reason: string; scopes?: string[] } } }).error;
 
+  it.each([
+    ['county', { parent_fips: '53' }, ['state'], 'every county in state 53'],
+    ['us', {}, [], 'Pass "*"'],
+    ['state', {}, undefined, 'census_list_geographies'],
+  ] as const)(
+    'checks the wildcard before suggesting a missing %s code',
+    async (level, parents, acceptedParents, hint) => {
+      mockCheckGeography.mockResolvedValue({ status: 'ok', acceptedParents });
+      const result = await runToolContract(censusQueryData, {
+        ...atStates,
+        geography_level: level,
+        ...parents,
+      });
+      expect(error(result).data).toMatchObject({
+        reason: 'geography_scope_required',
+        recovery: { hint: expect.stringContaining(hint) },
+      });
+      expect(textOf(result)).toContain('geography_fips is missing');
+      expect(mockCheckGeography).toHaveBeenCalledWith(
+        expect.objectContaining({ geographyFips: '*' }),
+        expect.anything(),
+      );
+      expect(mockQueryData).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['state', 'parent_fips', '53'],
+    ['county', 'county_fips', '033'],
+    ['tract', 'tract_fips', '007101'],
+  ])('explains both readings of an extra %s code', async (level, field, code) => {
+    mockCheckGeography.mockResolvedValue({
+      status: 'parent_not_accepted',
+      unacceptedParents: [level],
+      acceptedParents: [],
+    });
+    for (const target of [undefined, '*', '01']) {
+      const result = await runToolContract(censusQueryData, {
+        ...atStates,
+        geography_level: level,
+        [field]: code,
+        ...(target && { geography_fips: target }),
+      });
+      expect(error(result).data.reason).toBe(
+        target ? 'parent_not_accepted' : 'geography_scope_required',
+      );
+      expect(textOf(result)).toContain(`Drop ${field}`);
+      expect(textOf(result).includes(`Move ${field}`)).toBe(target !== '01');
+    }
+    expect(mockQueryData).not.toHaveBeenCalled();
+  });
+
+  it('names missing and unaccepted parents together and refuses an unknown level', async () => {
+    mockCheckGeography.mockResolvedValueOnce({
+      status: 'parent_required',
+      missingParents: ['state'],
+      unacceptedParents: ['tract'],
+      wildcardRelaxes: false,
+    });
+    const result = await runToolContract(censusQueryData, {
+      ...atStates,
+      geography_level: 'tract',
+      tract_fips: '007101',
+    });
+    expect(error(result).data.reason).toBe('geography_scope_required');
+    expect(textOf(result)).toContain('parent_fips');
+    expect(textOf(result)).toContain('Move tract_fips');
+    mockCheckGeography.mockResolvedValueOnce({
+      status: 'level_not_supported',
+      availableLevels: ['state'],
+    });
+    const unsupported = await runToolContract(censusQueryData, {
+      ...atStates,
+      geography_level: 'continent',
+    });
+    expect(error(unsupported).data.reason).toBe('geography_not_supported');
+    expect(mockQueryData).not.toHaveBeenCalled();
+  });
+
   it.each(['', ' ', ',', ' , ', ',,'])(
-    'fails geography_fips %j with geography_scope_required before any request',
+    'fails geography_fips %j with geography_scope_required before a data request',
     async (geography_fips) => {
       const result = await runToolContract(censusQueryData, { ...atStates, geography_fips });
 
       expect(result.isError).toBe(true);
       expect(error(result).data.reason).toBe('geography_scope_required');
-      expect(textOf(result)).toContain(
-        'Pass geography_level and geography_fips, or use ucgid as the geography scope.',
+      expect(textOf(result)).toContain('geography_fips is missing');
+      expect(mockCheckGeography).toHaveBeenCalledWith(
+        expect.objectContaining({ geographyFips: '*' }),
+        expect.anything(),
       );
-      expect(mockCheckGeography).not.toHaveBeenCalled();
       expect(mockCheckPredicates).not.toHaveBeenCalled();
       expect(mockQueryData).not.toHaveBeenCalled();
     },
@@ -2648,9 +2728,7 @@ describe('censusQueryData — a blank geography_level', () => {
 
       expect(result.isError).toBe(true);
       expect(error.data.reason).toBe('geography_scope_required');
-      expect(textOf(result)).toContain(
-        'Pass geography_level and geography_fips, or use ucgid as the geography scope.',
-      );
+      expect(textOf(result)).toContain('geography_level is missing');
       expect(mockCheckGeography).not.toHaveBeenCalled();
       expect(mockCheckPredicates).not.toHaveBeenCalled();
       expect(mockQueryData).not.toHaveBeenCalled();

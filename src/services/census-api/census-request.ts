@@ -63,8 +63,11 @@ function callDeadlineError(
   );
 }
 
+/** A shared download has its own signal. Each waiter applies its own invocation budget. */
+type RequestBudget = Pick<CensusRequestContext, 'censusBudget' | 'signal'>;
+
 /** Remaining time for an optional probe; an exhausted invocation cannot begin another stage. */
-export function censusRemainingMs(ctx: CensusRequestContext, scope: Scope): number {
+export function censusRemainingMs(ctx: RequestBudget, scope: Scope): number {
   const remainingMs = ctx.censusBudget
     ? ctx.censusBudget.expiresAtMs - Date.now()
     : Number.POSITIVE_INFINITY;
@@ -78,7 +81,7 @@ export function censusRemainingMs(ctx: CensusRequestContext, scope: Scope): numb
 export async function withCensusRetry<T>(
   fn: (attempt: RetryAttempt) => Promise<T>,
   options: RetryOptions,
-  ctx: CensusRequestContext,
+  ctx: RequestBudget,
   scope: Scope,
 ): Promise<T> {
   const remainingMs = censusRemainingMs(ctx, scope);

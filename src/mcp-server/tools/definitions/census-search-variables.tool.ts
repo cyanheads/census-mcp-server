@@ -66,7 +66,7 @@ function labelsOnlyNotice(
 export const censusSearchVariables = tool('census_search_variables', {
   title: 'Search Census Variables',
   description:
-    'Search Census variables by keyword across variable labels and concept groups, or look one up by its code. Returns variable codes with human-readable labels — use this to go from a concept like "median household income" to the variable code B19013_001E needed for data queries. A query that is one variable or table code, such as B19013_001E or B19013, returns that variable or the table\'s variables, in code order, ahead of any keyword matches; a code the dataset does not publish gets a notice naming the dataset that does, when one is confirmed. To retrieve every column of a table, pass its ID to census_query_data as group rather than listing its codes. On ACS datasets it returns both estimate (E suffix) and margin-of-error (M suffix) codes so you can request both; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the other dataset families publish no margins of error. Also use it to find the predicate codes a dataset filters on, such as NAICS2017 in cbp. Adding a word narrows the results, since every word must match. Use offset to continue the same search beyond limit; nextOffset names the next page.',
+    'Search Census variables by keyword across variable labels and concept groups, or look one up by its code. Returns variable codes with human-readable labels — use this to go from a concept like "median household income" to the variable code B19013_001E needed for data queries. A query that is one variable or table code, such as B19013_001E or B19013, returns that variable or the table\'s variables, in code order, ahead of any keyword matches; a code the dataset does not publish gets a notice naming the dataset that does, when one is confirmed. To retrieve every column of a table, pass its ID to census_query_data as group rather than listing its codes. On ACS datasets it returns both estimate (E suffix) and margin-of-error (M suffix) codes so you can request both; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) publish no margins of error. SAIPE and SAHIE list margins as separate _MOE variables where available. Also use it to find the predicate codes a dataset filters on, such as NAICS2017 in cbp. Adding a word narrows the results, since every word must match. Use offset to continue the same search beyond limit; nextOffset names the next page.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     offset: z
@@ -91,7 +91,7 @@ export const censusSearchVariables = tool('census_search_variables', {
     year: z
       .number()
       .optional()
-      .describe('Vintage year to search (default: latest available for the dataset).'),
+      .describe('Vintage or estimate year to search (default: latest available for the dataset).'),
     limit: LIMIT.schema,
   }),
   // The name census_list_datasets returns the code under, and a common name for a search term.
@@ -120,7 +120,7 @@ export const censusSearchVariables = tool('census_search_variables', {
               .string()
               .optional()
               .describe(
-                'Corresponding estimate variable code when this is a margin-of-error variable. ACS datasets only, apart from the comparison profiles — no other dataset publishes margins of error.',
+                'Corresponding estimate variable code when this is a margin-of-error variable. ACS datasets only, apart from the comparison profiles — request published _MOE columns separately on SAIPE and SAHIE.',
               ),
             moe_code: z
               .string()
@@ -139,7 +139,7 @@ export const censusSearchVariables = tool('census_search_variables', {
   enrichment: {
     effectiveQuery: z.string().describe('Query as the server parsed it.'),
     dataset: z.string().describe('Dataset that was searched.'),
-    year: z.number().describe('Vintage year that was searched.'),
+    year: z.number().describe('Vintage or estimate year searched.'),
     totalMatches: z
       .number()
       .describe(
@@ -181,7 +181,7 @@ export const censusSearchVariables = tool('census_search_variables', {
     {
       reason: 'year_not_available',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The dataset does not serve the requested vintage year.',
+      when: 'The dataset does not serve the requested vintage or estimate year.',
       thrownBy: 'service',
       recovery:
         'Retry with a year from available_years in census_list_datasets; the error names the years this dataset serves.',

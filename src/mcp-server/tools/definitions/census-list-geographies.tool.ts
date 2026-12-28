@@ -34,7 +34,9 @@ export const censusListGeographies = tool('census_list_geographies', {
     year: z
       .number()
       .optional()
-      .describe('Vintage year. Defaults to the latest available year for the dataset.'),
+      .describe(
+        'Vintage year, or estimate year for SAIPE and SAHIE. Defaults to the latest available year for the dataset.',
+      ),
   }),
   // The name census_list_datasets returns the code under.
   inputAliases: { dataset_id: 'dataset' },
@@ -69,7 +71,7 @@ export const censusListGeographies = tool('census_list_geographies', {
 
   enrichment: {
     dataset: z.string().describe('Dataset queried.'),
-    year: z.number().describe('Vintage year queried.'),
+    year: z.number().describe('Vintage or estimate year queried.'),
     totalLevels: z
       .number()
       .describe(

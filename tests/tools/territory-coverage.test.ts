@@ -32,9 +32,26 @@ const EXCEPTIONS: Record<string, { listed: string[]; withoutValues: string[] }> 
   'geoinfo 2022': { listed: ALL, withoutValues: [] },
 };
 const exceptionFor = (dataset: string, year: number) => {
+  if (dataset === 'pep/subcounty' || dataset === 'pep/components')
+    return { listed: [], withoutValues: [] };
+  if (dataset === 'bps')
+    return {
+      listed: [
+        ...(year === 2025 ? ['60'] : []),
+        ...([2012, 2013, 2017, 2020, 2026].includes(year) ? [] : ['72']),
+        ...([2004, 2005, 2006, 2026].includes(year) ? [] : ['78']),
+      ],
+      withoutValues: [],
+    };
   const exception = EXCEPTIONS[`${dataset} ${year}`];
   if (exception) return exception;
   if (dataset === 'cbp') return { listed: ALL, withoutValues: [] };
+  if (
+    dataset === 'timeseries/poverty/saipe' ||
+    dataset === 'timeseries/healthins/sahie' ||
+    (dataset === 'timeseries/poverty/saipe/schdist' && year === 1999)
+  )
+    return { listed: [], withoutValues: [] };
   if (dataset === 'ecnbasic' || dataset === 'nonemp') return { listed: [], withoutValues: [] };
   // acs/acs1/spp lists Puerto Rico in every vintage and answers it with nulls or no row.
   if (dataset === 'acs/acs1/spp') return { listed: ['72'], withoutValues: ['72'] };
@@ -78,8 +95,14 @@ describe('describeIslandArea — the resolver notice', () => {
     ['69', 'The Commonwealth of the Northern Mariana Islands (state 69)'],
     ['78', 'The United States Virgin Islands (state 78)'],
   ])('names where %s has values', (code, label) => {
+    const permits =
+      code === '60'
+        ? 'bps 2025 (building permits), cbp,'
+        : code === '78'
+          ? 'bps 1980-2003, 2007-2025 (building permits), cbp,'
+          : 'cbp';
     expect(describeIslandArea(code)).toBe(
-      `${label} is an Island Area: of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.`,
+      `${label} is an Island Area: of the datasets here, only ${permits} and geoinfo 2020 and 2022 (land and water area) publish values for it.`,
     );
   });
 
@@ -94,7 +117,8 @@ describe('describeIslandArea — the resolver notice', () => {
 describe('describeTerritoryGap — the data tools notice', () => {
   const GUAM_WHERE =
     'of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for';
-  const PR_WHERE = 'every dataset here but acs/acs1/spp, ecnbasic, and nonemp publishes values for';
+  const PR_WHERE =
+    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, and timeseries/healthins/sahie publishes values for';
 
   it('names one Island Area the vintage does not publish', () => {
     expect(describeTerritoryGap({ dataset: 'acs/acs5', year: 2024 }, ['66'])).toEqual({
@@ -104,9 +128,11 @@ describe('describeTerritoryGap — the data tools notice', () => {
   });
 
   it('joins Island Areas whose values sit in the same datasets into one sentence', () => {
-    expect(describeTerritoryGap({ dataset: 'acs/acs1', year: 2025 }, ['78', '60', '66'])).toEqual({
-      codes: ['60', '66', '78'],
-      text: `acs/acs1 (2025) publishes no values for American Samoa (state 60), Guam (state 66), or the United States Virgin Islands (state 78): ${GUAM_WHERE} them.`,
+    expect(
+      describeTerritoryGap({ dataset: 'acs/acs1', year: 2025 }, ['78', '60', '66', '69']),
+    ).toEqual({
+      codes: ['60', '66', '69', '78'],
+      text: `acs/acs1 (2025) publishes no values for American Samoa (state 60): of the datasets here, only bps 2025 (building permits), cbp, and geoinfo 2020 and 2022 (land and water area) publish values for it. acs/acs1 (2025) publishes no values for Guam (state 66) or the Commonwealth of the Northern Mariana Islands (state 69): ${GUAM_WHERE} them. acs/acs1 (2025) publishes no values for the United States Virgin Islands (state 78): of the datasets here, only bps 1980-2003, 2007-2025 (building permits), cbp, and geoinfo 2020 and 2022 (land and water area) publish values for it.`,
     });
   });
 

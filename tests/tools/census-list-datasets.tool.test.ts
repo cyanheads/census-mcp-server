@@ -307,6 +307,12 @@ describe('censusListDatasets', () => {
           'acs/acsse',
           'acs/acs1/spp',
           'pep/charv',
+          'pep/subcounty',
+          'pep/components',
+          'timeseries/poverty/saipe',
+          'timeseries/poverty/saipe/schdist',
+          'timeseries/healthins/sahie',
+          'dec/sf3',
           'dec/ddhcb',
         ],
       ],
@@ -333,9 +339,9 @@ describe('censusListDatasets', () => {
 
     it.each([
       // a prefix and a code still match as typed
-      ['estimat', 9],
+      ['estimat', 15],
       ['acs1', 5],
-      ['dec/', 7],
+      ['dec/', 9],
     ])('"%s" still matches as typed (%i datasets)', async (filter, count) => {
       expect(await idsOnBothSurfaces(filter)).toHaveLength(count);
     });

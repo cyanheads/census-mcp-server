@@ -81,6 +81,54 @@ const DATASETS = [
       'Annual population estimates between decennial censuses, including age, sex, race, and Hispanic origin characteristics. Two vintages are published, 2023 and 2025, with none for 2024, and a call that omits year reads 2025. Each vintage holds every estimate year from 2020 to its own — 2020 through 2025 in the 2025 vintage — reached through the YEAR filter rather than through the year parameter. A later vintage revises the whole series back to April 2020 and replaces the figures of the vintage before it, so read the years you compare from one vintage, not as a trend across two. Filters on SEX, AGE, HISP, POPGROUP, and YEAR; the first four default to their all-categories total, but YEAR defaults to 2020, so set it explicitly to get the year you want — predicates {"YEAR": "2022"} for the 2022 estimate. Separate from the filters, 2020 carries two records per geography — an April 1 estimates base and a July 1 estimate — so a query that pins neither returns two rows with different numbers. MONTH is what separates them, and each row carries it: pass predicates {"MONTH": "7"} for the July estimate or "4" for the April base. census_list_predicate_values enumerates the codes each dimension takes.',
   },
   {
+    datasetId: 'pep/subcounty',
+    name: 'Population Estimates Program — cities and towns',
+    description:
+      'Census Bureau file, no API key. July 1 populations for whole incorporated places, Urban Honolulu and county subdivisions. Use the 2025 release and select POPESTIMATE2020 through POPESTIMATE2025 or the April 1 ESTIMATESBASE2020. Excludes Puerto Rico and other census designated places.',
+  },
+  {
+    datasetId: 'pep/components',
+    name: 'Population Estimates Program — components of change',
+    description:
+      'Census Bureau file, no API key. State and county population, births, deaths and migration for the 50 states and DC. Use the 2025 release. Change starts with April–July 2020, then July to July. Rates per 1,000 start in 2021.',
+  },
+  {
+    datasetId: 'bps',
+    name: 'Building Permits Survey',
+    description:
+      'Census Bureau files, no API key. New housing authorized by permit, annually or latest common year to date. State, metro, permit office (place) and county (from 1990). Micropolitan areas included from 2024. Use UNITS, BUILDINGS or VALUE in dollars, optionally suffixed _1, _2, _3_4 or _5_PLUS and prefixed REPORTED_ to exclude imputation. Place IDs combine state and six-digit survey ID. From 2007, a published place FIPS can match multiple offices. Missing coverage does not mean zero.',
+  },
+  {
+    datasetId: 'timeseries/poverty/saipe',
+    name: 'Small Area Income and Poverty Estimates (SAIPE)',
+    description:
+      'Annual model estimates for the US, states and counties. SAEMHI_PT is median household income in nominal dollars, SAEPOVRTALL_PT the all-age poverty rate. Census comparison guidance for these state and county measures covers 2006–2025. Request published _MOE, _LB90 and _UB90 columns separately. Use GEOID, not GEO_ID. Year selects an estimate (default latest). To see every year, request YEAR in variables with no year filter.',
+  },
+  {
+    datasetId: 'timeseries/poverty/saipe/schdist',
+    name: 'Small Area Income and Poverty Estimates (SAIPE) for School Districts',
+    description:
+      'Annual model estimates for elementary, secondary and unified school districts, plus school district administrative area from 2021. SAEPOVRAT5_17RV_PT gives the poverty rate for related children ages 5–17. Use SD_NAME and GEOID. Year selects an estimate (default latest). The SAIPE state and county comparison guidance does not cover districts.',
+  },
+  {
+    datasetId: 'timeseries/healthins/sahie',
+    name: 'Small Area Health Insurance Estimates (SAHIE)',
+    description:
+      'Annual model estimates for the US, states and counties, with consistent methods from 2008. Year selects an estimate (default latest). PCTUI_PT is the uninsured percentage, by default for people under age 65. AGECAT, SEXCAT, RACECAT and IPRCAT select age, sex, race and income groups. Availability varies by geography. Use GEOID and request published _MOE, _LB90 and _UB90 columns separately.',
+  },
+  {
+    datasetId: 'dec/sf1',
+    name: 'Decennial Census Summary File 1 (SF1)',
+    description:
+      'Age, households, family type and tenure down to blocks. Look up codes for each file and year. Median age P013001 belongs to group P013 in 2000 and P13 in 2010. P037001 covers group quarters in 2000 and average family size in 2010.',
+  },
+  {
+    datasetId: 'dec/sf3',
+    name: 'Decennial Census Summary File 3 (SF3)',
+    description:
+      'Sample estimates of income, poverty, education, rent and home value down to block groups. Subject to sampling error. The API publishes no margins of error. Look up SF3 codes separately from SF1. P037001 covers educational attainment, P053001 median household income and H063001 median gross rent.',
+  },
+  {
     datasetId: 'dec/pl',
     name: 'Decennial Census Redistricting Data (P.L. 94-171)',
     description:
@@ -145,7 +193,7 @@ const DATASETS = [
 export const censusListDatasets = tool('census_list_datasets', {
   title: 'List Census Datasets',
   description:
-    'Browse available Census Bureau datasets with their supported vintage years. Use as the starting point when the right dataset is unknown — ACS5, ACS1, and their profile, subject, and comparison tables, population estimates, the decennial census files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo (land area and internal points, the denominator for population density) serve different use cases. Pass the dataset_id value to the dataset parameter in other census tools. Each description names the predicates a dataset requires and the geography levels it publishes, both of which vary by dataset.',
+    'Browse available Census Bureau datasets with their supported vintage or estimate years. Use as the starting point when the right dataset is unknown — ACS5, ACS1, and their profile, subject, and comparison tables, population estimates, SAIPE and SAHIE annual model estimates, the decennial census files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo (land area and internal points, the denominator for population density) serve different use cases. Pass the dataset_id value to the dataset parameter in other census tools. Each description names the predicates a dataset requires and the geography levels it publishes, both of which vary by dataset.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     filter: z
@@ -172,7 +220,7 @@ export const censusListDatasets = tool('census_list_datasets', {
             available_years: z
               .array(z.number())
               .describe(
-                'Vintage years this dataset can be queried for. Passing any other year to a tool that takes a dataset and year (census_list_geographies, census_search_variables, census_get_variable, census_list_predicate_values, census_query_data, census_compare_geographies) fails with year_not_available rather than returning data — the list is exhaustive, not a sample. It is narrower than what the Census API hosts: pep/charv publishes its 2020-2022 and 2024 estimates inside its 2023 and 2025 vintages under the YEAR filter, the cbp and nonemp vintages left out reject the NAME column every query here sends, and the Census API answers the acs/acs1/spp 2008 and 2010 vintages with server errors.',
+                'Queryable vintage years, or estimate years on SAIPE and SAHIE. Passing any other year to a tool that takes a dataset and year (census_list_geographies, census_search_variables, census_get_variable, census_list_predicate_values, census_query_data, census_compare_geographies) fails with year_not_available rather than returning data — the list is exhaustive, not a sample. It is narrower than what the Census API hosts: pep/charv publishes its 2020-2022 and 2024 estimates inside its 2023 and 2025 vintages under the YEAR filter, the cbp and nonemp vintages left out reject the NAME column every query here sends, and the Census API answers the acs/acs1/spp 2008 and 2010 vintages with server errors.',
               ),
           })
           .describe('A single Census dataset entry.'),

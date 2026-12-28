@@ -1014,6 +1014,26 @@ describe('censusCompareGeographies', () => {
     expect(mockQueryData).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['state', 'within', '53'],
+    ['county', 'within_county', '033'],
+  ])('suggests a geographies filter for a misplaced %s', async (level, field, code) => {
+    mockCheckGeography.mockResolvedValue({
+      status: 'parent_not_accepted',
+      unacceptedParents: [level],
+      acceptedParents: [],
+    });
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B01003_001E'],
+      geography_level: level,
+      [field]: code,
+    });
+    expect(textOf(result)).toContain(`Move ${field}`);
+    expect(textOf(result)).toContain('geographies');
+    expect(textOf(result)).toContain(`Drop ${field}`);
+    expect(mockQueryData).not.toHaveBeenCalled();
+  });
+
   it('parent_not_accepted names within_county and the scope the level does take', async () => {
     mockCheckGeography.mockResolvedValue({
       status: 'parent_not_accepted',

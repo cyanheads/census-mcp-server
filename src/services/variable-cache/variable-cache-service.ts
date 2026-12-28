@@ -6,7 +6,12 @@
  * @module services/variable-cache/variable-cache-service
  */
 
-import { McpError, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import {
+  McpError,
+  notFound,
+  serviceUnavailable,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import {
   defaultIsTransient,
   fetchWithTimeout,
@@ -24,6 +29,8 @@ import {
 } from '@/services/census-api/census-request.js';
 import { censusHttpError, yearNotAvailable } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import { fileVariables, isFileDataset } from '@/services/census-files/census-files.js';
+import { censusDatasetUrl, isEstimateSeries } from './estimate-series.js';
 import type {
   CensusGroup,
   CensusVariable,
@@ -46,7 +53,8 @@ import {
   type VariableSearchResult,
 } from './variable-search.js';
 
-const CENSUS_API_BASE = 'https://api.census.gov/data';
+const annual = (first: number, last: number) =>
+  Array.from({ length: last - first + 1 }, (_, i) => first + i);
 
 /**
  * Vintages each dataset can be queried for, and the only place they are written down —
@@ -98,7 +106,12 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
     2009, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2021, 2022, 2023, 2024, 2025,
   ],
   'pep/charv': [2023, 2025],
+  'pep/subcounty': [2025],
+  'pep/components': [2025],
+  bps: annual(1980, 2026),
   'dec/pl': [2000, 2010, 2020],
+  'dec/sf1': [2000, 2010],
+  'dec/sf3': [2000],
   'dec/dhc': [2020],
   'dec/dp': [2020],
   'dec/sdhc': [2020],
@@ -111,6 +124,10 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
     2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
   ],
   geoinfo: [2020, 2021, 2022, 2023, 2024, 2025],
+  // Years returned by selecting YEAR without a filter. Both SAIPE dictionaries stop at 2021.
+  'timeseries/poverty/saipe': [1989, 1993, ...annual(1995, 2025)],
+  'timeseries/poverty/saipe/schdist': [1995, 1997, ...annual(1999, 2025)],
+  'timeseries/healthins/sahie': annual(2006, 2024),
 };
 
 /** Known dataset codes for validation. */
@@ -152,7 +169,7 @@ export function resolveDataset(input: string | undefined, fallback?: string): st
     if (only && others.length === 0) return only.join('/');
 
     const endingIn = segments
-      .filter((s) => s.length === 3 && s[2] === code)
+      .filter((s) => s.length >= 3 && s.at(-1) === code)
       .map((s) => s.join('/'));
     if (endingIn.length > 0) {
       throw notFound(
@@ -187,6 +204,50 @@ export function latestYearOf(dataset: string): number {
   const year = DATASET_LATEST_YEARS[dataset];
   if (year === undefined) throw new Error(`No vintage is registered for dataset "${dataset}".`);
   return year;
+}
+
+/**
+ * Set YEAR on the normalized predicate map for an annual series. Selecting YEAR without
+ * filtering it requests every estimate. The newest requested year scopes shared metadata.
+ * Vintage-based products such as pep/charv keep their independent YEAR predicate.
+ */
+export function selectDataYear(
+  dataset: string,
+  year: number | undefined,
+  predicates: Record<string, string | string[]>,
+  variables: readonly string[],
+): number {
+  if (!isEstimateSeries(dataset)) return year ?? latestYearOf(dataset);
+  const selected = predicates.YEAR;
+  if (selected === undefined) {
+    const estimate = year ?? latestYearOf(dataset);
+    if (year !== undefined || !variables.includes('YEAR')) predicates.YEAR = String(estimate);
+    return estimate;
+  }
+  const codes = Array.isArray(selected) ? selected : [selected];
+  const years = codes.map(Number);
+  if (
+    year !== undefined ||
+    years.some((value, i) => !Number.isInteger(value) || String(value) !== codes[i])
+  ) {
+    throw validationError(
+      year !== undefined
+        ? 'The year input conflicts with predicates.YEAR.'
+        : 'predicates.YEAR requires an integer estimate year.',
+      {
+        reason: 'invalid_year_selector',
+        dataset,
+        recovery: {
+          hint: 'Remove the YEAR predicate and set year to a value from census_list_datasets.',
+        },
+      },
+    );
+  }
+  const available = DATASET_AVAILABLE_YEARS[dataset];
+  for (const estimate of years) {
+    if (!available?.includes(estimate)) throw yearNotAvailable(dataset, estimate, available);
+  }
+  return Math.max(...years);
 }
 
 /**
@@ -235,6 +296,8 @@ export function isCodeColumn(
   dataset: string,
 ): boolean {
   const type = entry.predicateType;
+  // SAHIE declares its margins as strings but publishes numeric values.
+  if (dataset === 'timeseries/healthins/sahie' && code.endsWith('_MOE')) return false;
   if (type === 'int' || type === 'float') return false;
   if (type !== 'string' && entry.group !== 'N/A') return false;
   return !(isAcsDataset(dataset) && ACS_TABLE_LINE.test(code));
@@ -1420,6 +1483,16 @@ export class VariableCacheService {
   ): Promise<CensusGroup> {
     const entry = await this.getEntry(dataset, year, ctx);
     const wanted = id.trim().toUpperCase();
+    if (isFileDataset(dataset))
+      throw notFound(`${dataset} has individual columns and no table groups.`, {
+        reason: 'variable_not_found',
+        group: wanted,
+        dataset,
+        year,
+        recovery: {
+          hint: 'Omit group and use census_search_variables to choose individual columns.',
+        },
+      });
     const table = tablesOf(entry).get(wanted);
     if (!table) {
       const sibling = (await this.findSiblingDatasets([wanted], dataset, year, ctx, 'groups')).get(
@@ -1532,6 +1605,7 @@ export class VariableCacheService {
     ctx: Context,
     kind: 'variables' | 'groups' = 'variables',
   ): Promise<Map<string, string>> {
+    if (isFileDataset(dataset)) return new Map();
     const chains = new Map<string, { code: string; candidates: string[] }>();
     for (const code of codes) {
       const table = kind === 'groups' ? code : tableOfCode(code);
@@ -1656,6 +1730,12 @@ export class VariableCacheService {
     params: { dataset: string; year: number; supplied: string[] },
     ctx: Context,
   ): Promise<PredicateCheck> {
+    if (isFileDataset(params.dataset) && params.supplied.length > 0)
+      throw validationError(`${params.dataset} does not support predicates.`, {
+        reason: 'predicate_not_supported',
+        unknownPredicates: params.supplied,
+        recovery: { hint: 'Omit predicates and select the published columns in variables.' },
+      });
     const variables = await this.getVariables(params.dataset, params.year, ctx);
     const supplied = new Set(params.supplied);
 
@@ -1967,7 +2047,7 @@ export class VariableCacheService {
     signal: AbortSignal,
     ctx: Context,
   ): Promise<'holds' | 'absent' | 'failed'> {
-    const url = `${CENSUS_API_BASE}/${year}/${sibling}/${kind}/${encodeURIComponent(code)}.json`;
+    const url = `${censusDatasetUrl(sibling, year)}/${kind}/${encodeURIComponent(code)}.json`;
     try {
       // Past the shared deadline, so that deadline — not a per-probe timeout — ends a slow probe.
       const response = await fetchWithTimeout(
@@ -1999,7 +2079,7 @@ export class VariableCacheService {
     year: number,
     ctx: Context,
   ): Promise<CensusVariable> {
-    const url = `${CENSUS_API_BASE}/${year}/${dataset}/variables/${encodeURIComponent(code)}.json`;
+    const url = `${censusDatasetUrl(dataset, year)}/variables/${encodeURIComponent(code)}.json`;
     const what = `variable metadata for ${code}`;
     let raw: RawVariableRecord;
     try {
@@ -2042,7 +2122,7 @@ export class VariableCacheService {
     let raw: RawGroupsJson | undefined;
     try {
       raw = (await this.fetchMetadata(
-        `${CENSUS_API_BASE}/${year}/${dataset}/groups.json`,
+        `${censusDatasetUrl(dataset, year)}/groups.json`,
         'groups.json',
         { dataset, year },
         ctx,
@@ -2085,7 +2165,7 @@ export class VariableCacheService {
 
     const { variableCacheTtlHours } = getDiscoveryConfig();
     const ttlMs = variableCacheTtlHours * 60 * 60 * 1000;
-    const cacheKey = `${dataset}|${year}`;
+    const cacheKey = censusDatasetUrl(dataset, year);
     const existing = this.cache.get(cacheKey);
 
     if (existing && Date.now() - existing.fetchedAt < ttlMs) {
@@ -2093,9 +2173,23 @@ export class VariableCacheService {
       return existing;
     }
 
+    if (isFileDataset(dataset)) {
+      const entry: CacheEntry = {
+        variables: new Map(fileVariables(dataset).map((v) => [v.code, v])),
+        supportsUcgid: false,
+        spellings: new Map(),
+        attributeNames: new Set(),
+        attributeLists: new Map(),
+        attributes: new Map(),
+        conceptless: false,
+        fetchedAt: Date.now(),
+      };
+      this.cache.set(cacheKey, entry);
+      return entry;
+    }
     ctx.log.info('Fetching variables.json', { dataset, year });
     const raw = (await this.fetchMetadata(
-      `${CENSUS_API_BASE}/${year}/${dataset}/variables.json`,
+      `${cacheKey}/variables.json`,
       'variables.json',
       { dataset, year },
       ctx,
@@ -2118,7 +2212,7 @@ export class VariableCacheService {
     const inferMargins = publishesMarginsOfError(dataset);
 
     for (const [code, entry] of Object.entries(rawVars)) {
-      if (code === 'for' || code === 'in' || code === 'ucgid') continue;
+      if (code === 'for' || code === 'in' || code === 'ucgid' || code === 'time') continue;
 
       const variable: CensusVariable = {
         code,
@@ -2152,6 +2246,13 @@ export class VariableCacheService {
           (variable.required === true && name === `${code}_TTL`),
       );
       if (labelAttribute) variable.labelAttribute = labelAttribute;
+
+      // YEAR labels itself. SAHIE publishes each category label as a standalone column.
+      if (isEstimateSeries(dataset) && code === 'YEAR') variable.labelAttribute = code;
+      if (dataset === 'timeseries/healthins/sahie' && code.endsWith('CAT')) {
+        const description = `${code.slice(0, -3)}_DESC`;
+        if (Object.hasOwn(rawVars, description)) variable.labelAttribute = description;
+      }
 
       // Every ACS dataset lists an estimate's annotation column beside it, from acs/acs1 2005 on; a
       // column it does not list is a 400 when requested, so only a listed one is recorded.

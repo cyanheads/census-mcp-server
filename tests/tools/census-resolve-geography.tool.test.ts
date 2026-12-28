@@ -1194,7 +1194,7 @@ describe('censusResolveGeography', () => {
 
 describe('censusResolveGeography — a resolved tract is a 2020 tract (#94)', () => {
   const TRACT_NOTICE =
-    'Tract 007101 is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and dec/pl 2000 — where this code can be missing.';
+    'Tract 007101 is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and the 2000 dec/pl, dec/sf1 and dec/sf3 files — where this code can be missing.';
 
   it.each([
     [
@@ -1263,7 +1263,7 @@ describe('censusResolveGeography — a resolved tract is a 2020 tract (#94)', ()
 
     const notice = (result.structuredContent as { notice: string }).notice;
     expect(notice).toBe(
-      'Tract 010101 is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and dec/pl 2000 — where this code can be missing. In Connecticut it sits under its planning region, county 190, which vintages from 2022 publish; vintages through 2021, the 2020 Census included, publish the same tract code under one of the eight counties from before 2022 (001–015) — census_query_data at the tract level with geography_fips "*", county_fips "*", and parent_fips "09" lists each under its county there.',
+      'Tract 010101 is a 2020 census tract: ACS 5-year vintages from 2020 and the 2020 Census files publish it and its block groups, while earlier vintages publish earlier tracts — 2010 tracts, or 2000 tracts on acs/acs5 2009 and the 2000 dec/pl, dec/sf1 and dec/sf3 files — where this code can be missing. In Connecticut it sits under its planning region, county 190, which vintages from 2022 publish; vintages through 2021, the 2020 Census included, publish the same tract code under one of the eight counties from before 2022 (001–015) — census_query_data at the tract level with geography_fips "*", county_fips "*", and parent_fips "09" lists each under its county there.',
     );
     // A bare "*" pair in live Markdown would read as emphasis; the notice reads back exactly.
     expect(readNotice(result)).toBe(notice);

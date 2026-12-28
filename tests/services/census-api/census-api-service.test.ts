@@ -105,6 +105,75 @@ const query = (
     createMockContext(),
   );
 
+describe('encoded geography lists (#166)', () => {
+  const ids = Array.from({ length: 1100 }, (_, i) => `1400000US53033${String(i).padStart(6, '0')}`);
+  it('combines nonempty chunks around a 204, once per requested identifier', async () => {
+    const row = (id: string) => [
+      ['NAME', 'B19013_001E', 'ucgid'],
+      ['Tract', '42', id],
+    ];
+    queue(
+      row('1400000US53033000000'),
+      new Response(null, { status: 204 }),
+      row('1400000US53033000700'),
+      row('1400000US53033001099'),
+    );
+    const rows = await query('tract', { ucgid: [...ids, ids[0]].join(',') });
+    expect(requestedUrls.length).toBeGreaterThan(2);
+    expect(requestedUrls.every((url) => url.length <= 7400)).toBe(true);
+    expect(
+      requestedUrls.flatMap((url) => new URL(url).searchParams.get('ucgid')?.split(',')),
+    ).toEqual(ids);
+    expect(rows.map((row) => row.geographyGeoid)).toEqual([
+      '53033000000',
+      '53033000700',
+      '53033001099',
+    ]);
+  });
+
+  it('charges encoded separators, predicates and variables to each direct list request', async () => {
+    const codes = Array.from({ length: 1900 }, (_, i) => String(i).padStart(5, '0'));
+    queue([], [], [], []);
+    await query('zip code tabulation area', {
+      geographyFips: codes.join(','),
+      predicates: { LABEL: 'é'.repeat(160) },
+    });
+    expect(requestedUrls.length).toBeGreaterThan(2);
+    expect(requestedUrls.every((url) => url.length <= 7400)).toBe(true);
+    expect(
+      requestedUrls.flatMap((url) => {
+        const params = new URL(url).searchParams;
+        expect(params.get('LABEL')).toBe('é'.repeat(160));
+        expect(params.get('get')).toContain('B19013_001E');
+        return params.get('for')?.split(':')[1]?.split(',');
+      }),
+    ).toEqual(codes);
+  });
+
+  it('rejects an unsplittable item before fetching any chunk', async () => {
+    await expect(
+      query('place', { geographyFips: `63000,${'0'.repeat(7500)}`, parentFips: '53' }),
+    ).rejects.toMatchObject({
+      data: { reason: 'request_too_long', recovery: { hint: expect.stringContaining('shorter') } },
+    });
+    expect(requestedUrls).toHaveLength(0);
+  });
+
+  it('propagates a later refusal without returning partial data', async () => {
+    queue(
+      [
+        ['NAME', 'B19013_001E', 'ucgid'],
+        ['Tract', '42', '1400000US53033000000'],
+      ],
+      new Response('invalid query', { status: 400 }),
+    );
+    await expect(query('tract', { ucgid: ids.join(',') })).rejects.toMatchObject({
+      data: { status: 400 },
+    });
+    expect(requestedUrls).toHaveLength(2);
+  });
+});
+
 describe('direct VTD codes', () => {
   const scope = {
     dataset: 'dec/pl',

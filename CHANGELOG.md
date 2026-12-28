@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.10.1](changelog/0.10.x/0.10.1.md) — 2026-12-28
+
+Multi-year census_query_data now flags differing table titles in variable_concepts_by_year, keeps rows when predicates are vintage-specific, and summarizes repeated tract_match gaps by year and reason.
+
 ## [0.10.0](changelog/0.10.x/0.10.0.md) — 2026-12-28 · ⚠️ Breaking
 
 Query several years at once, compare tract boundaries and read eight more Census datasets. Retry waits are now numeric seconds.

@@ -47,6 +47,7 @@ import {
   renderVariableLabels,
   toVariableEntry,
   type VariableEntry,
+  variableConcepts,
   variableLabels,
 } from '@/mcp-server/tools/variable-entry.js';
 import {
@@ -68,7 +69,12 @@ import { censusCallContext } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow, SuppliedParent } from '@/services/census-api/types.js';
 import { isFileDataset } from '@/services/census-files/census-files.js';
-import { type TractMatch, tractLookup } from '@/services/geography/tract-relationships.js';
+import {
+  describeTractMatchGaps,
+  type TractMatch,
+  type TractMatchGap,
+  tractLookup,
+} from '@/services/geography/tract-relationships.js';
 import { preprocessStateScope } from '@/services/geography/us-states.js';
 import { isEstimateSeries } from '@/services/variable-cache/estimate-series.js';
 import {
@@ -387,7 +393,7 @@ function describeUnmatchedCodes(
 export const censusQueryData = tool('census_query_data', {
   title: 'Query Census Data',
   description:
-    'Query a Census dataset for one or more variables at one geography, a list of geographies at the same level, or every geography at a level. Pass years to compare vintages and inspect label changes, or tract_match for 2010 and 2020 tract relationships. The public files pep/subcounty, pep/components and bps need no API key and do not support group, predicates or ucgid. Pass group with a table ID (e.g. "B01001") to retrieve every column of one table in a single call, beside or in place of variables and outside the 49-code limit. Accepts FIPS codes for the target geography — use census_resolve_geography to convert place names to FIPS when needed. On ACS datasets, labeled estimates and margin-of-error values are returned together (the comparison profiles publish no margins), and the negative sentinel values the Census writes for an estimate or margin of error it cannot publish are decoded into the meanings the Census gives them rather than passed through as raw numbers. A value cbp, ecnbasic, or nonemp withheld is stored as 0 beside a flag, and is reported as withheld, with the meaning of its flag, rather than as a zero. Pass geography_fips as "*" for every geography at the level within the parent, or as a comma-separated list of codes ("06,53") for several: rows come back in GEOID order, up to limit per call (default 50, at most 500), with totalCount giving how many matched and offset reaching the rest — the order is not a ranking, so use census_compare_geographies to rank. The notice names any listed code that no row came back for. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to filter by industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, omitting NAICS2002 returns all published industries. Read the code and label in record.NAICS2002 or pass predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so where a result can be missing a group, a geography, or a value, the notice names the sibling tables to look in. One geography can also come back on more than one row: pep/charv publishes an April estimates base alongside its July estimate, and each row carries a record field saying which it is.',
+    'Query a Census dataset for one or more variables at one geography, a list of geographies at the same level, or every geography at a level. Pass years to compare vintages and inspect label or table-title changes, or tract_match for 2010 and 2020 tract relationships. The public files pep/subcounty, pep/components and bps need no API key and do not support group, predicates or ucgid. Pass group with a table ID (e.g. "B01001") to retrieve every column of one table in a single call, beside or in place of variables and outside the 49-code limit. Accepts FIPS codes for the target geography — use census_resolve_geography to convert place names to FIPS when needed. On ACS datasets, labeled estimates and margin-of-error values are returned together (the comparison profiles publish no margins), and the negative sentinel values the Census writes for an estimate or margin of error it cannot publish are decoded into the meanings the Census gives them rather than passed through as raw numbers. A value cbp, ecnbasic, or nonemp withheld is stored as 0 beside a flag, and is reported as withheld, with the meaning of its flag, rather than as a zero. Pass geography_fips as "*" for every geography at the level within the parent, or as a comma-separated list of codes ("06,53") for several: rows come back in GEOID order, up to limit per call (default 50, at most 500), with totalCount giving how many matched and offset reaching the rest — the order is not a ranking, so use census_compare_geographies to rank. The notice names any listed code that no row came back for. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to filter by industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, omitting NAICS2002 returns all published industries. Read the code and label in record.NAICS2002 or pass predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so where a result can be missing a group, a geography, or a value, the notice names the sibling tables to look in. One geography can also come back on more than one row: pep/charv publishes an April estimates base alongside its July estimate, and each row carries a record field saying which it is.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     variables: z
@@ -498,7 +504,7 @@ export const censusQueryData = tool('census_query_data', {
       .min(1)
       .optional()
       .describe(
-        'Distinct vintages to query instead of year, returned in ascending year then GEOID and record order. Unavailable years, missing codes or tables and empty results are reported alongside successful years. On SAIPE and SAHIE these are estimate years, an alternative to predicates.YEAR. On pep/charv they are vintages, independent of the YEAR filter.',
+        'Distinct vintages to query instead of year, returned in ascending year then GEOID and record order. Unavailable years, missing codes, tables or predicates and empty results are reported alongside successful years. On SAIPE and SAHIE these are estimate years, an alternative to predicates.YEAR. On pep/charv they are vintages, independent of the YEAR filter.',
       ),
     tract_match: z
       .boolean()
@@ -532,6 +538,12 @@ export const censusQueryData = tool('census_query_data', {
       .optional()
       .describe(
         'For codes with differing labels, the published labels by year. Ignores segment order, case, trailing colons and inflation dollar-year changes. Labels alone cannot establish comparability.',
+      ),
+    variable_concepts_by_year: z
+      .record(z.string(), z.record(z.string(), z.string()))
+      .optional()
+      .describe(
+        'For codes with differing table titles, the published concepts by year. Ignores case, punctuation, trailing cell counts, vintage suffixes and inflation dollar-year changes. A title difference alone does not establish a change in meaning.',
       ),
     variable_labels: z
       .record(z.string(), z.string())
@@ -1400,6 +1412,7 @@ export const censusQueryData = tool('census_query_data', {
             : `${territory ? `${territory.text} ` : ''}${predicateHint ? `${predicateHint} ` : ''}${coverage ? `${coverage} ` : ''}${effectiveTractNotice ? `${effectiveTractNotice} ` : ''}${boundary ? `${boundary.text} ` : ''}${conflicts ? `${conflicts.text} ` : ''}Confirm the FIPS codes exist in ${dataset} (${year}) — census_resolve_geography returns them for a place name, and geography_fips "*" lists the districts, urban areas, and American Indian areas it cannot name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51".${geoidForm ? ` ${geoidForm}` : ''} If the level itself is in doubt, call census_list_geographies.`;
           const relationships: string[] = [];
           if (!explained && level === 'tract' && year >= 2010 && year < 2020) {
+            const relationshipGaps: TractMatchGap[] = [];
             for (const member of reading.members) {
               const geoid =
                 member.given.length === 11
@@ -1408,12 +1421,13 @@ export const censusQueryData = tool('census_query_data', {
               if (!/^\d{11}$/.test(geoid)) continue;
               const match = await lookup(geoid, 2022);
               if ('gap' in match)
-                relationships.push(`Tract match for ${geoid} unavailable (${match.gap}).`);
+                relationshipGaps.push({ geoid, gap: match.gap, perTract: match.perTract });
               else
                 relationships.push(
                   `The Census relationship file links 2020 tract ${geoid} to 2010 ${match.pieces.length === 1 ? 'tract' : 'tracts'} ${LIST.format(match.pieces.map((piece) => piece.geoid))}.`,
                 );
             }
+            relationships.push(...describeTractMatchGaps(relationshipGaps));
           }
           const literals = explained
             ? []
@@ -1547,6 +1561,7 @@ export const censusQueryData = tool('census_query_data', {
         return {
           ordered,
           labels: variableLabels(rowCodes, metadata),
+          concepts: variableConcepts(rowCodes, metadata),
           notices,
           openScopes,
           rankable: breakdowns.length === 0,
@@ -1562,7 +1577,7 @@ export const censusQueryData = tool('census_query_data', {
     const nextOffset = offset + page.length;
     const truncated = nextOffset < totalCount;
     const enrichedRows = [];
-    const gaps = new Set<string>();
+    const tractGaps: TractMatchGap[] = [];
     if (input.tract_match && level !== 'tract')
       notices.push('tract_match is available only at the tract level.');
     for (const { row, year: rowYear } of page) {
@@ -1573,9 +1588,12 @@ export const censusQueryData = tool('census_query_data', {
       if (input.tract_match && level === 'tract') {
         const match = await lookup(row.geographyGeoid, rowYear);
         if ('gap' in match)
-          gaps.add(
-            `Tract match for ${row.geographyGeoid} (${rowYear}) unavailable (${match.gap}).`,
-          );
+          tractGaps.push({
+            geoid: row.geographyGeoid,
+            year: rowYear,
+            gap: match.gap,
+            perTract: match.perTract,
+          });
         else matches = match.pieces;
       }
       enrichedRows.push({
@@ -1587,7 +1605,7 @@ export const censusQueryData = tool('census_query_data', {
         ...(row.record && { record: row.record }),
       });
     }
-    notices.push(...gaps);
+    notices.push(...describeTractMatchGaps(tractGaps, { paged: page.length < totalCount }));
     if (clampNotice) notices.push(clampNotice);
     if (page.length < totalCount)
       notices.push(
@@ -1616,6 +1634,7 @@ export const censusQueryData = tool('census_query_data', {
     return {
       variable_labels: combined.labels,
       ...(combined.changes && { variable_labels_by_year: combined.changes }),
+      ...(combined.concepts && { variable_concepts_by_year: combined.concepts }),
       rows: enrichedRows,
     };
   },
@@ -1628,10 +1647,21 @@ export const censusQueryData = tool('census_query_data', {
     ];
     const legend = renderVariableLabels(result.variable_labels);
     if (legend.length > 0) lines.push(...legend, '');
-    for (const [code, labels] of Object.entries(result.variable_labels_by_year ?? {})) {
-      for (const [year, label] of Object.entries(labels))
-        lines.push(...renderVariableLabels({ [`${code} (${year})`]: label }).slice(1));
-    }
+    const pushByYear = (
+      byYear: Record<string, Record<string, string>> | undefined,
+      heading?: string,
+    ) => {
+      const flat: Record<string, string> = Object.create(null);
+      for (const [code, entries] of Object.entries(byYear ?? {})) {
+        for (const [year, value] of Object.entries(entries)) flat[`${code} (${year})`] = value;
+      }
+      const items = renderVariableLabels(flat).slice(1);
+      if (items.length === 0) return;
+      if (heading) lines.push(heading);
+      lines.push(...items, '');
+    };
+    pushByYear(result.variable_labels_by_year);
+    pushByYear(result.variable_concepts_by_year, '**Variable table titles by year**');
 
     for (const row of result.rows) {
       const record = Object.entries(row.record ?? {}) as Array<

@@ -5,6 +5,7 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { censusQueryData } from '@/mcp-server/tools/definitions/census-query-data.tool.js';
+import { conceptKey } from '@/mcp-server/tools/query-vintages.js';
 import { initCensusApiService } from '@/services/census-api/census-api-service.js';
 import { initVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -43,6 +44,17 @@ beforeEach(() => {
     if (url.hostname === 'www2.census.gov') {
       files.push(url.pathname);
       if (url.pathname.endsWith('st06.txt')) return new Response('not found', { status: 404 });
+      if (url.pathname.endsWith('st09.txt'))
+        return new Response(
+          [
+            headers,
+            '09001000100|09001000100|100|100|100',
+            '09001990000|09001990000|0|0|0',
+            '09003990000|09003990000|0|0|0',
+            '09001990100|09001990100|0|0|0',
+            '09007990100|09007990100|0|0|0',
+          ].join('\r\n'),
+        );
       return new Response(
         [
           headers,
@@ -76,8 +88,18 @@ beforeEach(() => {
         variables: {
           B01003_001E: {
             label: 'Population',
+            concept: year === 2024 ? 'Total Population' : 'TOTAL POPULATION',
             predicateType: 'int',
             group: year === 2016 ? 'N/A' : 'B01003',
+          },
+          B27011_001E: {
+            label: 'Estimate!!Total',
+            concept:
+              year === 2014
+                ? 'HEALTH INSURANCE COVERAGE STATUS AND TYPE BY EMPLOYMENT STATUS BY AGE [1]'
+                : 'Health Insurance Coverage Status and Type by Employment Status',
+            predicateType: 'int',
+            group: 'B27011',
           },
           ucgid: { label: 'Census geographies' },
           YEAR: { label: 'Year', predicateType: 'int' },
@@ -88,11 +110,91 @@ beforeEach(() => {
               predicateType: 'int',
               values: { item: { '4': 'April', '7': 'July' } },
             },
-            POP: { label: 'Population', predicateType: 'int' },
+            POP: {
+              label: 'Population',
+              ...(year === 2023 && { concept: 'Annual Resident Population Estimates' }),
+              predicateType: 'int',
+            },
+          }),
+          ...(url.pathname.includes('/dec/sf1') && {
+            P031001: {
+              label: 'Total',
+              concept:
+                year === 2000
+                  ? 'FAMILIES [1]'
+                  : 'HOUSEHOLD TYPE BY RELATIONSHIP FOR THE POPULATION UNDER 18 YEARS',
+              predicateType: 'int',
+              group: year === 2000 ? 'P031' : 'P31',
+            },
+            P005001: {
+              label: 'Total',
+              concept:
+                year === 2000
+                  ? 'RACE FOR THE POPULATION 18 YEARS AND OVER [71]'
+                  : 'HISPANIC OR LATINO ORIGIN BY RACE',
+              predicateType: 'int',
+              group: year === 2000 ? 'P005' : 'P5',
+            },
+            P011001: {
+              label: 'Total',
+              concept:
+                year === 2000
+                  ? 'HISPANIC OR LATINO [1]'
+                  : 'HISPANIC OR LATINO, AND NOT HISPANIC OR LATINO BY RACE FOR THE POPULATION 18 YEARS AND OVER',
+              predicateType: 'int',
+              group: year === 2000 ? 'P011' : 'P11',
+            },
+            P013001: {
+              label: 'Median age!!Both sexes',
+              concept: year === 2000 ? 'MEDIAN AGE BY SEX [3]' : 'MEDIAN AGE BY SEX',
+              predicateType: 'float',
+              group: year === 2000 ? 'P013' : 'P13',
+            },
+          }),
+          ...(url.pathname.includes('/cbp') && {
+            ESTAB: {
+              label: 'Number of establishments',
+              concept:
+                year >= 2021
+                  ? `All Sectors: County Business Patterns, including ZIP Code Business Patterns, by Legal Form of Organization and Employment Size Class for the U.S., States, and Selected Geographies: ${year}`
+                  : `All Sectors: County Business Patterns  by Legal Form of Organization and Employment Size Class for U.S., States, and Selected Geographies: ${year}`,
+              predicateType: 'int',
+              group: `CB${String(year).slice(2)}00CBP`,
+            },
+            ...(year >= 2017
+              ? {
+                  NAICS2017: {
+                    label: '2017 NAICS code',
+                    predicateType: 'string',
+                    required: 'default displayed',
+                  },
+                }
+              : {
+                  NAICS2012: {
+                    label: '2012 NAICS code',
+                    predicateType: 'string',
+                    required: 'default displayed',
+                  },
+                }),
+          }),
+          ...(url.pathname.includes('/acs/acs5/profile') && {
+            DP02_0001E: {
+              label: 'Estimate!!HOUSEHOLDS BY TYPE!!Total households',
+              concept:
+                year === 2009
+                  ? 'Selected Social Characteristics in the United States: 2005-2009'
+                  : 'Selected Social Characteristics in the United States',
+              predicateType: 'int',
+              group: 'DP02',
+            },
           }),
           SAEMHI_PT: { label: 'Income', predicateType: 'int' },
           B19013_001E: {
             label: `Income (in ${year} inflation-adjusted dollars)`,
+            concept:
+              year === 2024
+                ? `Median Household Income in the Past 12 Months (in ${year} Inflation-Adjusted Dollars)`
+                : `MEDIAN HOUSEHOLD INCOME IN THE PAST 12 MONTHS (IN ${year} INFLATION-ADJUSTED DOLLARS)`,
             predicateType: 'int',
           },
           S2701_C05_001E: {
@@ -110,7 +212,22 @@ beforeEach(() => {
       });
     if (url.pathname.endsWith('.json')) return new Response(null, { status: 404 });
     dataCalls.push(url);
-    if (url.searchParams.get('for') === 'tract:*')
+    if (url.searchParams.get('for') === 'tract:*') {
+      const inClause = url.searchParams.get('in') ?? '';
+      if (inClause.includes('state:06'))
+        return Response.json([
+          ['NAME', 'B01003_001E', 'state', 'county', 'tract'],
+          ['CA 1', '100', '06', '001', '000100'],
+          ['CA 2', '200', '06', '001', '000200'],
+          ['CA 3', '300', '06', '001', '000300'],
+        ]);
+      if (inClause.includes('state:09'))
+        return Response.json([
+          ['NAME', 'B01003_001E', 'state', 'county', 'tract'],
+          ['CT 1', '100', '09', '110', '000100'],
+          ['CT water 1', '0', '09', '120', '990000'],
+          ['CT water 2', '0', '09', '130', '990100'],
+        ]);
       return Response.json([
         ['NAME', 'B01003_001E', 'state', 'county', 'tract'],
         ...Array.from({ length: 42 }, (_, i) => [
@@ -120,6 +237,30 @@ beforeEach(() => {
           '033',
           String(i).padStart(6, '0'),
         ]),
+      ]);
+    }
+    if (url.pathname.endsWith('/dec/sf1')) {
+      const getVars = (url.searchParams.get('get') ?? '').split(',').filter((v) => v !== 'NAME');
+      const vals: Record<number, Record<string, string>> = {
+        2000: { P031001: '419959', P005001: '1346388', P011001: '95242', P013001: '35.7' },
+        2010: { P031001: '413502', P005001: '1931249', P011001: '1517747', P013001: '37.1' },
+      };
+      return Response.json([
+        ['NAME', ...getVars, 'state', 'county'],
+        ['King County, Washington', ...getVars.map((v) => vals[year]?.[v] ?? '0'), '53', '033'],
+      ]);
+    }
+    if (url.pathname.endsWith('/cbp')) {
+      const estab = year === 2017 ? '412' : year === 2021 ? '507' : '577';
+      return Response.json([
+        ['NAME', 'ESTAB', 'state', 'county'],
+        ['King County, Washington', estab, '53', '033'],
+      ]);
+    }
+    if (url.pathname.endsWith('/acs/acs5/profile'))
+      return Response.json([
+        ['NAME', 'DP02_0001E', 'state', 'county'],
+        ['King County, Washington', year === 2009 ? '750000' : '900000', '53', '033'],
       ]);
     if (url.pathname.endsWith('/saipe'))
       return Response.json([
@@ -146,6 +287,11 @@ beforeEach(() => {
       return Response.json([
         ['NAME', 'B01003_001E', 'state', 'county', 'tract'],
         ['CA', '123', '06', '001', '000100'],
+      ]);
+    if (url.searchParams.get('get')?.includes('group(B27011)'))
+      return Response.json([
+        ['NAME', 'B27011_001E', 'state', 'county'],
+        ['King County, Washington', year === 2014 ? '1000' : '1200', '53', '033'],
       ]);
     if (url.pathname.endsWith('/subject'))
       return Response.json([
@@ -390,3 +536,285 @@ it.each([
   expect(r.structuredContent).toMatchObject({ error: { data: { reason } } });
   expect(text(r)).toContain(reason);
 });
+
+it('flags differing table titles (concepts) across years when labels stay identical (#175)', async () => {
+  const input = {
+    dataset: 'dec/sf1',
+    years: [2000, 2010],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['P031001', 'P005001', 'P011001', 'P013001'],
+    limit: 1,
+  };
+  const first = await runToolContract(censusQueryData, input);
+  const past = await runToolContract(censusQueryData, { ...input, offset: 2 });
+  for (const r of [first, past]) {
+    expect(r.structuredContent).not.toHaveProperty('variable_labels_by_year');
+    expect(r.structuredContent).toMatchObject({
+      variable_concepts_by_year: {
+        P031001: {
+          2000: 'FAMILIES [1]',
+          2010: 'HOUSEHOLD TYPE BY RELATIONSHIP FOR THE POPULATION UNDER 18 YEARS',
+        },
+        P005001: {
+          2000: 'RACE FOR THE POPULATION 18 YEARS AND OVER [71]',
+          2010: 'HISPANIC OR LATINO ORIGIN BY RACE',
+        },
+        P011001: {
+          2000: 'HISPANIC OR LATINO [1]',
+          2010: 'HISPANIC OR LATINO, AND NOT HISPANIC OR LATINO BY RACE FOR THE POPULATION 18 YEARS AND OVER',
+        },
+      },
+      notice: expect.stringContaining('Table titles differ by year'),
+    });
+    expect(r.structuredContent).not.toHaveProperty('variable_concepts_by_year.P013001');
+    const notice = (r.structuredContent as { notice?: string }).notice ?? '';
+    for (const code of ['P031001', 'P005001', 'P011001']) expect(notice).toContain(code);
+    expect(notice).not.toContain('P013001');
+    expect(notice).toContain('does not establish a change in meaning');
+    const rendered = text(r);
+    expect(rendered).toContain('FAMILIES');
+    expect(rendered).toContain('HISPANIC OR LATINO ORIGIN BY RACE');
+  }
+});
+
+it('ignores vintage suffixes, inflation dollar years, and missing-concept vintages (#175)', async () => {
+  const cbpSame = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2021, 2023],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '5112' },
+  });
+  expect(cbpSame.structuredContent).not.toHaveProperty('variable_concepts_by_year');
+
+  const profileSame = await runToolContract(censusQueryData, {
+    dataset: 'acs/acs5/profile',
+    years: [2009, 2024],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['DP02_0001E'],
+  });
+  expect(profileSame.structuredContent).not.toHaveProperty('variable_concepts_by_year');
+
+  const pepMixedConcept = await runToolContract(censusQueryData, {
+    dataset: 'pep/charv',
+    years: [2023, 2025],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['POP'],
+    predicates: { YEAR: '2020' },
+  });
+  expect(pepMixedConcept.structuredContent).not.toHaveProperty('variable_concepts_by_year');
+
+  const groupConcept = await runToolContract(censusQueryData, {
+    dataset: 'acs/acs5',
+    years: [2014, 2024],
+    geography_level: 'county',
+    geography_fips: '53033',
+    group: 'B27011',
+  });
+  expect(groupConcept.structuredContent).toMatchObject({
+    variable_concepts_by_year: {
+      B27011_001E: {
+        2014: 'HEALTH INSURANCE COVERAGE STATUS AND TYPE BY EMPLOYMENT STATUS BY AGE [1]',
+        2024: 'Health Insurance Coverage Status and Type by Employment Status',
+      },
+    },
+    notice: expect.stringContaining(
+      'Table titles differ by year for B27011_001E (2014, 2024); B27011_001M (2014, 2024).',
+    ),
+  });
+  expect(text(groupConcept)).toContain('**Variable table titles by year**');
+  expect(text(groupConcept)).toContain(
+    'HEALTH INSURANCE COVERAGE STATUS AND TYPE BY EMPLOYMENT STATUS BY AGE \\[1\\]',
+  );
+
+  const scalarSf1 = await runToolContract(censusQueryData, {
+    dataset: 'dec/sf1',
+    year: 2000,
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['P031001'],
+  });
+  expect(scalarSf1.structuredContent).not.toHaveProperty('variable_concepts_by_year');
+
+  expect(conceptKey('MEDIAN INCOME IN 2024 INFLATION-ADJUSTED DOLLARS')).toBe(
+    conceptKey('MEDIAN INCOME IN 2019 INFLATION-ADJUSTED DOLLARS'),
+  );
+  expect(conceptKey('MEDIAN INCOME IN 2024 INFLATION-ADJUSTED DOLLARS')).not.toBe(
+    conceptKey('MEDIAN INCOME IN INFLATION-ADJUSTED DOLLARS'),
+  );
+});
+
+it('keeps successful vintages when a predicate exists in only some years (#176)', async () => {
+  const r = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2015, 2016, 2017, 2021, 2023],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '5112' },
+  });
+  expect(r.structuredContent).toMatchObject({
+    years: [2015, 2016, 2017, 2021, 2023],
+    year: 2023,
+    totalCount: 3,
+    rows: [
+      { year: 2017, variables: { ESTAB: { estimate: 412 } } },
+      { year: 2021, variables: { ESTAB: { estimate: 507 } } },
+      { year: 2023, variables: { ESTAB: { estimate: 577 } } },
+    ],
+  });
+  const notice = (r.structuredContent as { notice?: string }).notice ?? '';
+  expect(notice).toContain('NAICS2017 is not a variable in cbp (2015).');
+  expect(notice).toContain('NAICS2017 is not a variable in cbp (2016).');
+  expect(notice).not.toContain('2015: NAICS2017');
+  expect(dataCalls).toHaveLength(3);
+
+  const allBad = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2015, 2016],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '5112' },
+  });
+  expect(allBad.structuredContent).toMatchObject({
+    error: {
+      data: { reason: 'predicate_not_supported' },
+      message: expect.stringMatching(/2015.*2016/),
+    },
+  });
+
+  const fileDataset = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    years: [2020, 2021, 2022],
+    geography_level: 'state',
+    geography_fips: '53',
+    variables: ['UNITS'],
+    predicates: { NAICS2017: '5112' },
+  });
+  expect(fileDataset.structuredContent).toMatchObject({
+    error: {
+      data: { reason: 'predicate_not_supported' },
+      message: 'bps does not support predicates.',
+    },
+  });
+});
+
+it('summarizes repeated tract_match gaps by year and reason without listing tracts for shared gaps (#177)', async () => {
+  const multi = await runToolContract(censusQueryData, {
+    ...tract,
+    geography_fips: '*',
+    parent_fips: '53',
+    county_fips: '033',
+    years: [2009, 2018],
+    tract_match: true,
+    limit: 50,
+  });
+  const multiNotice = (multi.structuredContent as { notice?: string }).notice ?? '';
+  expect(multiNotice).toContain(
+    'Tract match unavailable for 42 tracts on this page in 2009 (requires a 2010 or 2020 tract GEOID).',
+  );
+  expect(multiNotice).not.toContain('(2009)');
+  expect(multiNotice).toContain(
+    'Tract match unavailable for 8 tracts on this page in 2018 — 53033000000',
+  );
+  expect(text(multi)).toContain('42 tracts on this page in 2009');
+
+  const single2009 = await runToolContract(censusQueryData, {
+    ...tract,
+    geography_fips: '*',
+    parent_fips: '53',
+    county_fips: '033',
+    year: 2009,
+    tract_match: true,
+    limit: 50,
+  });
+  const singleNotice = (single2009.structuredContent as { notice?: string }).notice ?? '';
+  expect(singleNotice).toContain(
+    'Tract match unavailable for 42 tracts in 2009 (requires a 2010 or 2020 tract GEOID).',
+  );
+  expect(singleNotice).not.toContain('53033000000');
+
+  const unavail = await runToolContract(censusQueryData, {
+    ...tract,
+    geography_fips: '*',
+    parent_fips: '06',
+    county_fips: '001',
+    year: 2024,
+    tract_match: true,
+  });
+  const unavailNotice = (unavail.structuredContent as { notice?: string }).notice ?? '';
+  expect(unavailNotice).toContain(
+    'Tract match unavailable for 3 tracts in 2024 (Census relationship file for state 06 unavailable).',
+  );
+  expect(unavailNotice).not.toContain('06001000100');
+
+  const ct = await runToolContract(censusQueryData, {
+    ...tract,
+    geography_fips: '*',
+    parent_fips: '09',
+    county_fips: '*',
+    year: 2024,
+    tract_match: true,
+  });
+  const ctNotice = (ct.structuredContent as { notice?: string }).notice ?? '';
+  expect(ctNotice).toContain(
+    'Tract match unavailable for 2 tracts in 2024 — 09120990000 and 09130990100 (tract code is ambiguous across Connecticut counties).',
+  );
+
+  const noDataMulti = await runToolContract(censusQueryData, {
+    ...tract,
+    geography_fips: '06001000100,06001000200,06001000300',
+    year: 2019,
+  });
+  const hint =
+    (noDataMulti.structuredContent as { error?: { data?: { recovery?: { hint?: string } } } }).error
+      ?.data?.recovery?.hint ?? '';
+  expect(hint).toContain(
+    'Tract match unavailable for 3 tracts (Census relationship file for state 06 unavailable).',
+  );
+  expect(hint.match(/state 06 unavailable/g)).toHaveLength(1);
+});
+
+it('keeps conceptKey normalization linear across large inputs', () => {
+  const shapes: Array<[string, (n: number) => string, string]> = [
+    ['digits-in-bracket', (n) => `[${'1'.repeat(n)}x`, '1'],
+    ['long-line-break', (n) => `${'a: 2024 '.repeat(n)}\ny`, 'a 2024'],
+    ['repeated-crlf', (n) => `${'  \r\n'.repeat(n)}z`, 'z'],
+  ];
+  const measureUs = (fn: () => void, reps: number) => {
+    const before = process.threadCpuUsage();
+    for (let i = 0; i < reps; i++) fn();
+    const delta = process.threadCpuUsage(before);
+    return (delta.user + delta.system) / reps;
+  };
+  for (const [, make, expectedPrefix] of shapes) {
+    // Warm up JIT
+    for (let i = 0; i < 20; i++) conceptKey(make(100));
+    const small = make(5_000);
+    expect(conceptKey(small).startsWith(expectedPrefix)).toBe(true);
+    for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+      const big = make(size);
+      const out = conceptKey(big);
+      expect(out.startsWith(expectedPrefix)).toBe(true);
+      const reps = size >= 160_000 ? 1 : 3;
+      let leastBigUs = Number.POSITIVE_INFINITY;
+      let leastGrowth = Number.POSITIVE_INFINITY;
+      for (let trial = 0; trial < 5; trial++) {
+        const baseUs = Math.max(
+          measureUs(() => conceptKey(small), 10),
+          1,
+        );
+        const bigUs = measureUs(() => conceptKey(big), reps);
+        leastBigUs = Math.min(leastBigUs, bigUs);
+        leastGrowth = Math.min(leastGrowth, bigUs / baseUs);
+      }
+      expect(leastBigUs).toBeLessThan(1_500_000);
+      if (size === 320_000) expect(leastGrowth).toBeLessThan(256);
+    }
+  }
+}, 0);

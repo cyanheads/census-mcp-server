@@ -7,6 +7,7 @@ import type { CensusDataRow } from '@/services/census-api/types.js';
 import { directVtdNotices, geographyFields, type VtdGap } from './ucgid-scope.js';
 
 interface VintageResult {
+  concepts: Record<string, string>;
   labels: Record<string, string>;
   level: string;
   notices: string[];
@@ -25,24 +26,51 @@ function labelKey(label: string) {
   return JSON.stringify(parts.sort());
 }
 
-/** Compare published labels, including those outside the requested page. */
-function labelChanges(history: Map<string, Record<string, string>>) {
+/** Normalize table titles for comparison across vintages (linear in input length). */
+export function conceptKey(concept: string) {
+  return concept
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/ ?\[\d+\]$/, '')
+    .replace(/\b\d{4}(?= inflation-adjusted dollars\b)/g, 'year')
+    .replace(/: ?\d{4}(?:-\d{4})?$/, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/** Compare per-year metadata across vintages, including those outside the requested page. */
+function historyChanges(
+  history: Map<string, Record<string, string>>,
+  keyOf: (value: string) => string,
+  noticeFor: (descriptions: string) => string,
+) {
   const changed: Record<string, Record<string, string>> = Object.create(null);
   const descriptions: string[] = [];
   for (const [code, entries] of history) {
-    if (new Set(Object.values(entries).map(labelKey)).size < 2) continue;
+    if (new Set(Object.values(entries).map(keyOf)).size < 2) continue;
     changed[code] = entries;
     descriptions.push(`${code} (${Object.keys(entries).join(', ')})`);
   }
   if (!descriptions.length) return;
-  return {
-    changed,
-    notice: `Labels differ by year for ${descriptions.join('; ')}. Check variable_labels_by_year before comparing estimates. A label change alone does not establish a change in meaning.`,
-  };
+  return { changed, notice: noticeFor(descriptions.join('; ')) };
+}
+
+function recordHistory(
+  history: Map<string, Record<string, string>>,
+  year: number,
+  values: Record<string, string>,
+) {
+  for (const [code, value] of Object.entries(values)) {
+    const entries: Record<string, string> = history.get(code) ?? Object.create(null);
+    entries[year] = value;
+    history.set(code, entries);
+  }
 }
 
 const GAPS = new Set([
   'variable_not_found',
+  'predicate_not_supported',
   'no_data',
   'geography_not_supported',
   'ucgid_not_supported',
@@ -82,6 +110,7 @@ export async function queryVintages(options: {
   const notices: string[] = options.availability ? [options.availability] : [];
   const labels: Record<string, string> = Object.create(null);
   const history = new Map<string, Record<string, string>>();
+  const conceptHistory = new Map<string, Record<string, string>>();
   const gaps: McpError[] = [];
   let totalCount = 0;
   let newest: number | undefined;
@@ -95,8 +124,13 @@ export async function queryVintages(options: {
   )) {
     if (outcome.status === 'rejected') {
       const error: unknown = outcome.reason;
-      if (signal.aborted) throw error;
-      if (!years || !(error instanceof McpError) || !GAPS.has(String(error.data?.reason)))
+      if (signal.aborted || !years || !(error instanceof McpError)) throw error;
+      const reason = String(error.data?.reason);
+      // A dataset-wide predicate refusal (file datasets, no vintage year) cannot succeed in any year.
+      if (
+        !GAPS.has(reason) ||
+        (reason === 'predicate_not_supported' && error.data?.year === undefined)
+      )
         throw error;
       gaps.push(error);
       notices.push(
@@ -124,13 +158,10 @@ export async function queryVintages(options: {
     }
     const last = ordered.at(-1);
     if (last) newest = rowYear(last);
-    for (const [code, label] of Object.entries(result.labels)) {
-      labels[code] = label;
-      if (years && !series) {
-        const entries: Record<string, string> = history.get(code) ?? Object.create(null);
-        entries[year] = label;
-        history.set(code, entries);
-      }
+    Object.assign(labels, result.labels);
+    if (years && !series) {
+      recordHistory(history, year, result.labels);
+      recordHistory(conceptHistory, year, result.concepts);
     }
     const start = Math.max(0, offset - totalCount);
     const slice = ordered.slice(start, start + limit - page.length);
@@ -152,14 +183,27 @@ export async function queryVintages(options: {
       ...(first.literals && { literals: first.literals }),
     });
   }
-  const changes = labelChanges(history);
+  const changes = historyChanges(
+    history,
+    labelKey,
+    (list) =>
+      `Labels differ by year for ${list}. Check variable_labels_by_year before comparing estimates. A label change alone does not establish a change in meaning.`,
+  );
   if (changes) notices.push(changes.notice);
+  const concepts = historyChanges(
+    conceptHistory,
+    conceptKey,
+    (list) =>
+      `Table titles differ by year for ${list}. Check variable_concepts_by_year before comparing estimates. A title difference alone does not establish a change in meaning.`,
+  );
+  if (concepts) notices.push(concepts.notice);
   return {
     page,
     year: newest,
     notices,
     labels,
     changes: changes?.changed,
+    concepts: concepts?.changed,
     totalCount,
     level,
     openScopes,

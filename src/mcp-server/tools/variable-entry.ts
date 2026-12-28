@@ -54,6 +54,22 @@ export function variableLabels(
 }
 
 /**
+ * The per-code table title (`concept`) map for cross-vintage comparison, omitting codes whose
+ * metadata carries no concept (shared columns, conceptless dictionaries, attribute columns).
+ */
+export function variableConcepts(
+  codes: readonly string[],
+  metadata: ReadonlyMap<string, { concept?: string }>,
+): Record<string, string> {
+  const map: Record<string, string> = Object.create(null);
+  for (const code of codes) {
+    const concept = metadata.get(code)?.concept?.trim();
+    if (concept) map[code] = concept;
+  }
+  return map;
+}
+
+/**
  * Render the `variable_labels` map as the legend `format()` places ahead of the rows, or nothing for
  * an empty map. Labels are upstream text, so each is escaped to read back exactly under CommonMark.
  */

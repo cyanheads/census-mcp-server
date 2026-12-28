@@ -4,7 +4,7 @@ description: "Census Bureau data through the census_* tools: choose the dataset 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.9"
+  version: "1.10"
 ---
 
 ## Scope
@@ -41,7 +41,7 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 - A median, quartile, or quintile upper limit flagged `open_ended` falls in the lowest or highest interval of an open-ended distribution ("2,000,000+"), so its figure stands for that interval, not an exact value, and its margin is null. Geographies tied at a top or bottom code are not ordered among themselves, whatever order the ranking returns them in.
 
 **Change over time.**
-- Use years on census_query_data to compare vintages. Check the per-year labels before treating a code as a series. For example, S2701_C05_001E measures the insured share in 2014 and the uninsured share in 2024. Identical labels can still cover different populations, so verify the concept and universe with census_get_variable.
+- Use years on census_query_data to compare vintages. Check variable_labels_by_year and variable_concepts_by_year (and the notice) before treating a code as a series: S2701_C05_001E measures the insured share in 2014 and the uninsured share in 2024, and on dec/sf1 codes such as P031001 keep the label "Total" while moving to a different table between 2000 and 2010. Identical labels and titles can still cover different populations, so verify the concept and universe with census_get_variable.
 - On SAIPE and SAHIE, year selects the estimate year. Use years or a list in predicates.YEAR for several estimates. To enumerate all, request YEAR in variables without a year selector. Avoid YEAR="*" on these endpoints.
 - Consecutive 5-year estimates share four years of data. Compare 5-year periods that do not overlap (2015–2019 with 2020–2024), or 1-year with 1-year.
 - Prefer the comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) for change questions: the earlier period is restated in the vintage's dollars, and each line has a significance column ending in SS, marked `*` where the change is statistically significant at 90 percent and empty where it is not.

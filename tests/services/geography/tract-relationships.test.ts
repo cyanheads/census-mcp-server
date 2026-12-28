@@ -4,7 +4,7 @@
  */
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
-import { tractLookup } from '@/services/geography/tract-relationships.js';
+import { describeTractMatchGaps, tractLookup } from '@/services/geography/tract-relationships.js';
 
 const header =
   '\uFEFFGEOID_TRACT_20|GEOID_TRACT_10|AREALAND_TRACT_20|AREALAND_TRACT_10|AREALAND_PART';
@@ -35,8 +35,12 @@ it('disambiguates a planning region only when the suffix identifies one 2020 tra
   });
   expect(await lookup('09110990000', 2024)).toMatchObject({
     gap: expect.stringContaining('ambiguous'),
+    perTract: true,
   });
-  expect(await lookup('09110000100', 2021)).toHaveProperty('gap');
+  expect(await lookup('09110000100', 2021)).toMatchObject({
+    gap: 'no identified tract in the Census relationship file',
+    perTract: true,
+  });
   expect(await lookup('09003990000', 2021)).toMatchObject({ pieces: [{ geoid: '09003990000' }] });
   expect(await tractLookup(createMockContext())('09110000100', 2024)).toHaveProperty('pieces');
   expect(request).toHaveBeenCalledTimes(1);
@@ -99,11 +103,75 @@ it('never starts a fetch for an exhausted call, invalid identifier or 2000 tract
     ...createMockContext(),
     censusBudget: { startedAtMs: 0, expiresAtMs: 1 },
   });
-  for (const [id, year] of [
-    ['02001999900', 2024],
-    ['02001999900', 2009],
-    ['bad', 2024],
+  for (const [id, year, perTract] of [
+    ['02001999900', 2024, false],
+    ['02001999900', 2009, false],
+    ['bad', 2024, true],
   ] as const)
-    expect(await lookup(id, year)).toHaveProperty('gap');
+    expect(await lookup(id, year)).toMatchObject({ gap: expect.any(String), perTract });
   expect(request).not.toHaveBeenCalled();
+});
+
+it('summarizes shared and tract-specific gaps by year and reason (#177)', () => {
+  expect(describeTractMatchGaps([])).toEqual([]);
+  expect(
+    describeTractMatchGaps(
+      [
+        {
+          geoid: '53033000100',
+          year: 2009,
+          gap: 'requires a 2010 or 2020 tract GEOID',
+          perTract: false,
+        },
+        {
+          geoid: '53033000100',
+          year: 2009,
+          gap: 'requires a 2010 or 2020 tract GEOID',
+          perTract: false,
+        },
+        {
+          geoid: '53033000200',
+          year: 2009,
+          gap: 'requires a 2010 or 2020 tract GEOID',
+          perTract: false,
+        },
+        {
+          geoid: '06001000100',
+          year: 2024,
+          gap: 'Census relationship file for state 06 unavailable',
+          perTract: false,
+        },
+      ],
+      { paged: true },
+    ),
+  ).toEqual([
+    'Tract match unavailable for 2 tracts on this page in 2009 (requires a 2010 or 2020 tract GEOID).',
+    'Tract match unavailable for 1 tract on this page in 2024 (Census relationship file for state 06 unavailable).',
+  ]);
+
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    geoid: `53033${String(i + 1).padStart(6, '0')}`,
+    year: 2024,
+    gap: 'no identified tract in the Census relationship file',
+    perTract: true,
+  }));
+  expect(describeTractMatchGaps(many)).toEqual([
+    'Tract match unavailable for 12 tracts in 2024 — 53033000001, 53033000002, 53033000003, 53033000004, 53033000005, 53033000006, 53033000007, 53033000008, 53033000009, 53033000010, and 2 more (no identified tract in the Census relationship file).',
+  ]);
+  expect(
+    describeTractMatchGaps([
+      {
+        geoid: '06001000100',
+        gap: 'Census relationship file for state 06 unavailable',
+        perTract: false,
+      },
+      {
+        geoid: '06001000200',
+        gap: 'Census relationship file for state 06 unavailable',
+        perTract: false,
+      },
+    ]),
+  ).toEqual([
+    'Tract match unavailable for 2 tracts (Census relationship file for state 06 unavailable).',
+  ]);
 });

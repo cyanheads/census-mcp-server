@@ -119,7 +119,64 @@ async function stateFile(state: string, ctx: CensusRequestContext, expiresAtMs: 
   }
 }
 
-type MatchResult = { pieces: TractMatch[] } | { gap: string };
+type MatchResult = { pieces: TractMatch[] } | { gap: string; perTract: boolean };
+
+/** One tract-match failure recorded for notice summarization. */
+export interface TractMatchGap {
+  gap: string;
+  geoid: string;
+  perTract: boolean;
+  year?: number;
+}
+
+const NAMED_TRACT_GAP_LIMIT = 10;
+const TRACT_LIST = new Intl.ListFormat('en', { type: 'conjunction' });
+
+/**
+ * Summarize tract-match gaps as one sentence per year and reason, counting unique affected
+ * tracts and naming GEOIDs only when the reason is specific to those tracts.
+ */
+export function describeTractMatchGaps(
+  entries: readonly TractMatchGap[],
+  { paged = false }: { paged?: boolean } = {},
+): string[] {
+  const groups = new Map<
+    string,
+    { year: number | undefined; gap: string; perTract: boolean; geoids: Set<string> }
+  >();
+  for (const entry of entries) {
+    const key = `${entry.year ?? ''}\0${entry.perTract ? '1' : '0'}\0${entry.gap}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        year: entry.year,
+        gap: entry.gap,
+        perTract: entry.perTract,
+        geoids: new Set(),
+      };
+      groups.set(key, group);
+    }
+    group.geoids.add(entry.geoid);
+  }
+  const sentences: string[] = [];
+  for (const { year, gap, perTract, geoids } of groups.values()) {
+    const count = geoids.size;
+    const scope = `${count.toLocaleString('en-US')} ${count === 1 ? 'tract' : 'tracts'}${paged ? ' on this page' : ''}${year === undefined ? '' : ` in ${year}`}`;
+    if (!perTract) {
+      sentences.push(`Tract match unavailable for ${scope} (${gap}).`);
+      continue;
+    }
+    const all = [...geoids];
+    const shown = all.slice(0, NAMED_TRACT_GAP_LIMIT);
+    const extra = all.length - shown.length;
+    const named =
+      extra > 0
+        ? `${shown.join(', ')}, and ${extra.toLocaleString('en-US')} more`
+        : TRACT_LIST.format(shown);
+    sentences.push(`Tract match unavailable for ${scope} — ${named} (${gap}).`);
+  }
+  return sentences;
+}
 
 /** Share one optional lookup budget and one attempt per file across the call's vintages. */
 export function tractLookup(ctx: CensusRequestContext) {
@@ -135,21 +192,25 @@ export function tractLookup(ctx: CensusRequestContext) {
   }
   return async (geoid: string, year: number): Promise<MatchResult> => {
     ctx.signal.throwIfAborted();
-    if (year < 2010 || !/^\d{11}$/.test(geoid))
-      return { gap: 'requires a 2010 or 2020 tract GEOID' };
+    if (year < 2010) return { gap: 'requires a 2010 or 2020 tract GEOID', perTract: false };
+    if (!/^\d{11}$/.test(geoid))
+      return { gap: 'requires a 2010 or 2020 tract GEOID', perTract: true };
     const state = geoid.slice(0, 2);
     const pieces: TractMatch[] = [];
     const files = year < 2020 ? [state, ...(BORDER_FILES.get(geoid) ?? [])] : [state];
     for (const id of files) {
       const file = await load(id);
       ctx.signal.throwIfAborted();
-      if (!file) return { gap: `Census relationship file for state ${id} unavailable` };
+      if (!file)
+        return { gap: `Census relationship file for state ${id} unavailable`, perTract: false };
       const region = state === CONNECTICUT && year >= 2022 && /^1[1-9]0$/.test(geoid.slice(2, 5));
       const code = region ? file.regions.get(geoid.slice(5)) : geoid;
-      if (code === null) return { gap: 'tract code is ambiguous across Connecticut counties' };
+      if (code === null)
+        return { gap: 'tract code is ambiguous across Connecticut counties', perTract: true };
       if (code) pieces.push(...((year < 2020 ? file.earlier : file.later).get(code) ?? []));
     }
-    if (!pieces.length) return { gap: 'no identified tract in the Census relationship file' };
+    if (!pieces.length)
+      return { gap: 'no identified tract in the Census relationship file', perTract: true };
     pieces.sort(
       (a, b) =>
         (b.percent_of_this_tract ?? 0) - (a.percent_of_this_tract ?? 0) ||

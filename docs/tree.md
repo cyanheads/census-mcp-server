@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-26 23:31:49
+Generated on: 2026-12-28 16:42:20
 
 ```text
 census-mcp-server/
@@ -141,8 +141,8 @@ census-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
+│   ├── tract-border-files.ts
 │   └── tree.ts
 ├── skills/
 │   └── census-guide/
@@ -171,9 +171,11 @@ census-mcp-server/
 │   │       ├── acs-coverage.ts
 │   │       ├── boundary-vintage.ts
 │   │       ├── count-limit.ts
+│   │       ├── geography-recovery.ts
 │   │       ├── geoid-layout.ts
 │   │       ├── notice-trailer.ts
 │   │       ├── query-predicate-schema.ts
+│   │       ├── query-vintages.ts
 │   │       ├── remainder-rows.ts
 │   │       ├── share-estimate.ts
 │   │       ├── territory-coverage.ts
@@ -185,11 +187,19 @@ census-mcp-server/
 │   │   │   ├── census-request.ts
 │   │   │   ├── errors.ts
 │   │   │   └── types.ts
+│   │   ├── census-files/
+│   │   │   ├── census-files.ts
+│   │   │   ├── file-row.ts
+│   │   │   ├── permits.ts
+│   │   │   └── population.ts
 │   │   ├── geography/
 │   │   │   ├── geography-service.ts
+│   │   │   ├── tract-border-files.ts
+│   │   │   ├── tract-relationships.ts
 │   │   │   ├── types.ts
 │   │   │   └── us-states.ts
 │   │   └── variable-cache/
+│   │       ├── estimate-series.ts
 │   │       ├── types.ts
 │   │       ├── variable-cache-service.ts
 │   │       └── variable-search.ts
@@ -212,6 +222,7 @@ census-mcp-server/
 │   │   │   └── errors.test.ts
 │   │   ├── geography/
 │   │   │   ├── geography-service.test.ts
+│   │   │   ├── tract-relationships.test.ts
 │   │   │   └── us-states.test.ts
 │   │   └── variable-cache/
 │   │       └── variable-cache-service.test.ts
@@ -219,6 +230,8 @@ census-mcp-server/
 │   │   ├── boundary-vintage.test.ts
 │   │   ├── census-compare-geographies.tool.test.ts
 │   │   ├── census-data-tools.contract.test.ts
+│   │   ├── census-estimate-series.test.ts
+│   │   ├── census-files.test.ts
 │   │   ├── census-get-variable.tool.test.ts
 │   │   ├── census-list-datasets.tool.test.ts
 │   │   ├── census-list-geographies.tool.test.ts
@@ -226,11 +239,13 @@ census-mcp-server/
 │   │   ├── census-query-data.tool.test.ts
 │   │   ├── census-resolve-geography.tool.test.ts
 │   │   ├── census-search-variables.tool.test.ts
+│   │   ├── census-summary-files.test.ts
 │   │   ├── census-variable-tools.contract.test.ts
 │   │   ├── count-limit.test.ts
 │   │   ├── geoid-layout.test.ts
 │   │   ├── notice-trailer.test.ts
 │   │   ├── query-predicate-schema.test.ts
+│   │   ├── query-years-tracts.test.ts
 │   │   ├── remainder-rows.test.ts
 │   │   ├── share-estimate.test.ts
 │   │   ├── territory-coverage.test.ts

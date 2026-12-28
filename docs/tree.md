@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 16:42:20
+Generated on: 2026-12-28 17:26:09
 
 ```text
 census-mcp-server/
@@ -25,6 +25,7 @@ census-mcp-server/
 │   └── settings.json
 ├── changelog/
 │   ├── 0.1.x/
+│   ├── 0.10.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.10.0](changelog/0.10.x/0.10.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Query several years at once, compare tract boundaries and read eight more Census datasets. Retry waits are now numeric seconds.
+
 ## [0.9.3](changelog/0.9.x/0.9.3.md) — 2026-12-26
 
 Cross-parent GEOID queries in one call, state postal codes and names for within/parent_fips, new address and variable_codes aliases, and malformed TIGERweb row guards.

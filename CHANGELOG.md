@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.0](changelog/0.11.x/0.11.0.md) — 2026-12-29 · ⚠️ Breaking
+
+New 2026 and 2000–2019 population releases, metro areas and Business Dynamics Statistics, plus category sorting and name filters. File datasets move source details out of record, and pep/components state data now defaults to 2026.
+
 ## [0.10.2](changelog/0.10.x/0.10.2.md) — 2026-12-28
 
 Multi-year census_query_data reports a group's table-title change once, and ACS estimates that publish no margin of error no longer get an invented margin code.

@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 17:26:09
+Generated on: 2026-12-29 17:50:46
 
 ```text
 census-mcp-server/
@@ -26,6 +26,7 @@ census-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.10.x/
+│   ├── 0.11.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -171,11 +172,14 @@ census-mcp-server/
 │   │       │   └── index.ts
 │   │       ├── acs-coverage.ts
 │   │       ├── boundary-vintage.ts
+│   │       ├── comparison-subset.ts
 │   │       ├── count-limit.ts
+│   │       ├── file-sources.ts
 │   │       ├── geography-recovery.ts
 │   │       ├── geoid-layout.ts
 │   │       ├── notice-trailer.ts
 │   │       ├── query-predicate-schema.ts
+│   │       ├── query-row-order.ts
 │   │       ├── query-vintages.ts
 │   │       ├── remainder-rows.ts
 │   │       ├── share-estimate.ts
@@ -191,6 +195,7 @@ census-mcp-server/
 │   │   ├── census-files/
 │   │   │   ├── census-files.ts
 │   │   │   ├── file-row.ts
+│   │   │   ├── file-source.ts
 │   │   │   ├── permits.ts
 │   │   │   └── population.ts
 │   │   ├── geography/
@@ -229,6 +234,7 @@ census-mcp-server/
 │   │       └── variable-cache-service.test.ts
 │   ├── tools/
 │   │   ├── boundary-vintage.test.ts
+│   │   ├── census-bds.test.ts
 │   │   ├── census-compare-geographies.tool.test.ts
 │   │   ├── census-data-tools.contract.test.ts
 │   │   ├── census-estimate-series.test.ts
@@ -245,6 +251,7 @@ census-mcp-server/
 │   │   ├── count-limit.test.ts
 │   │   ├── geoid-layout.test.ts
 │   │   ├── notice-trailer.test.ts
+│   │   ├── population-releases.test.ts
 │   │   ├── query-predicate-schema.test.ts
 │   │   ├── query-years-tracts.test.ts
 │   │   ├── remainder-rows.test.ts

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.10.2](changelog/0.10.x/0.10.2.md) — 2026-12-28
+
+Multi-year census_query_data reports a group's table-title change once, and ACS estimates that publish no margin of error no longer get an invented margin code.
+
 ## [0.10.1](changelog/0.10.x/0.10.1.md) — 2026-12-28
 
 Multi-year census_query_data now flags differing table titles in variable_concepts_by_year, keeps rows when predicates are vintage-specific, and summarizes repeated tract_match gaps by year and reason.

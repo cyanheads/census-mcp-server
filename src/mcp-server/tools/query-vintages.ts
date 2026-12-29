@@ -74,16 +74,12 @@ function listChanges(
   const inTable = all.filter(([code]) => counted?.columns.has(code));
   if (!counted || inTable.length <= NAMED_COLUMNS) return all.map(named).join('; ');
   // Counted per set of years, since a table can add or drop columns between vintages.
-  const counts = new Map<string, number>();
-  for (const [, entries] of inTable) {
-    const years = Object.keys(entries).join(', ');
-    counts.set(years, (counts.get(years) ?? 0) + 1);
-  }
+  const byYears = Map.groupBy(inTable, ([, entries]) => Object.keys(entries).join(', '));
   return [
     ...all.filter(([code]) => counted.requested.has(code)).map(named),
-    ...[...counts].map(
-      ([years, count]) =>
-        `${count.toLocaleString('en-US')} ${count === 1 ? 'column' : 'columns'} of ${counted.id} (${years})`,
+    ...[...byYears].map(
+      ([years, { length }]) =>
+        `${length.toLocaleString('en-US')} ${length === 1 ? 'column' : 'columns'} of ${counted.id} (${years})`,
     ),
   ].join('; ');
 }

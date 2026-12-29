@@ -623,9 +623,10 @@ export function flagColumnsFor(
 
 /**
  * The columns a share of `numerator` over `denominator` reads (`QueryColumns.shareColumns`): the
- * denominator, then each part's margin of error where the dataset publishes one (ACS, the comparison
- * profiles excepted), then each part's flag column (cbp, ecnbasic, nonemp). A margin derives the
- * share's own, and a flag is what tells a withheld part, which holds `0`, from a real zero.
+ * denominator, then each part's margin of error where it publishes one (ACS, the comparison profiles
+ * and the B98 and B99 tables excepted), then each part's flag column (cbp, ecnbasic, nonemp). A
+ * margin derives the share's own, and a flag is what tells a withheld part, which holds `0`, from a
+ * real zero.
  */
 export function shareColumnsFor(
   numerator: string,

@@ -3,15 +3,43 @@
  * @module mcp-server/tools/geography-recovery
  */
 import type { SuppliedParent } from '@/services/census-api/types.js';
+import { CBSA } from '@/services/census-files/permits.js';
 
-/** Older permit files identify offices without a place FIPS column. */
-export function permitOfficeHint(dataset: string, level: string, year: number) {
+/** A missing file row alone cannot distinguish an invalid code from a gap in coverage. */
+export function fileCoverageHint(dataset: string, level: string, year: number) {
+  if (dataset === 'bps' && level === 'county')
+    return 'County coverage varies by period. A missing total implies neither zero permits nor the absence of a permit office.';
+  if (dataset === 'bps' && level === CBSA && year < 2024)
+    return 'Micropolitan areas are included from 2024.';
+  if (dataset !== 'pep/subcounty') return;
+  const alternative = 'For a five-year population estimate, use acs/acs5 with B01003_001E.';
+  if (level === 'county subdivision')
+    return `This release covers county subdivisions in only 20 states. ${alternative}`;
+  if (level === 'place')
+    return `This release covers incorporated places${year === 2010 ? ' only' : ' and Urban Honolulu CDP'}. ${alternative}`;
+  return;
+}
+
+/**
+ * Older permit files identify offices without a place FIPS column. `countyFilter` is the input and
+ * code of a single county the call kept offices to, e.g. `county_fips "033"`, which can leave out a
+ * valid office.
+ */
+export function permitOfficeHint(
+  dataset: string,
+  level: string,
+  year: number,
+  countyFilter: string | undefined,
+) {
   if (dataset !== 'bps' || level !== 'place') return;
   const coverage =
     year < 2007
       ? 'Place FIPS codes are unavailable before 2007.'
-      : 'A published place FIPS selects all matching offices.';
-  return `${coverage} Use the two-digit state plus six-digit survey ID for one office. List offices with census_query_data at geography_level "place" and geography_fips "*" without parents in the same year and dataset, then copy geography_geoid. Any state filter must match its first two digits.`;
+      : 'A published place FIPS, such as one from census_resolve_geography, selects all matching offices.';
+  const county = countyFilter
+    ? `${countyFilter} keeps only offices with that assigned county (record.COUNTY), so a valid code in another county is left out. Drop it to check. `
+    : '';
+  return `${county}${coverage} Use the two-digit state plus six-digit survey ID for one office. List offices with census_query_data at geography_level "place" and geography_fips "*" without parents in the same year and dataset, then copy geography_geoid. Any state filter must match its first two digits.`;
 }
 
 /** Offer a single target only for a concrete misplaced code and no competing selection. */

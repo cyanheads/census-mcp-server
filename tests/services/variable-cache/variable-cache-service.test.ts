@@ -1609,6 +1609,9 @@ describe('describeEmptyPredicatedResult', () => {
       ['cbp', 2012, 'NAICS2012', '48', '48-49'],
       ['nonemp', 2024, 'NAICS2022', '44', '44-45'],
       ['nonemp', 1997, 'NAICS1997', '33', '31-33'],
+      ['timeseries/bds', 1978, 'NAICS', '31', '31-33'],
+      ['timeseries/bds', 2023, 'NAICS', '45', '44-45'],
+      ['timeseries/bds', 2023, 'NAICS', '49', '48-49'],
       ['ecnbasic', 2017, 'NAICS2017', '45', '44-45'],
     ])('names the range under %s (%i) %s "%s"', (dataset, year, code, value, range) => {
       const text = describeEmptyPredicatedResult([], { [code]: value }, dataset, year, ['ESTAB']);
@@ -2546,7 +2549,7 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
       'acs/acs1/spp': 2025,
       'pep/charv': 2025,
       'pep/subcounty': 2025,
-      'pep/components': 2025,
+      'pep/components': 2026,
       bps: 2026,
       'dec/pl': 2020,
       'dec/sf1': 2010,
@@ -2554,6 +2557,7 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
       'timeseries/poverty/saipe': 2025,
       'timeseries/poverty/saipe/schdist': 2025,
       'timeseries/healthins/sahie': 2024,
+      'timeseries/bds': 2023,
       'dec/dhc': 2020,
       'dec/dp': 2020,
       'dec/sdhc': 2020,
@@ -2722,6 +2726,69 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
 });
 
 describe('VariableCacheService caching', () => {
+  it('retries a failed dictionary on the next call and caches the successful response', async () => {
+    queue(new Response(null, { status: 403 }), { variables: { ucgid: { label: 'Geography' } } });
+    const read = () => service.supportsUcgid('acs/acs5', 2023, createMockContext());
+    await expect(read()).rejects.toMatchObject({ data: { status: 403 } });
+    expect(await read()).toBe(true);
+    expect(await read()).toBe(true);
+    expect(requestedUrls).toHaveLength(2);
+  });
+
+  it('points only retired state identifiers to the older release', async () => {
+    for (const code of ['STNAME', 'CTYNAME', 'COUNTY', 'NOT_A_COLUMN']) {
+      const lookup = service.getVariablesByCode(
+        [code],
+        'pep/components',
+        2026,
+        createMockContext(),
+      );
+      const hint =
+        code === 'NOT_A_COLUMN'
+          ? expect.not.stringContaining('2025')
+          : expect.stringContaining('2025');
+      await expect(lookup).rejects.toMatchObject({
+        data: { reason: 'variable_not_found', recovery: { hint } },
+      });
+    }
+    expect(requestedUrls).toEqual([]);
+  });
+
+  it('keeps a full nonemp history and evicts the least recently used vintage on overflow', async () => {
+    const ctx = createMockContext();
+    const read = (year: number) => service.supportsUcgid('nonemp', year, ctx);
+    for (const year of DATASET_AVAILABLE_YEARS.nonemp ?? []) await read(year);
+    expect(requestedUrls).toHaveLength(24);
+    await read(1997);
+    await service.supportsUcgid('cbp', 2022, ctx);
+    await service.supportsUcgid('cbp', 2023, ctx);
+    await read(1997);
+    expect(requestedUrls).toHaveLength(26);
+    await read(1998);
+    await read(1999);
+    expect(requestedUrls.slice(26)).toEqual([
+      'https://api.census.gov/data/1998/nonemp/variables.json',
+      'https://api.census.gov/data/1999/nonemp/variables.json',
+    ]);
+  });
+
+  it('expires a shared series dictionary from load time even when a later year accessed it', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = createMockContext();
+      const read = (year: number) => service.supportsUcgid('timeseries/poverty/saipe', year, ctx);
+      await read(2017);
+      vi.advanceTimersByTime(86_399_999);
+      await read(2020);
+      expect(requestedUrls).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      await read(2025);
+      expect(requestedUrls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('serves a repeat dataset+year from cache instead of refetching', async () => {
     queue(acsVariablesJson);
     const ctx = createMockContext();
@@ -3185,7 +3252,7 @@ describe('a filter dimension named in variables is a breakdown, not a default (#
 
   it('describeAmbiguousRows offers dropping a splitting dimension named in variables', () => {
     expect(describeAmbiguousRows({ EMPSZES: sizes }, cbp, ['EMPSZES'])).toBe(
-      'Add the record you want to predicates, e.g. {"EMPSZES": "001"} — EMPSZES took "001" (All establishments) and "210" (Establishments with less than 5 employees) in this response. Naming EMPSZES in variables is what returned one row per category; drop it from variables to rank under the default the Census API applies instead. census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.',
+      'Add the record you want to predicates, e.g. {"EMPSZES": "001"} — EMPSZES took "001" (All establishments) and "210" (Establishments with less than 5 employees) in the data. Naming EMPSZES in variables is what returned one row per category; drop it from variables to rank under the default the Census API applies instead. census_query_data returns the observed breakdown with the same scope and predicates. Use sort_by there to order categories within each geography and year.',
     );
     // The example pins a dimension named in variables to its first category, as the query
     // notice does; a record column ahead of it keeps its own example.

@@ -112,6 +112,16 @@ export const STATE_FIPS_TO_ABBR: Record<string, string> = nullProtoRecord(
   US_STATES.map((s) => [s.fips, s.abbr]),
 );
 
+const stateByFips = new Map(US_STATES.map((state) => [state.fips, state]));
+
+/** Qualify local display names without changing an existing postal suffix or a raw data cell. */
+export function nameWithState(name: string, geoid: string): string {
+  const state = stateByFips.get(geoid.slice(0, 2));
+  if (!name || !state || name.endsWith(` ${state.abbr}`) || name.endsWith(`, ${state.name}`))
+    return name;
+  return `${name}, ${state.name}`;
+}
+
 /**
  * Lowercased full state name → postal abbreviation, for detecting spelled-out state inputs. A
  * `Map`, since the key is the caller's text: on an object, "constructor" and "__proto__" would

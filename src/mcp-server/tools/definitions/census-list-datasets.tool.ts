@@ -84,19 +84,25 @@ const DATASETS = [
     datasetId: 'pep/subcounty',
     name: 'Population Estimates Program — cities and towns',
     description:
-      'Census Bureau file, no API key. July 1 populations for whole incorporated places, Urban Honolulu and county subdivisions. Use the 2025 release and select POPESTIMATE2020 through POPESTIMATE2025 or the April 1 ESTIMATESBASE2020. Excludes Puerto Rico and other census designated places.',
+      'Census Bureau files, no API key. July 1 populations for whole incorporated places and county subdivisions in 20 states. Urban Honolulu is the only census-designated place included, in 2020 and 2025. No Puerto Rico. Choose release 2010 for 2000–2010 or 2020 for 2010–2019, both intercensal and also covering states and counties. July 2010 differs between releases. The default 2025 release covers places and subdivisions only, with POPESTIMATE2020 through POPESTIMATE2025 and the April 1 ESTIMATESBASE2020.',
   },
   {
     datasetId: 'pep/components',
     name: 'Population Estimates Program — components of change',
     description:
-      'Census Bureau file, no API key. State and county population, births, deaths and migration for the 50 states and DC. Use the 2025 release. Change starts with April–July 2020, then July to July. Rates per 1,000 start in 2021.',
+      'Census Bureau files, no API key. Population, births, deaths and migration. The default release for US, region and state (including DC and Puerto Rico) is 2026. It revises earlier state figures. Counties and metro/micro areas use 2025. Choose year 2025 in variable discovery for those levels. Change starts with April–July 2020, then July to July. Rates per 1,000 start in 2021. Metro and micro areas have neither rates nor group quarters counts.',
   },
   {
     datasetId: 'bps',
     name: 'Building Permits Survey',
     description:
-      'Census Bureau files, no API key. New housing authorized by permit, annually or latest common year to date. State, metro, permit office (place) and county (from 1990). Micropolitan areas included from 2024. Use UNITS, BUILDINGS or VALUE in dollars, optionally suffixed _1, _2, _3_4 or _5_PLUS and prefixed REPORTED_ to exclude imputation. Place IDs combine state and six-digit survey ID. From 2007, a published place FIPS can match multiple offices. Missing coverage does not mean zero.',
+      'Census Bureau files, no API key. New housing authorized by permit, annually or latest common year to date. Check sources for the period. State, metro, permit office (place) and county (from 1990). Micropolitan areas included from 2024. Use UNITS, BUILDINGS or VALUE in dollars, optionally suffixed _1, _2, _3_4 or _5_PLUS and prefixed REPORTED_ to exclude imputation. Place IDs combine state and six-digit survey ID. From 2007, a published place FIPS can match multiple offices. A county filter within a state selects offices by assigned county. Missing coverage does not mean zero, and a county without a total can still have offices.',
+  },
+  {
+    datasetId: 'timeseries/bds',
+    name: 'Business Dynamics Statistics (BDS)',
+    description:
+      'Annual establishment openings and closings (ESTABS_ENTRY, ESTABS_EXIT), establishments (ESTAB), jobs created and lost (JOB_CREATION, JOB_DESTRUCTION) for 1978–2023. Use year for one year (default 2023), years for a list or YEAR in variables without a year filter for all. US, states, counties and metro/micro areas. Connecticut uses planning regions throughout. No Puerto Rico. Industry, age and size default to totals. Use NAICS without a year suffix, with sectors below the national level. Manufacturing, retail and transportation use 31-33, 44-45 and 48-49 only, so a two-digit code inside one of these ranges returns no row.',
   },
   {
     datasetId: 'timeseries/poverty/saipe',
@@ -193,7 +199,7 @@ const DATASETS = [
 export const censusListDatasets = tool('census_list_datasets', {
   title: 'List Census Datasets',
   description:
-    'Browse available Census Bureau datasets with their supported vintage or estimate years. Use as the starting point when the right dataset is unknown — ACS5, ACS1, and their profile, subject, and comparison tables, population estimates, SAIPE and SAHIE annual model estimates, the decennial census files, the business datasets (County Business Patterns, Economic Census, Nonemployer Statistics), and geoinfo (land area and internal points, the denominator for population density) serve different use cases. Pass the dataset_id value to the dataset parameter in other census tools. Each description names the predicates a dataset requires and the geography levels it publishes, both of which vary by dataset.',
+    'Browse available Census Bureau datasets with their supported vintage or estimate years. Use as the starting point when the right dataset is unknown — ACS5, ACS1, and their profile, subject, and comparison tables, population estimates, SAIPE and SAHIE annual model estimates, the decennial census files, the business datasets (County Business Patterns, Business Dynamics Statistics, Economic Census, Nonemployer Statistics), and geoinfo (land area and internal points, the denominator for population density) serve different use cases. Pass the dataset_id value to the dataset parameter in other census tools. Each description names the predicates a dataset requires and the geography levels it publishes, both of which vary by dataset.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     filter: z

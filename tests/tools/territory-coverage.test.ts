@@ -32,7 +32,11 @@ const EXCEPTIONS: Record<string, { listed: string[]; withoutValues: string[] }> 
   'geoinfo 2022': { listed: ALL, withoutValues: [] },
 };
 const exceptionFor = (dataset: string, year: number) => {
-  if (dataset === 'pep/subcounty' || dataset === 'pep/components')
+  if (
+    dataset === 'pep/subcounty' ||
+    (dataset === 'pep/components' && year === 2025) ||
+    dataset === 'timeseries/bds'
+  )
     return { listed: [], withoutValues: [] };
   if (dataset === 'bps')
     return {
@@ -118,7 +122,7 @@ describe('describeTerritoryGap — the data tools notice', () => {
   const GUAM_WHERE =
     'of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for';
   const PR_WHERE =
-    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, and timeseries/healthins/sahie publishes values for';
+    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components 2025, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, timeseries/healthins/sahie, and timeseries/bds publishes values for';
 
   it('names one Island Area the vintage does not publish', () => {
     expect(describeTerritoryGap({ dataset: 'acs/acs5', year: 2024 }, ['66'])).toEqual({

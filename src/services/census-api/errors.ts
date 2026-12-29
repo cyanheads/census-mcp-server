@@ -11,6 +11,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { defaultIsTransient } from '@cyanheads/mcp-ts-core/utils';
+import { releaseCoverage } from '@/services/census-files/population.js';
 
 /**
  * Render a year list with contiguous runs collapsed — `[2005…2019, 2021…2025]` reads as
@@ -46,9 +47,25 @@ export function levelNotSupportedMessage(
   availableLevels: string[],
 ): string {
   const head = `Geography level "${level}" does not exist in ${dataset} (${year}).`;
+  const counties =
+    level === 'county' || level === 'metropolitan statistical area/micropolitan statistical area';
+  if (
+    dataset === 'pep/components' &&
+    (year === 2026 ? counties : level === 'us' || level === 'region')
+  )
+    return `${head} Use year ${year === 2026 ? 2025 : 2026} or omit year to select the latest release for this level. Available levels in ${year}: ${availableLevels.join(', ')}.`;
+  if (dataset === 'pep/subcounty' && year === 2025 && (level === 'county' || level === 'state'))
+    return `${head} Use year 2010 or 2020 for intercensal estimates, or pep/components for recent estimates.`;
   return availableLevels.length <= LEVELS_NAMED_LIMIT
     ? `${head} Available levels: ${availableLevels.join(', ')}.`
     : `${head} It publishes ${availableLevels.length} geography levels.`;
+}
+
+/** The years to retry with, and what each one holds where a year names a release. */
+export function availableYearsHint(dataset: string, availableYears: number[] | undefined): string {
+  return availableYears?.length
+    ? `Retry with a year this dataset serves: ${formatYears(availableYears)}. ${releaseCoverage(dataset)}`.trim()
+    : 'Call census_list_datasets and retry with a year listed under available_years for this dataset.';
 }
 
 /**
@@ -67,17 +84,12 @@ export function yearNotAvailable(
   year: number,
   availableYears: number[] | undefined,
 ): McpError {
-  const years = availableYears?.length ? formatYears(availableYears) : undefined;
   return validationError(`${dataset} cannot be queried for ${year}.`, {
     reason: 'year_not_available',
     dataset,
     year,
     ...(availableYears?.length && { availableYears }),
-    recovery: {
-      hint: years
-        ? `Retry with a year this dataset serves: ${years}.`
-        : 'Call census_list_datasets and retry with a year listed under available_years for this dataset.',
-    },
+    recovery: { hint: availableYearsHint(dataset, availableYears) },
   });
 }
 

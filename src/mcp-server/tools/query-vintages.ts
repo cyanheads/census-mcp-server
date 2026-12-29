@@ -3,7 +3,9 @@
  * @module mcp-server/tools/query-vintages
  */
 import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { formatYears } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import type { FileSource } from '@/services/census-files/file-source.js';
 import type { CensusGroup } from '@/services/variable-cache/types.js';
 import { directVtdNotices, geographyFields, type VtdGap } from './ucgid-scope.js';
 
@@ -19,6 +21,7 @@ interface VintageResult {
   openScopes: string[];
   ordered: CensusDataRow[];
   rankable: boolean;
+  sources?: FileSource[];
   /** Codes the query named one by one, in the dataset's spelling. */
   variables: readonly string[];
   vtd?: { gap: VtdGap | undefined };
@@ -104,7 +107,22 @@ const GAPS = new Set([
   'ucgid_not_supported',
 ]);
 
-/** Limit live dictionaries and row sets while overlapping Census network waits. */
+/**
+ * The next step of each vintage that failed. Steps alike but for the "(2019)" naming their vintage
+ * are given once, under every year they apply to.
+ */
+function gapRecoveries(gaps: ReadonlyArray<{ year: number; error: McpError }>) {
+  const steps = new Map<string, number[]>();
+  for (const { year, error } of gaps) {
+    const hint = (error.data?.recovery as { hint?: string } | undefined)?.hint;
+    if (!hint) continue;
+    const step = hint.replaceAll(` (${year})`, '');
+    steps.set(step, [...(steps.get(step) ?? []), year]);
+  }
+  return [...steps].map(([step, years]) => `For ${formatYears(years)}: ${step}`);
+}
+
+/** Bound concurrent downloads and live row sets independently of the shared dictionary cache. */
 async function* loadVintages(
   vintages: number[],
   load: (year: number) => Promise<VintageResult>,
@@ -136,11 +154,12 @@ export async function queryVintages(options: {
   const { years, series, offset, limit, signal } = options;
   const page: Array<{ row: CensusDataRow; year: number }> = [];
   const notices: string[] = options.availability ? [options.availability] : [];
+  const sources: FileSource[] = [];
   const labels: Record<string, string> = Object.create(null);
   const history = new Map<string, Record<string, string>>();
   const conceptHistory = new Map<string, Record<string, string>>();
   let table: { columns: Set<string>; id: string; requested: Set<string> } | undefined;
-  const gaps: McpError[] = [];
+  const gaps: Array<{ year: number; error: McpError }> = [];
   let totalCount = 0;
   let newest: number | undefined;
   let openScopes: string[] = [];
@@ -161,7 +180,7 @@ export async function queryVintages(options: {
         (reason === 'predicate_not_supported' && error.data?.year === undefined)
       )
         throw error;
-      gaps.push(error);
+      gaps.push({ year, error });
       notices.push(
         error.message.includes(`(${year})`) ? error.message : `${year}: ${error.message}`,
       );
@@ -169,6 +188,7 @@ export async function queryVintages(options: {
     }
     signal.throwIfAborted();
     const result = outcome.value;
+    if (result.sources) sources.push(...result.sources);
     const { ordered } = result;
     level = result.level;
     openScopes = result.openScopes;
@@ -209,14 +229,19 @@ export async function queryVintages(options: {
     }
   }
   if (newest === undefined) {
-    const [first] = gaps;
+    const first = gaps[0]?.error;
     if (!first) throw new Error('Expected a vintage result or a typed Census error.');
     if (gaps.length === 1 && !options.availability) throw first;
-    throw new McpError(first.code, notices.join(' '), first.data, {
-      cause: first,
-      ...(first.literals && { literals: first.literals }),
-    });
+    const hint = gapRecoveries(gaps).join(' ');
+    const literals = [...new Set(gaps.flatMap(({ error }) => error.literals ?? []))];
+    throw new McpError(
+      first.code,
+      notices.join(' '),
+      { ...first.data, ...(hint && { recovery: { hint } }) },
+      { cause: first, ...(literals.length > 0 && { literals }) },
+    );
   }
+  notices.push(...gapRecoveries(gaps));
   const changes = changedEntries(history, labelKey);
   if (changes)
     notices.push(
@@ -229,6 +254,7 @@ export async function queryVintages(options: {
     );
   return {
     page,
+    sources,
     year: newest,
     notices,
     labels,

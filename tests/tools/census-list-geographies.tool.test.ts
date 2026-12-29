@@ -30,6 +30,26 @@ beforeEach(async () => {
 });
 
 describe('censusListGeographies', () => {
+  it('lists the distinct components levels and their releases without a year', async () => {
+    const ctx = createMockContext({ errors: censusListGeographies.errors });
+    const result = await censusListGeographies.handler({ dataset: 'components' }, ctx);
+    expect(getEnrichment(ctx)).toMatchObject({ year: 2026, totalLevels: 5 });
+    expect(result.geography_levels).toMatchObject([
+      { geography_level: 'state', available_years: [2025, 2026] },
+      { geography_level: 'county', available_years: [2025], required_parent_levels: ['state'] },
+      {
+        geography_level: 'metropolitan statistical area/micropolitan statistical area',
+        available_years: [2025],
+      },
+      { geography_level: 'us', available_years: [2026] },
+      { geography_level: 'region', available_years: [2026] },
+    ]);
+    const text = (censusListGeographies.format!(result)[0] as { text: string }).text;
+    expect(text).toContain('### county\n**Releases:** 2025 (latest is the default)');
+    expect(text).toContain('### state\n**Releases:** 2025, 2026');
+    expect(mockFetchGeographyLevels).not.toHaveBeenCalled();
+  });
+
   it('returns geography levels for a valid dataset', async () => {
     mockFetchGeographyLevels.mockResolvedValue([
       { name: 'us', geoLevelDisplay: '010', requires: [] },

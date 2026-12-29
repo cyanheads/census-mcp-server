@@ -6,6 +6,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCensusApiService } from '@/services/census-api/census-api-service.js';
+import type { CensusGeographyLevel } from '@/services/census-api/types.js';
+import { fileLevels } from '@/services/census-files/census-files.js';
+import { POPULATION_FILES } from '@/services/census-files/population.js';
 import {
   getVariableCacheService,
   latestYearOf,
@@ -35,7 +38,7 @@ export const censusListGeographies = tool('census_list_geographies', {
       .number()
       .optional()
       .describe(
-        'Vintage year, or estimate year for SAIPE and SAHIE. Defaults to the latest available year for the dataset.',
+        'Vintage year, or estimate year for SAIPE, SAHIE and timeseries/bds. Defaults to the latest year, except pep/components lists all releases by level when omitted.',
       ),
   }),
   // The name census_list_datasets returns the code under.
@@ -61,6 +64,12 @@ export const censusListGeographies = tool('census_list_geographies', {
                 'Names of the parent geography levels required when requires_parent is true.',
               ),
             example: z.string().describe('Example FIPS value for this geography level.'),
+            available_years: z
+              .array(z.number())
+              .optional()
+              .describe(
+                'Releases for this level when listing pep/components without a year. The newest is the default for data calls.',
+              ),
           })
           .describe('A single geography level available for this dataset.'),
       )
@@ -71,7 +80,9 @@ export const censusListGeographies = tool('census_list_geographies', {
 
   enrichment: {
     dataset: z.string().describe('Dataset queried.'),
-    year: z.number().describe('Vintage or estimate year queried.'),
+    year: z
+      .number()
+      .describe('Vintage or estimate year queried, or newest listed release for pep/components.'),
     totalLevels: z
       .number()
       .describe(
@@ -114,8 +125,21 @@ export const censusListGeographies = tool('census_list_geographies', {
 
     ctx.log.info('Listing geography levels', { dataset, year });
 
-    const service = getCensusApiService();
-    const levels = await service.fetchGeographyLevels(dataset, year, ctx);
+    // Only components chooses a default release per level. API hierarchies must stay separate.
+    let levels: (CensusGeographyLevel & { releases?: number[] })[];
+    if (dataset === 'pep/components' && input.year === undefined) {
+      const byName = new Map<string, CensusGeographyLevel & { releases: number[] }>();
+      for (const release of POPULATION_FILES[dataset].keys()) {
+        for (const level of fileLevels(dataset, release)) {
+          const existing = byName.get(level.name);
+          if (existing) existing.releases.push(release);
+          else byName.set(level.name, { ...level, releases: [release] });
+        }
+      }
+      levels = [...byName.values()];
+    } else {
+      levels = await getCensusApiService().fetchGeographyLevels(dataset, year, ctx);
+    }
 
     if (levels.length === 0) {
       // A listed year that 404s means the catalog drifted from the API: naming it as available
@@ -145,6 +169,7 @@ export const censusListGeographies = tool('census_list_geographies', {
 
       return {
         geography_level: level.name,
+        ...(level.releases && { available_years: level.releases }),
         requires_parent: requires.length > 0,
         required_parent_levels: requires,
         example,
@@ -169,6 +194,8 @@ export const censusListGeographies = tool('census_list_geographies', {
     ];
     for (const level of result.geography_levels) {
       lines.push(`### ${level.geography_level}`);
+      if (level.available_years)
+        lines.push(`**Releases:** ${level.available_years.join(', ')} (latest is the default)`);
       lines.push(
         `**Requires parent:** ${level.requires_parent ? `Yes (${level.required_parent_levels.join(', ')})` : 'No'}`,
       );

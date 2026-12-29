@@ -161,7 +161,12 @@ it('uses the district name and treats 2025 as a valid year despite the older dic
     geography_level: 'school district (unified)',
     geography_fips: '5300001',
   });
-  expect(result.structuredContent).toMatchObject({ rows: [{ geography_name: 'Enumclaw' }] });
+  expect(result.structuredContent).toMatchObject({
+    rows: [
+      { geography_name: 'Enumclaw, Washington', variables: { SD_NAME: { value: 'Enumclaw' } } },
+    ],
+  });
+  expect(JSON.stringify(result.content)).toContain('Enumclaw, Washington');
   expect(calls.at(-1)?.searchParams.get('get')?.split(',')).toEqual(['SD_NAME', 'YEAR']);
   const list = await runToolContract(censusListPredicateValues, {
     dataset: districts,
@@ -213,9 +218,10 @@ it('limits comparison to one selected year and labels the ranking', async () => 
   const result = await runToolContract(censusCompareGeographies, input);
   expect(result.structuredContent).toMatchObject({
     year: 2010,
-    rows: [{ rank: 1, record: { YEAR: { code: '2010' } } }],
+    rows: [{ rank: 1, geography_name: 'Garfield, Washington', record: { YEAR: { code: '2010' } } }],
   });
   expect(JSON.stringify(result.content)).toContain('YEAR 2010');
+  expect(JSON.stringify(result.content)).toContain('Garfield, Washington');
   const ambiguous = await runToolContract(censusCompareGeographies, {
     ...input,
     predicates: {},

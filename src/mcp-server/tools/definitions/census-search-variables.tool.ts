@@ -91,7 +91,9 @@ export const censusSearchVariables = tool('census_search_variables', {
     year: z
       .number()
       .optional()
-      .describe('Vintage or estimate year to search (default: latest available for the dataset).'),
+      .describe(
+        'Vintage or estimate year to search (default: latest available for the dataset). Use year 2025 for pep/components county and metro/micro columns.',
+      ),
     limit: LIMIT.schema,
   }),
   // The name census_list_datasets returns the code under, and a common name for a search term.

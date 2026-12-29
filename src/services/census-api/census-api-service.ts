@@ -20,6 +20,8 @@ import {
   splitGeoid,
 } from '@/mcp-server/tools/geoid-layout.js';
 import { CensusFiles, fileLevels, isFileDataset } from '@/services/census-files/census-files.js';
+import type { FileSource } from '@/services/census-files/file-source.js';
+import { nameWithState } from '@/services/geography/us-states.js';
 import {
   censusDatasetUrl,
   geographyNameColumn,
@@ -1027,8 +1029,18 @@ interface PredicateValuesCacheEntry {
   values: CensusPredicateValue[];
 }
 
+/** Route keyless downloads before the API key check, retaining provenance independently of rows. */
+export async function queryDataWithSources(
+  service: CensusApiService,
+  params: Parameters<CensusApiService['queryData']>[0],
+  ctx: Context,
+): Promise<{ rows: CensusDataRow[]; sources?: FileSource[] }> {
+  if (isFileDataset(params.dataset)) return service.files.query(params.dataset, params, ctx);
+  return { rows: await service.queryData(params, ctx) };
+}
+
 export class CensusApiService {
-  private readonly files = new CensusFiles();
+  readonly files = new CensusFiles();
 
   /** geography.json per dataset+year — immutable upstream, cached for the discovery TTL. */
   private readonly geographyLevelsCache = new Map<string, GeographyLevelsCacheEntry>();
@@ -1094,7 +1106,6 @@ export class CensusApiService {
     },
     ctx: Context,
   ): Promise<CensusDataRow[]> {
-    if (isFileDataset(params.dataset)) return this.files.query(params.dataset, params, ctx);
     const censusApiKey = this.requireApiKey();
 
     /**
@@ -1274,9 +1285,11 @@ export class CensusApiService {
     }
 
     // state, county, and tract are the only parents the `in=` clause can express.
+    const office = params.dataset === 'bps' && target === 'place';
+    const scoped = params.parentFips && params.parentFips !== '*';
     const supplied: SuppliedParent[] = [];
     if (params.parentFips) supplied.push('state');
-    if (params.countyFips) supplied.push('county');
+    if (params.countyFips && !office) supplied.push('county');
     if (params.tractFips) supplied.push('tract');
 
     const geographyFips = params.geographyFips.trim();
@@ -1284,11 +1297,22 @@ export class CensusApiService {
     const fullFileIds =
       isFileDataset(params.dataset) &&
       geographyFips.split(',').every((id) => splitGeoid(target, id.trim(), params) !== undefined);
+    // A permit office has a county assignment, but its GEOID contains only the state and survey ID.
+    if (office && params.countyFips && params.countyFips !== '*' && !scoped)
+      return {
+        status: 'parent_required',
+        missingParents: ['state'],
+        wildcardRelaxes: false,
+        ...(params.tractFips && { unacceptedParents: ['tract'] }),
+      };
     const verdicts = entries.map((entry) =>
       judgeEntry(entry, { ...params, geographyFips: fullFileIds ? '*' : geographyFips, supplied }),
     );
     const accepting = verdicts.find((verdict) => verdict.check.status === 'ok');
-    if (accepting) return accepting.check;
+    if (accepting)
+      return office && scoped
+        ? { status: 'ok', acceptedParents: ['state', 'county'] }
+        : accepting.check;
 
     const reachable = (parents: string[]) =>
       parents.every((parent) => params.scopeParents.some((scope) => scope === parent));
@@ -1551,6 +1575,9 @@ export class CensusApiService {
     // The Census API echoes the level name in its own casing, so match it the way
     // checkGeography does rather than requiring the caller's exact spelling.
     const geoTarget = params.geographyLevel.trim().toLowerCase();
+    const localName =
+      (params.dataset === 'timeseries/poverty/saipe' && geoTarget === 'county') ||
+      params.dataset === 'timeseries/poverty/saipe/schdist';
     const geoIdx = headers.findIndex((h) => h.toLowerCase() === geoTarget);
     const ucgidIdx = params.ucgid ? headers.indexOf('ucgid') : -1;
     const vtdIdx = directVtd ? headers.indexOf('VTD') : -1;
@@ -1775,7 +1802,7 @@ export class CensusApiService {
       }
 
       rows.push({
-        geographyName,
+        geographyName: localName ? nameWithState(geographyName, geographyGeoid) : geographyName,
         geographyFips,
         geographyGeoid: canonicalGeoid(geoTarget, geographyGeoid, params),
         ...(directGeography !== undefined && { directGeography }),

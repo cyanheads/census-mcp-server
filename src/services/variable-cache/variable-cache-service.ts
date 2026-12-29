@@ -13,6 +13,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import {
+  BoundedCache,
   defaultIsTransient,
   fetchWithTimeout,
   type RequestContext,
@@ -29,7 +30,13 @@ import {
 } from '@/services/census-api/census-request.js';
 import { censusHttpError, yearNotAvailable } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
-import { fileVariables, isFileDataset } from '@/services/census-files/census-files.js';
+import {
+  fileLevels,
+  fileVariables,
+  isFileDataset,
+  populationColumnHint,
+} from '@/services/census-files/census-files.js';
+import { POPULATION_FILES } from '@/services/census-files/population.js';
 import { censusDatasetUrl, isEstimateSeries } from './estimate-series.js';
 import type {
   CensusGroup,
@@ -106,8 +113,8 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
     2009, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2021, 2022, 2023, 2024, 2025,
   ],
   'pep/charv': [2023, 2025],
-  'pep/subcounty': [2025],
-  'pep/components': [2025],
+  'pep/subcounty': [...POPULATION_FILES['pep/subcounty'].keys()],
+  'pep/components': [...POPULATION_FILES['pep/components'].keys()],
   bps: annual(1980, 2026),
   'dec/pl': [2000, 2010, 2020],
   'dec/sf1': [2000, 2010],
@@ -128,6 +135,7 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
   'timeseries/poverty/saipe': [1989, 1993, ...annual(1995, 2025)],
   'timeseries/poverty/saipe/schdist': [1995, 1997, ...annual(1999, 2025)],
   'timeseries/healthins/sahie': annual(2006, 2024),
+  'timeseries/bds': annual(1978, 2023),
 };
 
 /** Known dataset codes for validation. */
@@ -216,7 +224,16 @@ export function selectDataYear(
   year: number | undefined,
   predicates: Record<string, string | string[]>,
   variables: readonly string[],
+  geographyLevel?: string,
 ): number {
+  if (dataset === 'pep/components' && year === undefined) {
+    const level = geographyLevel?.trim().toLowerCase();
+    return (
+      DATASET_AVAILABLE_YEARS[dataset]?.findLast((release) =>
+        fileLevels(dataset, release).some((entry) => entry.name === level),
+      ) ?? latestYearOf(dataset)
+    );
+  }
   if (!isEstimateSeries(dataset)) return year ?? latestYearOf(dataset);
   const selected = predicates.YEAR;
   if (selected === undefined) {
@@ -315,7 +332,11 @@ const NON_FILTERING_PREDICATES = new Set(['GEOCOMP']);
  * default to it when a query omits it — other than one that carries no subject-matter choice.
  */
 export function isFilterDimension(variable: CensusVariable): boolean {
-  return variable.required === true && !NON_FILTERING_PREDICATES.has(variable.code);
+  return (
+    variable.required === true &&
+    !NON_FILTERING_PREDICATES.has(variable.code) &&
+    !isRecordDimension(variable)
+  );
 }
 
 /**
@@ -327,11 +348,16 @@ export function isFilterDimension(variable: CensusVariable): boolean {
 export function isRecordDimension(
   variable: CensusVariable,
 ): variable is CensusVariable & { labelAttribute: string } {
-  return variable.required !== true && variable.labelAttribute !== undefined;
+  // BDS declares YEAR as default displayed, but the server always selects or filters the
+  // annual series year explicitly. It labels each record even for a single estimate year.
+  return (
+    variable.labelAttribute !== undefined &&
+    (variable.required !== true || variable.labelAttribute === variable.code)
+  );
 }
 
 /** Filter dimensions carrying an industry classification, under any NAICS revision's name. */
-export const NAICS_DIMENSION = /^NAICS\d{4}$/;
+export const NAICS_DIMENSION = /^NAICS(?:\d{4})?$/;
 
 /** Join codes into readable prose: `A`, `A and B`, `A, B, and C` (or `A or B` for alternatives). */
 function listCodes(codes: readonly string[], conjunction: 'and' | 'or' = 'and'): string {
@@ -770,6 +796,19 @@ export function wildcardColumnsFor(
  */
 const QUOTED_VALUE_LIMIT = 10;
 
+/** Keep comparison errors proportional to the number of dimensions, even for whole industries. */
+export function ambiguousRowDetails(
+  observed: Record<string, Array<{ code: string; label: string }>>,
+) {
+  const entries = Object.entries(observed);
+  return {
+    recordValues: Object.fromEntries(
+      entries.map(([code, values]) => [code, values.slice(0, QUOTED_VALUE_LIMIT)]),
+    ),
+    recordValueCounts: Object.fromEntries(entries.map(([code, values]) => [code, values.length])),
+  };
+}
+
 /** Quote a column's values as `"4" (April) and "7" (July)`, the tail past the limit as a count. */
 function quoteValues(values: Array<{ code: string; label: string }>): string {
   const quoted = values.slice(0, QUOTED_VALUE_LIMIT).map((v) => `"${v.code}" (${v.label})`);
@@ -823,8 +862,9 @@ export function describeRecordRows(
   filterDimensions: readonly string[],
   listedPredicates: readonly string[] = [],
   requested: readonly string[] = [],
+  uneven = false,
 ): string {
-  const rows = rowsPerGeography.toLocaleString('en-US');
+  const rows = `${uneven ? 'up to ' : ''}${rowsPerGeography.toLocaleString('en-US')}`;
   const brokenDown = (code: string) => wildcards.includes(code) || requested.includes(code);
   const breakdowns = Object.entries(observed)
     .filter(([code]) => brokenDown(code))
@@ -909,7 +949,10 @@ export function describeAmbiguousRows(
     first && requested.includes(first[0])
       ? `{"${first[0]}": "${first[1][0]?.code ?? ''}"}`
       : splitting.example;
-  return `Add the record you want to predicates, e.g. ${example} — ${named} in this response.${drop} census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.`;
+  const catalog = splitting.entries.some(([, values]) => values.length > QUOTED_VALUE_LIMIT)
+    ? ' Only examples are shown here. Use census_list_predicate_values for the catalog.'
+    : '';
+  return `Add the record you want to predicates, e.g. ${example} — ${named} in the data.${drop}${catalog} census_query_data returns the observed breakdown with the same scope and predicates. Use sort_by there to order categories within each geography and year.`;
 }
 
 /**
@@ -1016,12 +1059,19 @@ const NAICS_SECTOR_RANGES: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** The datasets whose NAICS dimensions publish those sectors only as ranges. */
-const NAICS_RANGE_DATASETS: ReadonlySet<string> = new Set(['cbp', 'ecnbasic', 'nonemp']);
+const NAICS_RANGE_DATASETS: ReadonlySet<string> = new Set([
+  'cbp',
+  'ecnbasic',
+  'nonemp',
+  'timeseries/bds',
+]);
 
 /**
- * Word why a two-digit NAICS code inside a published sector range came back empty, naming the
- * range. `field` is the input the value arrived in — a dimension code (`NAICS2017`) or
- * `within_naics`. Returns `''` for any other value or dataset.
+ * Word why a NAICS code came back empty when the dataset publishes its sector another way: a
+ * two-digit code inside a published sector range, or a longer code on `timeseries/bds`, which
+ * publishes three- and four-digit industries only for the whole US. `field` is the input the value
+ * arrived in — a dimension code (`NAICS2017`) or `within_naics`. Returns `''` for any other value
+ * or dataset.
  *
  * The value is named rather than rewritten: `49` alone is narrower than `48-49`, so swapping one
  * for the other would answer a question the caller did not ask.
@@ -1032,9 +1082,17 @@ export function describeNaicsSectorRange(
   field: string,
   value: string,
 ): string {
+  if (dataset === 'timeseries/bds' && /^\d{3,}$/.test(value)) {
+    const sector = value.slice(0, 2);
+    return `${dataset} (${year}) publishes sectors at every level, but three- and four-digit industries only for the whole US, so ${field} "${value}" can return no row — send "${NAICS_SECTOR_RANGES.get(sector) ?? sector}" for its sector.`;
+  }
   const range = NAICS_RANGE_DATASETS.has(dataset) ? NAICS_SECTOR_RANGES.get(value) : undefined;
   if (!range) return '';
-  return `${dataset} (${year}) publishes sector ${range} only as the range "${range}", never as "${value}" alone, so ${field} "${value}" returns no row — send "${range}" for the whole sector, or a longer code starting with ${value} for part of it.`;
+  const detail =
+    dataset === 'timeseries/bds'
+      ? '. More detailed industries are available only at the national level.'
+      : `, or a longer code starting with ${value} for part of it.`;
+  return `${dataset} (${year}) publishes sector ${range} only as the range "${range}", never as "${value}" alone, so ${field} "${value}" returns no row — send "${range}" for the whole sector${detail}`;
 }
 
 /**
@@ -1265,7 +1323,6 @@ interface CacheEntry {
   attributes: Map<string, CensusVariable>;
   /** No variable carries a concept of its own, so a keyword search matches labels alone. */
   conceptless: boolean;
-  fetchedAt: number;
   /**
    * The dataset's spelling of each column name that is not all uppercase, keyed by its uppercase
    * form. Only the comparison profiles have any (`CP03_2024to2019_062SS`), and upstream rejects
@@ -1291,6 +1348,7 @@ function missingVariablesError(
   year: number,
 ) {
   const search = 'census_search_variables to find valid codes for this dataset and year.';
+  const elsewhere = populationColumnHint(dataset, year, missing);
   // One probe runs per table, so a code whose table a probe placed in a sibling is pointed
   // there too — never back at the dataset that cannot hold it. Text no column holds is in no
   // table, so it keeps the search hint.
@@ -1298,7 +1356,7 @@ function missingVariablesError(
   const sameTable = new Map<string, string[]>();
   const unplaced: string[] = [];
   for (const code of missing) {
-    if (holders.has(code)) continue;
+    if (holders.has(code) || elsewhere?.placed.has(code)) continue;
     const sibling = CODE_CHARACTERS.test(code) ? tableHolders.get(tableOfCode(code)) : undefined;
     if (sibling === undefined) {
       unplaced.push(code);
@@ -1309,6 +1367,7 @@ function missingVariablesError(
     }
   }
   const hints = [
+    ...(elsewhere ? [elsewhere.hint] : []),
     ...(holders.size > 0 ? [describeSiblingHolders(holders)] : []),
     ...[...sameTable].map(
       ([sibling, sameCodes]) =>
@@ -1316,7 +1375,11 @@ function missingVariablesError(
     ),
     ...(unplaced.length === 0
       ? []
-      : [holders.size === 0 ? `Use ${search}` : `For ${listCodes(unplaced)}, use ${search}`]),
+      : [
+          unplaced.length === missing.length
+            ? `Use ${search}`
+            : `For ${listCodes(unplaced)}, use ${search}`,
+        ]),
   ];
   return notFound(`Variable codes not found in ${dataset} (${year}): ${missing.join(', ')}`, {
     reason: 'variable_not_found',
@@ -1397,7 +1460,13 @@ function nearestConceptVintage(dataset: string, year: number): number | undefine
 }
 
 export class VariableCacheService {
-  private readonly cache = new Map<string, CacheEntry>();
+  /** Keep a full nonemp history. Share completed dictionaries, never a caller's cancellation or deadline. */
+  private readonly cache = new BoundedCache<CacheEntry>({
+    name: 'census-variables',
+    maxEntries: 24,
+    maxBytes: 512 * 1024 * 1024,
+    ttlMs: () => Math.max(0, getDiscoveryConfig().variableCacheTtlHours * 3_600_000),
+  });
 
   /** Whether the dataset's raw variables metadata declares the geography predicate. */
   async supportsUcgid(dataset: string, year: number, ctx: Context): Promise<boolean> {
@@ -2164,26 +2233,23 @@ export class VariableCacheService {
     this.validateDataset(dataset);
     this.validateYear(dataset, year);
 
-    const { variableCacheTtlHours } = getDiscoveryConfig();
-    const ttlMs = variableCacheTtlHours * 60 * 60 * 1000;
     const cacheKey = censusDatasetUrl(dataset, year);
     const existing = this.cache.get(cacheKey);
 
-    if (existing && Date.now() - existing.fetchedAt < ttlMs) {
+    if (existing) {
       ctx.log.debug('Variable cache hit', { dataset, year });
       return existing;
     }
 
     if (isFileDataset(dataset)) {
       const entry: CacheEntry = {
-        variables: new Map(fileVariables(dataset).map((v) => [v.code, v])),
+        variables: new Map(fileVariables(dataset, year).map((v) => [v.code, v])),
         supportsUcgid: false,
         spellings: new Map(),
         attributeNames: new Set(),
         attributeLists: new Map(),
         attributes: new Map(),
         conceptless: false,
-        fetchedAt: Date.now(),
       };
       this.cache.set(cacheKey, entry);
       return entry;
@@ -2347,7 +2413,6 @@ export class VariableCacheService {
       attributeNames,
       attributes: new Map(),
       conceptless: ![...variables.values()].some((variable) => variable.concept?.trim()),
-      fetchedAt: Date.now(),
       supportsUcgid: Object.hasOwn(rawVars, 'ucgid'),
       spellings,
     };

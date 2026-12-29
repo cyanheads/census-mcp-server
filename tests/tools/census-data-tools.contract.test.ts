@@ -634,7 +634,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
   const ISLAND_AREA_WHERE =
     'of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.';
   const PUERTO_RICO_WHERE =
-    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, and timeseries/healthins/sahie publishes values for it.';
+    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components 2025, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, timeseries/healthins/sahie, and timeseries/bds publishes values for it.';
   const guamGap = (dataset: string, year: number) =>
     `${dataset} (${year}) publishes no values for Guam (state 66): ${ISLAND_AREA_WHERE}`;
   const WIDTH = 'The Census API matches each code literally';
@@ -1076,7 +1076,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
       expect(readParagraphs(textOf(result))).toContain(`Recovery: ${hint}`);
     });
 
-    it("keeps today's wording for an entry the table does not explain", async () => {
+    it('names all accepted forms for an entry the table does not explain', async () => {
       serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
       serveData('acs/acs5', 2024, answer(STATES));
 
@@ -1087,7 +1087,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
       });
 
       expect(noticeOf(result)).toContain(
-        'No state matched 1 of the requested geographies: 99. Entries must be a full GEOID (level plus parents, e.g. "53033"), or a bare level code when within scopes the comparison to one state.',
+        'No state matched 1 of the requested geographies: 99. Entries must be a full GEOID (level plus parents, e.g. "53033"), a bare level code when within scopes the comparison to one state, or a full geography_name.',
       );
     });
   });
@@ -3178,6 +3178,205 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     },
     GEOCOMP: { label: 'GEO_ID Component', required: 'default displayed', predicateType: 'string' },
   };
+
+  it('bounds comparison examples and reports uneven county counts on both tools (#185)', async () => {
+    serveMetadata('cbp', 2023, cbpVariables);
+    serveData('cbp', 2023, (url) => {
+      const header = getList(url);
+      return [
+        [...header, 'NAICS2017', 'state', 'county'],
+        ...Array.from({ length: 1701 }, (_, i) => [
+          ...header.map((h) =>
+            h === 'NAME' ? 'County' : h === 'NAICS2017_LABEL' ? `Industry ${i}` : '5',
+          ),
+          String(i + 1000),
+          '53',
+          i === 1700 ? '007' : '033',
+        ]),
+      ];
+    });
+    const base = {
+      variables: ['ESTAB'],
+      geography_level: 'county',
+      dataset: 'cbp',
+      predicates: { NAICS2017: '*' },
+    };
+    const comparison = await runToolContract(censusCompareGeographies, { ...base, within: '53' });
+    const error = errorOf(comparison);
+    expect(error.data).toMatchObject({
+      reason: 'ambiguous_rows',
+      rowsPerGeography: 1700,
+      recordValueCounts: { NAICS2017: 1701 },
+      recordValues: {
+        NAICS2017: Array.from({ length: 10 }, (_, i) => ({
+          code: String(1000 + i),
+          label: `Industry ${i}`,
+        })),
+      },
+    });
+    const text = textOf(comparison);
+    expect(text).toContain('up to 1,700 rows');
+    expect(text).toContain('1,691 more');
+    expect(text).toContain('census_list_predicate_values');
+    expect(text).toContain('census_query_data');
+    expect(text).not.toContain('Industry 10)');
+    const query = await runToolContract(censusQueryData, {
+      ...base,
+      parent_fips: '53',
+      geography_fips: '*',
+    });
+    expect(paged(query).notice).toContain('up to 1,700 rows');
+    expect(textOf(query)).toContain('up to 1,700 rows');
+  });
+
+  it('sorts within each geography before paging, breaking ties by code and keeping flags last (#189)', async () => {
+    serveMetadata('cbp', 2023, cbpVariables);
+    let request = 0;
+    serveData('cbp', 2023, (url) => {
+      const header = getList(url);
+      const cells = [
+        ['033', '11', '0', 'D'],
+        ['033', '51', '9', null],
+        ['033', '54', '12', null],
+        ['033', '541', '12', null],
+        ['033', '62', null, null],
+        ['007', '11', '99', null],
+        ['007', '51', '0', null],
+      ];
+      if (++request % 2 === 0) cells.reverse();
+      return [
+        [...header, 'NAICS2017', 'state', 'county'],
+        ...cells.map(([county, code, estimate, flag]) => [
+          ...header.map((h) => {
+            if (h === 'NAME') return `County ${county}`;
+            if (h === 'ESTAB') return estimate;
+            if (h === 'ESTAB_F') return flag;
+            return code;
+          }),
+          code,
+          '53',
+          county,
+        ]),
+      ];
+    });
+    const base = {
+      variables: ['ESTAB'],
+      geography_level: 'county',
+      geography_fips: '*',
+      parent_fips: '53',
+      dataset: 'cbp',
+      predicates: { NAICS2017: '*' },
+      sort_by: 'estab.',
+    };
+    const read = async (options: Record<string, unknown>) => {
+      const result = await runToolContract(censusQueryData, { ...base, ...options });
+      expect(result.isError).toBeFalsy();
+      for (const surface of [structured(result).notice, textOf(result)]) {
+        expect(surface).toContain('ESTAB descending');
+      }
+      return structured(result).rows.map((row) => row.record?.NAICS2017?.code);
+    };
+    expect(await read({ limit: 3 })).toEqual(['11', '51', '54']);
+    expect(await read({ limit: 3, offset: 3 })).toEqual(['541', '51', '11']);
+    expect(await read({ limit: 3, offset: 6 })).toEqual(['62']);
+    expect(await read({ offset: 7 })).toEqual([]);
+    const ascending = await runToolContract(censusQueryData, {
+      ...base,
+      sort_dir: 'asc',
+      limit: 501,
+    });
+    expect(structured(ascending).rows.map((row) => row.record?.NAICS2017?.code)).toEqual([
+      '51',
+      '11',
+      '51',
+      '54',
+      '541',
+      '11',
+      '62',
+    ]);
+    expect(textOf(ascending)).toContain('ESTAB ascending');
+    expect(textOf(ascending)).toContain('Withheld');
+  });
+
+  it.each(['EMP', 'ESTAB,EMP', 'group(B01001)'])(
+    'rejects sort_by %s before any request',
+    async (sort_by) => {
+      const result = await runToolContract(censusQueryData, {
+        variables: ['ESTAB'],
+        dataset: 'cbp',
+        geography_level: 'state',
+        geography_fips: '53',
+        sort_by,
+      });
+      expect(errorOf(result).data.reason).toBe('sort_by_not_requested');
+      expect(textOf(result)).toContain('sort_by');
+      expect(dataCalls('cbp', 2023)).toHaveLength(0);
+    },
+  );
+
+  it('fits the sort flag first and refuses to order unchecked zeroes (#189)', async () => {
+    serveMetadata('cbp', 2023, {
+      ...cbpVariables,
+      EMP: { label: 'Employment', predicateType: 'int', attributes: 'EMP_F' },
+    });
+    serveData('cbp', 2023, (url) => {
+      const header = getList(url);
+      return [
+        [...header, 'NAICS2017', 'state', 'county'],
+        ...['11', '62'].map((code) => [
+          ...header.map((h) => {
+            if (h === 'NAME') return 'King County';
+            if (h === 'EMP_F') return code === '11' ? 'D' : null;
+            if (h === 'NAICS2017_LABEL') return code;
+            return code === '11' ? '0' : '4';
+          }),
+          code,
+          '53',
+          '033',
+        ]),
+      ];
+    });
+    const base = {
+      dataset: 'cbp',
+      predicates: { NAICS2017: '*' },
+      geography_level: 'county',
+      geography_fips: '53033',
+      sort_by: 'EMP',
+      sort_dir: 'asc' as const,
+    };
+    const variables = ['ESTAB', ...Array.from({ length: 45 }, (_, i) => `V${i}`), 'EMP'];
+    const checked = await runToolContract(censusQueryData, { ...base, variables });
+    expect(getList(dataCalls('cbp', 2023)[0])).toContain('EMP_F');
+    expect(structured(checked).rows[0]?.record?.NAICS2017?.code).toBe('62');
+    const full = await runToolContract(censusQueryData, {
+      ...base,
+      variables: [...variables, 'V45'],
+    });
+    expect(getList(dataCalls('cbp', 2023)[1])).not.toContain('EMP_F');
+    expect(structured(full).rows[0]?.record?.NAICS2017?.code).toBe('11');
+    expect(textOf(full)).toContain('prevented checking the flag for EMP');
+  });
+
+  it('keeps code order when the sort column has no numbers and skips singleton sorts', async () => {
+    serveCbpBreakdown();
+    const result = await runToolContract(censusQueryData, {
+      dataset: 'cbp',
+      variables: ['NAICS2017'],
+      geography_level: 'county',
+      geography_fips: '*',
+      parent_fips: '53',
+      sort_by: 'NAICS2017',
+    });
+    expect(structured(result).notice).toContain('no numeric estimates');
+    expect(textOf(result)).toContain('no numeric estimates');
+    serveTracts(3);
+    const single = await runToolContract(
+      censusQueryData,
+      laTracts({ sort_by: laTracts({}).variables[0] }),
+    );
+    expect(structured(single).notice).toContain('no categories to order');
+    expect(textOf(single)).toContain('census_compare_geographies');
+  });
 
   const serveCbpBreakdown = () => {
     serveMetadata('cbp', 2023, cbpVariables);
@@ -8031,6 +8230,17 @@ describe('no error repeats itself between its message and its recovery hint (#62
         },
       ];
     }),
+    {
+      tool: query,
+      reason: 'sort_by_not_requested',
+      label: 'a category sort outside the requested variables',
+      input: {
+        variables: ['B19013_001E'],
+        geography_level: 'state',
+        geography_fips: '53',
+        sort_by: 'B01003_001E',
+      },
+    },
     {
       tool: compare,
       reason: 'sort_by_not_requested',

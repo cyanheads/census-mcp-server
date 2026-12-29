@@ -1009,7 +1009,7 @@ describe('censusResolveGeography', () => {
     expect(result.structuredContent).toMatchObject({
       county_fips: '015',
       notice:
-        "Windham County (county 015) is one of Connecticut's eight counties before 2022: every dataset vintage through 2021, the 2020 Census included, publishes it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place.",
+        "Windham County (county 015) is one of Connecticut's eight counties before 2022: vintages through 2021, the 2020 Census included, publish it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place. Two datasets differ: bps publishes it through 2022, and timeseries/bds uses planning regions in every year.",
     });
     expect(result.structuredContent).not.toHaveProperty('legacy_county');
   });

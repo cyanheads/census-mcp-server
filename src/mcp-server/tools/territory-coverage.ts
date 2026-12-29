@@ -72,8 +72,9 @@ const COVERAGE: ReadonlyArray<
   ],
   ['acs/acs1/spp', [2016, 2017], { listed: ALL_TERRITORIES, withoutValues: ALL_TERRITORIES }],
   ['pep/charv', [2023, 2025], PUERTO_RICO],
-  ['pep/subcounty', [2025], NO_TERRITORY],
+  ['pep/subcounty', [2010, 2020, 2025], NO_TERRITORY],
   ['pep/components', [2025], NO_TERRITORY],
+  ['pep/components', [2026], PUERTO_RICO],
   // A territory can appear in office files even when no statewide total was released.
   [
     'bps',
@@ -92,6 +93,7 @@ const COVERAGE: ReadonlyArray<
   ['timeseries/poverty/saipe/schdist', [1995, 1997, ...span(2000, 2025)], PUERTO_RICO],
   ['timeseries/poverty/saipe/schdist', [1999], NO_TERRITORY],
   ['timeseries/healthins/sahie', span(2006, 2024), NO_TERRITORY],
+  ['timeseries/bds', span(1978, 2023), NO_TERRITORY],
   ['dec/dhc', [2020], PUERTO_RICO],
   ['dec/dp', [2020], PUERTO_RICO],
   ['dec/sdhc', [2020], PUERTO_RICO],

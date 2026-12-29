@@ -34,6 +34,7 @@ describe('censusListDatasets', () => {
     ['cbp', 2023, 'NAICS2017'],
     ['ecnbasic', 2022, 'NAICS2022'],
     ['nonemp', 2024, 'NAICS2022'],
+    ['timeseries/bds', 2023, 'NAICS'],
   ])(
     'catalogs %s with its latest year and required industry predicate',
     async (id, latestYear, naics) => {
@@ -51,7 +52,7 @@ describe('censusListDatasets', () => {
    * #101: the business datasets publish manufacturing, retail trade, and transportation and
    * warehousing only as ranges, so a two-digit code inside one returns no row.
    */
-  it.each(['cbp', 'ecnbasic', 'nonemp'])(
+  it.each(['cbp', 'ecnbasic', 'nonemp', 'timeseries/bds'])(
     'tells a caller %s publishes three NAICS sectors only as ranges',
     async (id) => {
       const ctx = createMockContext();

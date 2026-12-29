@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { readVariableItems } from '@/services/census-api/census-api-service.js';
+import { populationColumnHint } from '@/services/census-files/census-files.js';
 import {
   getVariableCacheService,
   latestYearOf,
@@ -40,7 +41,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .number()
       .optional()
       .describe(
-        'Vintage year (default: latest available for the dataset). On SAIPE and SAHIE, year selects the estimate year.',
+        'Vintage year (default: latest available for the dataset). On SAIPE, SAHIE and timeseries/bds, year selects the estimate year. For pep/components county or metro/micro columns, use 2025.',
       ),
   }),
   // Names census_list_datasets and variable outputs return these codes under.
@@ -120,7 +121,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .string()
       .optional()
       .describe(
-        "Reports an input list holding no code (empty, or blank entries alone), or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
+        "Reports an empty or blank-only input list, identifies pep/components columns available in 2025 instead of 2026, or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
       ),
   },
 
@@ -190,6 +191,12 @@ export const censusGetVariable = tool('census_get_variable', {
         missing: notFound.length,
       });
       partialLookups.add(1);
+      const elsewhere = populationColumnHint(
+        dataset,
+        year,
+        notFound.map(({ code }) => code),
+      );
+      if (elsewhere) ctx.enrich.notice(elsewhere.hint);
     }
 
     const universeless = [

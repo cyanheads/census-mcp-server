@@ -81,6 +81,33 @@ describe('describeBoundaryChange — the tracts a vintage is drawn on', () => {
 });
 
 describe("describeBoundaryChange — Connecticut's two county schemes", () => {
+  it.each([1978, 2015, 2023])('BDS uses planning regions even for %i', (year) => {
+    const base = { dataset: 'timeseries/bds', level: 'county', namesTract: false, year };
+    expect(describeBoundaryChange(call({ ...base, connecticutCounties: ['001'] }))?.text).toContain(
+      'publishes the nine planning regions',
+    );
+    expect(describeBoundaryChange(call({ ...base, connecticutCounties: ['110'] }))).toBeUndefined();
+  });
+
+  it('switches the permit files in 2023, a year after the other datasets', () => {
+    const permits = (year: number, code: string) =>
+      describeBoundaryChange(
+        call({
+          dataset: 'bps',
+          level: 'county',
+          namesTract: false,
+          year,
+          connecticutCounties: [code],
+        }),
+      )?.text;
+    expect(permits(2022, '001')).toBeUndefined();
+    expect(permits(2022, '110')).toContain(
+      'that vintages from 2023 publish; bps (2022) publishes the eight counties from before 2023',
+    );
+    expect(permits(2023, '110')).toBeUndefined();
+    expect(permits(2023, '001')).toContain('eight counties from before 2023 (001–015)');
+  });
+
   const ct = (
     year: number,
     codes: string[],

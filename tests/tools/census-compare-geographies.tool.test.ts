@@ -575,6 +575,107 @@ describe('censusCompareGeographies', () => {
     },
   ];
 
+  it('round-trips names alongside codes without double counting or reassigning scope ranks', async () => {
+    mockQueryData.mockResolvedValue(nationwideCounties());
+    const input = {
+      variables: ['B19013_001E'],
+      geography_level: 'county',
+      geographies: [' ', ' King County, wa ', '53033', 'AUTAUGA COUNTY, ALABAMA'],
+      limit: 1,
+    };
+    const next = await runToolContract(censusCompareGeographies, { ...input, offset: 1 });
+    expect(next.structuredContent).toMatchObject({
+      rows: [{ geography_geoid: '01001', rank: 2, scope_rank: 3 }],
+      totalCount: 2,
+      scopeCount: 3,
+      truncated: false,
+    });
+    expect(textOf(next)).toContain('Autauga County, Alabama');
+    expect(textOf(next)).not.toContain('No county matched');
+    const past = await runToolContract(censusCompareGeographies, { ...input, offset: 2 });
+    expect(past.structuredContent).toMatchObject({ rows: [], totalCount: 2, scopeCount: 3 });
+  });
+
+  it('keeps namesakes and reports ambiguous and incomplete names separately', async () => {
+    const [first, second] = nationwideCounties();
+    mockQueryData.mockResolvedValue([
+      first,
+      { ...second, geographyName: 'King County, Washington' },
+    ]);
+    const input = {
+      variables: ['B19013_001E'],
+      geography_level: 'county',
+      geographies: ['King County, Washington', 'King'],
+    };
+    const r = await runToolContract(censusCompareGeographies, input);
+    expect(r.structuredContent).toMatchObject({
+      totalCount: 2,
+      notice: expect.stringContaining('matched more than one county'),
+    });
+    expect(textOf(r)).toContain('King County, Washington');
+    expect(textOf(r)).toContain('census_resolve_geography');
+    const miss = await runToolContract(censusCompareGeographies, {
+      ...input,
+      geographies: ['King'],
+    });
+    expect(miss.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: { hint: expect.stringContaining('census_resolve_geography') },
+        },
+      },
+    });
+  });
+
+  it('takes literal codes before a colliding name and exact names before postal expansion', async () => {
+    const [first, second, third] = nationwideCounties();
+    mockQueryData.mockResolvedValue([
+      first,
+      { ...second, geographyName: '53033' },
+      { ...third, geographyName: 'King County, WA' },
+    ]);
+    const r = await runToolContract(censusCompareGeographies, {
+      variables: ['B19013_001E'],
+      geography_level: 'county',
+      geographies: ['53033', 'King County, WA'],
+    });
+    expect(r.structuredContent).toMatchObject({
+      rows: [{ geography_geoid: '53033' }, { geography_geoid: '01001' }],
+    });
+  });
+
+  it.each([
+    ['Census Tract 1.01; King County; WA', 'tract', 'Census Tract 1.01; King County; Washington'],
+    ['King  County,WA', 'county', 'King County, Washington'],
+    ['Bristol, TN', 'county', 'Bristol  TN'],
+    ['Seattle-Tacoma-Bellevue WA', 'county', 'Seattle-Tacoma-Bellevue, WA'],
+  ])('reads %s with the separators its dataset publishes', async (given, level, geographyName) => {
+    const [row] = nationwideCounties();
+    mockQueryData.mockResolvedValue([{ ...row, geographyName }]);
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B19013_001E'],
+      geography_level: level,
+      geographies: [given],
+      ...(level === 'tract' && { within: '53' }),
+    });
+    expect(result.structuredContent).toMatchObject({ rows: [{ geography_name: geographyName }] });
+  });
+
+  it('says when a bare code works beside an unmatched entry', async () => {
+    mockQueryData.mockResolvedValue(nationwideCounties());
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B19013_001E'],
+      geography_level: 'county',
+      geographies: ['53033', '99'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining(
+        'a bare level code when within scopes the comparison to one state',
+      ),
+    });
+  });
+
   it('filters to full GEOIDs spanning more than one state', async () => {
     mockQueryData.mockResolvedValue(nationwideCounties());
 
@@ -2543,7 +2644,7 @@ describe('censusCompareGeographies — datasets that publish several records per
       'pep/charv (2025) returned 2 rows for each state, so a ranking would list every one of them more than once with different values.',
     );
     expect(error.data.recovery.hint).toBe(
-      'Add the record you want to predicates, e.g. {"MONTH": "7"} — MONTH took "4" (April) and "7" (July) in this response. census_query_data returns every record for a single geography, each labelled, if you want to see them side by side first.',
+      'Add the record you want to predicates, e.g. {"MONTH": "7"} — MONTH took "4" (April) and "7" (July) in the data. census_query_data returns the observed breakdown with the same scope and predicates. Use sort_by there to order categories within each geography and year.',
     );
   });
 

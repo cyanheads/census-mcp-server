@@ -11,7 +11,16 @@ import { activeDiscoveryConfig } from '@/config/server-config.js';
 import { describeAcsCoverage } from '@/mcp-server/tools/acs-coverage.js';
 import { CONNECTICUT, describeBoundaryChange } from '@/mcp-server/tools/boundary-vintage.js';
 import { countLimit } from '@/mcp-server/tools/count-limit.js';
-import { misplacedCodeHint, permitOfficeHint } from '@/mcp-server/tools/geography-recovery.js';
+import {
+  fileReleaseNotice,
+  fileSourcesSchema,
+  renderFileSources,
+} from '@/mcp-server/tools/file-sources.js';
+import {
+  fileCoverageHint,
+  misplacedCodeHint,
+  permitOfficeHint,
+} from '@/mcp-server/tools/geography-recovery.js';
 import {
   canonicalGeoid,
   describeShortenedTracts,
@@ -29,6 +38,7 @@ import {
 } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
 import { queryPredicateSchema } from '@/mcp-server/tools/query-predicate-schema.js';
+import { pageOrder } from '@/mcp-server/tools/query-row-order.js';
 import { queryVintages } from '@/mcp-server/tools/query-vintages.js';
 import { describeRemainderRows } from '@/mcp-server/tools/remainder-rows.js';
 import { explainTerritoryMisses, statesNamedBy } from '@/mcp-server/tools/territory-coverage.js';
@@ -62,13 +72,16 @@ import {
   openEndedColumnsFor,
   padFips,
   planQueryColumns,
+  queryDataWithSources,
+  readVariableCode,
   readVariableEntries,
   rowCodesFor,
 } from '@/services/census-api/census-api-service.js';
 import { censusCallContext } from '@/services/census-api/census-request.js';
-import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
+import { availableYearsHint, levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow, SuppliedParent } from '@/services/census-api/types.js';
 import { isFileDataset } from '@/services/census-files/census-files.js';
+import { releaseCoverage } from '@/services/census-files/population.js';
 import {
   describeTractMatchGaps,
   type TractMatch,
@@ -93,7 +106,6 @@ import {
   resolveDataset,
   selectDataYear,
   splitUnsetDimensions,
-  VariableCacheService,
   wildcardColumnsFor,
 } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -107,7 +119,7 @@ const LIMIT = countLimit({
   cap: 500,
   unit: ['row', 'rows'],
   describe: (bounds) =>
-    `Rows per page. ${bounds} Rows come in GEOID order, whether geography_fips is "*" or a comma-separated list, a geography's records or categories in code order, and each one counts, so a geography returned as several records (pep/charv April and July) or as one row per category of a "*" predicate or a filter dimension named in variables takes one row each. totalCount says how many rows matched.`,
+    `Rows per page. ${bounds} Rows come in GEOID order, whether geography_fips is "*" or a comma-separated list, a geography's records or categories in code order unless sort_by is set, and each one counts, so a geography returned as several records (pep/charv April and July) or as one row per category of a "*" predicate or a filter dimension named in variables takes one row each. totalCount says how many rows matched.`,
 });
 
 const shortTractCounter = createCounter(
@@ -137,35 +149,8 @@ const SCOPE_INPUTS = {
 } as const satisfies Record<SuppliedParent, string>;
 
 /**
- * Put rows in the order pages are cut from: GEOID, then the code of each record column in column
- * name order. The Census documents no row order, and the category order within one geography has
- * changed between identical requests, so an order that kept the upstream sequence inside a
- * geography could repeat one row and skip another across two pages — each page is its own request.
- */
-function pageOrder(rows: CensusDataRow[]): CensusDataRow[] {
-  const keyed = rows.map((row) => ({
-    row,
-    key: [
-      row.geographyGeoid,
-      ...Object.keys(row.record ?? {})
-        .sort()
-        .map((column) => row.record?.[column]?.code ?? ''),
-    ],
-  }));
-  keyed.sort((a, b) => {
-    for (let i = 0; i < Math.max(a.key.length, b.key.length); i++) {
-      const x = a.key[i] ?? '';
-      const y = b.key[i] ?? '';
-      if (x !== y) return x < y ? -1 : 1;
-    }
-    return 0;
-  });
-  return keyed.map(({ row }) => row);
-}
-
-/**
- * Word which rows a page holds when offset or limit left some out, and how to reach the rest. The
- * order is GEOID order, so the first rows are the lowest codes rather than the largest or a sample.
+ * Word which rows a page holds and how to reach the rest. A sorted breakdown carries the
+ * actual order in a separate notice, even when the entire result fits on one page.
  * Only the ways that apply are offered: `openScopes` names the scope inputs the query left spanning
  * everything, and `rankable` is false for a breakdown by category — a "*" or listed predicate, or a
  * filter dimension named in variables — which a ranking cannot hold.
@@ -178,6 +163,7 @@ function describePage(page: {
   openScopes: string[];
   rankable: boolean;
   byYear: boolean;
+  categorySort: boolean;
 }): string {
   const n = (value: number) => value.toLocaleString('en-US');
   const { offset, limit, shown, total } = page;
@@ -186,7 +172,10 @@ function describePage(page: {
     return `offset ${n(offset)} is past the last of the ${n(total)} rows this query matched, so no rows are returned. Pass an offset below ${n(total)} — offset: ${lastPage} returns the last ${n(Math.min(limit, total))}.`;
   }
   const end = offset + shown;
-  const range = `Rows ${n(offset + 1)}–${n(end)} of ${n(total)}, in ${page.byYear ? 'year then GEOID' : 'GEOID'} order — not a ranking or a sample.`;
+  const order = page.categorySort
+    ? ''
+    : `, in ${page.byYear ? 'year then GEOID' : 'GEOID'} order — not a ranking or a sample`;
+  const range = `Rows ${n(offset + 1)}–${n(end)} of ${n(total)}${order}.`;
   if (end >= total) {
     return `${range} This is the last page; offset: 0 starts from the first row.`;
   }
@@ -336,6 +325,7 @@ function describeUnmatchedCodes(
   reading: GeoidReading,
   rows: CensusDataRow[],
   vintage: Vintage,
+  office: string | undefined,
   causeOf: (unmatched: readonly GeoidMember[]) => string | undefined,
   matchByGeoid = false,
 ): { text: string; explained: boolean } | undefined {
@@ -359,7 +349,6 @@ function describeUnmatchedCodes(
       : !returned.has(member.sent),
   );
   if (unmatched.length === 0) return;
-  const office = permitOfficeHint(vintage.dataset, level, vintage.year);
   if (office)
     return {
       text: `No row came back for ${unmatched.length} of the ${reading.members.length} geography_fips codes: ${unmatched.map((member) => member.given).join(', ')}. ${office}`,
@@ -375,6 +364,7 @@ function describeUnmatchedCodes(
       : undefined;
   const unexplained = territory?.unexplained ?? unmatched;
   const cause = causeOf(unmatched);
+  const fileCoverage = fileCoverageHint(vintage.dataset, level, vintage.year);
   const geoid = geoidLayout(level) ? ` or its full GEOID "${example?.geographyGeoid}"` : '';
   const check =
     unexplained.length === unmatched.length
@@ -382,7 +372,9 @@ function describeUnmatchedCodes(
       : LIST.format(unexplained.map((member) => member.given));
   const width =
     unexplained.length > 0
-      ? ` The Census API matches each code literally, width and case included, and leaves out one it publishes nothing for in this query, so check ${check} against the codes that did come back, such as "${example?.geographyFips}"${geoid}.`
+      ? isFileDataset(vintage.dataset)
+        ? `${fileCoverage ? ` ${fileCoverage}` : ''} The file leaves out a geography it publishes nothing for, and codes must match exactly, including width and case. Check ${check} against a returned code such as "${example?.geographyFips}"${geoid}.`
+        : ` The Census API matches each code literally, width and case included, and leaves out one it publishes nothing for in this query, so check ${check} against the codes that did come back, such as "${example?.geographyFips}"${geoid}.`
       : '';
   return {
     text: `No row came back for ${unmatched.length} of the ${reading.members.length} geography_fips codes: ${unmatched.map((member) => member.given).join(', ')}.${conflicts ? ` ${conflicts.text}` : ''}${territory ? ` ${territory.text}` : ''}${cause ? ` ${cause}` : ''}${width}`,
@@ -393,20 +385,20 @@ function describeUnmatchedCodes(
 export const censusQueryData = tool('census_query_data', {
   title: 'Query Census Data',
   description:
-    'Query a Census dataset for one or more variables at one geography, a list of geographies at the same level, or every geography at a level. Pass years to compare vintages and inspect label or table-title changes, or tract_match for 2010 and 2020 tract relationships. The public files pep/subcounty, pep/components and bps need no API key and do not support group, predicates or ucgid. Pass group with a table ID (e.g. "B01001") to retrieve every column of one table in a single call, beside or in place of variables and outside the 49-code limit. Accepts FIPS codes for the target geography — use census_resolve_geography to convert place names to FIPS when needed. On ACS datasets, labeled estimates and margin-of-error values are returned together (the comparison profiles and the B98 and B99 data-quality tables publish no margins), and the negative sentinel values the Census writes for an estimate or margin of error it cannot publish are decoded into the meanings the Census gives them rather than passed through as raw numbers. A value cbp, ecnbasic, or nonemp withheld is stored as 0 beside a flag, and is reported as withheld, with the meaning of its flag, rather than as a zero. Pass geography_fips as "*" for every geography at the level within the parent, or as a comma-separated list of codes ("06,53") for several: rows come back in GEOID order, up to limit per call (default 50, at most 500), with totalCount giving how many matched and offset reaching the rest — the order is not a ranking, so use census_compare_geographies to rank. The notice names any listed code that no row came back for. On the business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to filter by industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, omitting NAICS2002 returns all published industries. Read the code and label in record.NAICS2002 or pass predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so where a result can be missing a group, a geography, or a value, the notice names the sibling tables to look in. One geography can also come back on more than one row: pep/charv publishes an April estimates base alongside its July estimate, and each row carries a record field saying which it is.',
+    'Query a Census dataset for one or more variables at one geography, a list of geographies at the same level, or every geography at a level. Pass years to compare vintages and inspect label or table-title changes, or tract_match for 2010 and 2020 tract relationships. The public files pep/subcounty, pep/components and bps need no API key and do not support group, predicates or ucgid. Pass group with a table ID (e.g. "B01001") to retrieve every column of one table in a single call, beside or in place of variables and outside the 49-code limit. Accepts FIPS codes for the target geography — use census_resolve_geography to convert place names to FIPS when needed. On ACS datasets, labeled estimates and margin-of-error values are returned together (the comparison profiles and the B98 and B99 data-quality tables publish no margins), and the negative sentinel values the Census writes for an estimate or margin of error it cannot publish are decoded into the meanings the Census gives them rather than passed through as raw numbers. A value cbp, ecnbasic, nonemp or timeseries/bds withheld is stored as 0 beside a flag, and is reported as withheld, with the meaning of its flag, rather than as a zero. Pass geography_fips as "*" for every geography at the level within the parent, or as a comma-separated list of codes ("06,53") for several: rows come back in GEOID order, up to limit per call (default 50, at most 500), with totalCount giving how many matched and offset reaching the rest — the order is not a ranking, so use census_compare_geographies to rank geographies. Use sort_by to order categories within each geography and year. The notice names any listed code that no row came back for. On the business datasets (cbp, ecnbasic, nonemp, timeseries/bds), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp, use predicates to filter by industry, size class, or population group — an omitted filter can default to a total or one category. In nonemp 2002, omitting NAICS2002 returns all published industries. Read the code and label in record.NAICS2002 or pass predicates {"NAICS2002": "00"} for the total. Each row names the defaults that were applied in applied_filters, and census_list_predicate_values enumerates the codes a dimension accepts. Some dec/ddhca and dec/ddhcb tables split the population groups between them, publishing each group at a geography in only one table of the family, so where a result can be missing a group, a geography, or a value, the notice names the sibling tables to look in. One geography can also come back on more than one row: pep/charv publishes an April estimates base alongside its July estimate, and each row carries a record field saying which it is.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     variables: z
       .array(z.string())
       .optional()
       .describe(
-        'Variable codes to retrieve (e.g., ["B19013_001E", "B19013_001M"]). Optional when group names a table — one of the two is required. An entry can hold several codes separated by commas, semicolons, or spaces, and punctuation around a code is dropped: "B19013_001E, B19013_001M" is two codes and "B19013_001E." is one. A code holding any character other than a letter, digit, or underscore fails as variable_not_found before any request, naming each such code. Codes are matched regardless of case and sent in the dataset\'s own spelling, which keys the response: "b19013_001e" reads as B19013_001E, and "cp03_2024to2019_062ss" as the comparison profiles\' mixed-case significance column CP03_2024to2019_062SS. A code the dataset does not list is sent uppercased. At most 49 codes per call, counted after entries are split: the Census API accepts 50 columns per request and every query also sends NAME (SD_NAME on SAIPE school districts). A table in group is not counted, and neither is a code listed here that the table returns, which is sent once. On datasets where a label column is added for each filter dimension left unset, or record columns are added (SAIPE, SAHIE, cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp), the maximum is lower, and too_many_variables states the exact number for the query. Use census_search_variables to find codes, or group to retrieve every column of one table — an entry written "group(B01001)" here reads as group. On ACS datasets only, apart from the comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the data-quality tables (B98, B99), which publish none, each estimate has a margin-of-error counterpart at the same code with the E suffix swapped for M — request both to get the margin alongside the estimate. On SAIPE and SAHIE request published _MOE, _LB90 and _UB90 codes separately. Other dataset families (pep, dec, cbp, ecnbasic, nonemp, geoinfo) publish no margins of error, and an E-final code there is an ordinary code with no M sibling. A code can also name a text column rather than a measure — GEO_ID (GEOID on SAIPE and SAHIE) is the nationally unique geography identifier and comes back under value with estimate null, which is the code to request when a stable join key is what is wanted. So does a code column, as the dataset writes it, leading zeros kept: a geography code such as STATE ("01") or COUNTY ("001"), or a category code such as pep/charv AGE ("0100"), cbp NAICS2017 ("722511") and EMPSZES ("001"), or acs/acs1/spp POPGROUP ("001"), which passes back unchanged as a predicate. A filter dimension named here with no predicate for it — cbp EMPSZES, pep/charv AGE or YEAR, POPGROUP — is a breakdown, as a "*" predicate is: each geography comes back on one row per category, labelled in record, and the dimension takes no default in applied_filters. Set it in predicates as well to keep one category.',
+        'Variable codes to retrieve (e.g., ["B19013_001E", "B19013_001M"]). Optional when group names a table — one of the two is required. An entry can hold several codes separated by commas, semicolons, or spaces, and punctuation around a code is dropped: "B19013_001E, B19013_001M" is two codes and "B19013_001E." is one. A code holding any character other than a letter, digit, or underscore fails as variable_not_found before any request, naming each such code. Codes are matched regardless of case and sent in the dataset\'s own spelling, which keys the response: "b19013_001e" reads as B19013_001E, and "cp03_2024to2019_062ss" as the comparison profiles\' mixed-case significance column CP03_2024to2019_062SS. A code the dataset does not list is sent uppercased. At most 49 codes per call, counted after entries are split: the Census API accepts 50 columns per request and every query also sends NAME (SD_NAME on SAIPE school districts). A table in group is not counted, and neither is a code listed here that the table returns, which is sent once. On datasets where a label column is added for each filter dimension left unset, or record columns are added (SAIPE, SAHIE, timeseries/bds, cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp), the maximum is lower, and too_many_variables states the exact number for the query. Use census_search_variables to find codes, or group to retrieve every column of one table — an entry written "group(B01001)" here reads as group. On ACS datasets only, apart from the comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the data-quality tables (B98, B99), which publish none, each estimate has a margin-of-error counterpart at the same code with the E suffix swapped for M — request both to get the margin alongside the estimate. On SAIPE and SAHIE request published _MOE, _LB90 and _UB90 codes separately. Other dataset families (pep, dec, cbp, ecnbasic, nonemp, timeseries/bds, geoinfo) publish no margins of error, and an E-final code there is an ordinary code with no M sibling. A code can also name a text column rather than a measure — GEO_ID (GEOID on SAIPE and SAHIE) is the nationally unique geography identifier and comes back under value with estimate null, which is the code to request when a stable join key is what is wanted. So does a code column, as the dataset writes it, leading zeros kept: a geography code such as STATE ("01") or COUNTY ("001"), or a category code such as pep/charv AGE ("0100"), cbp NAICS2017 ("722511") and EMPSZES ("001"), or acs/acs1/spp POPGROUP ("001"), which passes back unchanged as a predicate. A filter dimension named here with no predicate for it — cbp EMPSZES, pep/charv AGE or YEAR, POPGROUP — is a breakdown, as a "*" predicate is: each geography comes back on one row per category, labelled in record, and the dimension takes no default in applied_filters. Set it in predicates as well to keep one category.',
       ),
     group: z
       .string()
       .optional()
       .describe(
-        'A table ID whose every column to retrieve (e.g., "B01001" for sex by age, "DP05", "S1701", "P1"), beside or in place of variables — one of the two is required. Matched regardless of case and sent in the dataset\'s spelling. Each row keys any variables codes first, then the table\'s columns in line order: estimates paired with their margins of error on ACS as variables codes are, the margin-of-error columns themselves, and the comparison profiles\' significance (SS) columns. Annotation columns (a code plus A, such as B01001_001EA) are left out, since the value beside each is already decoded into the meaning its annotation gives, and the table\'s GEO_ID and NAME appear only when variables names them. variable_labels labels the columns. The table does not count against the 49-code limit of variables. One table per call: an entry written "group(B01001)" in variables reads the same way, and two different tables are refused. A table the dataset does not publish fails as variable_not_found, naming the sibling dataset that does when one is confirmed (S1701 asked of acs/acs5 is in acs/acs5/subject). Not available on SAIPE, SAHIE, cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, or acs/acs1/spp, whose tables carry filter or record dimensions: list codes in variables there. census_search_variables with the table ID as the query lists the table\'s variables. A whole table comes back for every geography matched, so a wide table over a broad "*" scope can take longer than the data request allows; narrow the geography, or list only the codes needed in variables. Blank is treated as omitted.',
+        'A table ID whose every column to retrieve (e.g., "B01001" for sex by age, "DP05", "S1701", "P1"), beside or in place of variables — one of the two is required. Matched regardless of case and sent in the dataset\'s spelling. Each row keys any variables codes first, then the table\'s columns in line order: estimates paired with their margins of error on ACS as variables codes are, the margin-of-error columns themselves, and the comparison profiles\' significance (SS) columns. Annotation columns (a code plus A, such as B01001_001EA) are left out, since the value beside each is already decoded into the meaning its annotation gives, and the table\'s GEO_ID and NAME appear only when variables names them. variable_labels labels the columns. The table does not count against the 49-code limit of variables. One table per call: an entry written "group(B01001)" in variables reads the same way, and two different tables are refused. A table the dataset does not publish fails as variable_not_found, naming the sibling dataset that does when one is confirmed (S1701 asked of acs/acs5 is in acs/acs5/subject). Not available on SAIPE, SAHIE, timeseries/bds, cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, or acs/acs1/spp, whose tables carry filter or record dimensions: list codes in variables there. census_search_variables with the table ID as the query lists the table\'s variables. A whole table comes back for every geography matched, so a wide table over a broad "*" scope can take longer than the data request allows; narrow the geography, or list only the codes needed in variables. Blank is treated as omitted.',
       ),
     ucgid: ucgidInput,
     geography_level: z
@@ -419,7 +411,7 @@ export const censusQueryData = tool('census_query_data', {
       .string()
       .optional()
       .describe(
-        `FIPS code for the target geography (e.g., "033" for a county, "*" for every geography at the level within the parent, returned up to limit rows per call and paged with offset). For bps place, pass the state and six-digit permit office survey ID together, or from 2007 use a published place FIPS to select all matching offices. Long lists are split across API requests and paged together. Use census_resolve_geography to obtain this value — it is returned as fips_summary. It resolves no congressional, state legislative, or school district, urban area, or American Indian, Alaska Native, or Hawaiian home land area by name: "*" at that geography_level lists each one's name and code. The Census API matches this literally and its width follows geography_level, so it is passed through unpadded: a county is 3 digits ("051", not "51") and a tract is 6, except that each 2000 Census file (dec/pl, dec/sf1, dec/sf3) lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on those files such a 6-digit code is sent in that form and the notice says so. parent_fips and county_fips are zero-padded for you; this one is not. A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (${LIST.format(GEOID_LEVELS)}): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen. On the 2000 Census files (dec/pl, dec/sf1, dec/sf3), legacy GEOIDs carrying a 4-digit tract still work. The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row. Full GEOIDs spanning several states or counties also work in one call (with parents omitted or "*") on ucgid-capable vintages for county, county subdivision, block, tract, block group, place (except ecnbasic 2012/2017), economic place, and school districts; congressional and state legislative districts and vintages without ucgid (such as nonemp 1997–2007) still need one parent per call. Several codes at the same level can be joined with commas — "06,53" for two states, or "033,061" with parent_fips "53" for two counties — each at the level's width, none of them "*", and with the parents a single code needs. Spaces around a code are ignored and a repeated code returns one row. Blank codes — the empty one a stray comma leaves, or one of spaces — are ignored, so a value holding no code at all counts as omitted. Rows come back in GEOID order, not list order, paged by limit and offset with totalCount, and the notice names each code no row came back for. On dec/ddhca and dec/ddhcb tables that split the population groups between them, a code whose group is published in a sibling table there has no row, and the notice names the tables to look in.`,
+        `FIPS code for the target geography (e.g., "033" for a county, "*" for every geography at the level within the parent, returned up to limit rows per call and paged with offset). For bps place, pass the state and six-digit permit office survey ID together, or from 2007 use a published place FIPS to select all matching offices. Long lists are split across API requests and paged together. Use census_resolve_geography to obtain this value — it is returned as fips_summary. It resolves no congressional, state legislative, or school district, urban area, or American Indian, Alaska Native, or Hawaiian home land area by name: "*" at that geography_level lists each one's name and code. This code must match literally and its width follows geography_level, so it is passed through unpadded: a county is 3 digits ("051", not "51") and a tract is 6, except that each 2000 Census file (dec/pl, dec/sf1, dec/sf3) lists a tract whose code ends in 00 by its first 4 digits ("0071" for Tract 71), so on those files such a 6-digit code is sent in that form and the notice says so. parent_fips and county_fips are zero-padded for you; this one is not. A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (${LIST.format(GEOID_LEVELS)}): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen. On the 2000 Census files (dec/pl, dec/sf1, dec/sf3), legacy GEOIDs carrying a 4-digit tract still work. The parents it carries can be omitted when every listed code names the same ones, and must match it when given — a GEOID naming another parent is sent as written and returns no row. Full GEOIDs spanning several states or counties also work in one call (with parents omitted or "*") on ucgid-capable vintages for county, county subdivision, block, tract, block group, place (except ecnbasic 2012/2017), economic place, and school districts; congressional and state legislative districts and vintages without ucgid (such as nonemp 1997–2007) still need one parent per call. Several codes at the same level can be joined with commas — "06,53" for two states, or "033,061" with parent_fips "53" for two counties — each at the level's width, none of them "*", and with the parents a single code needs. Spaces around a code are ignored and a repeated code returns one row. Blank codes — the empty one a stray comma leaves, or one of spaces — are ignored, so a value holding no code at all counts as omitted. Rows come back in GEOID order, not list order, paged by limit and offset with totalCount, and the notice names each code no row came back for. On dec/ddhca and dec/ddhcb tables that split the population groups between them, a code whose group is published in a sibling table there has no row, and the notice names the tables to look in.`,
       ),
     parent_fips: z
       .preprocess(
@@ -449,7 +441,7 @@ export const censusQueryData = tool('census_query_data', {
       ])
       .optional()
       .describe(
-        'County FIPS code when querying tracts or block groups within a specific county (e.g., "033" for King County within WA). Required for tract and block-group queries scoped to a county — use alongside parent_fips (state) — unless every geography_fips code is a full GEOID (same-county, or cross-county on ucgid-capable vintages). census_resolve_geography returns this as county_fips. With geography_fips "*", pass "*" to span every county in the state; "*" works on the levels whose hierarchy lets it stand in for the county, such as tract and block group, and never under a tract_fips. An empty string is treated as omitted.',
+        'For bps place, optionally filter permit offices by their published county code within one state (parent_fips or a state inferred from full GEOIDs). "*" leaves all counties in scope. Otherwise, county FIPS code when querying tracts or block groups within a specific county (e.g., "033" for King County within WA). Required for tract and block-group queries scoped to a county — use alongside parent_fips (state) — unless every geography_fips code is a full GEOID (same-county, or cross-county on ucgid-capable vintages). census_resolve_geography returns this as county_fips. With geography_fips "*", pass "*" to span every county in the state; "*" works on the levels whose hierarchy lets it stand in for the county, such as tract and block group, and never under a tract_fips. An empty string is treated as omitted.',
       ),
     tract_fips: z
       .union([
@@ -485,7 +477,7 @@ export const censusQueryData = tool('census_query_data', {
         },
       }),
     predicates: queryPredicateSchema(
-      'Filter values keyed by variable code, sent as extra query parameters — e.g. {"NAICS2017": "5112"} to count only software publishers in cbp. SAHIE uses AGECAT, SEXCAT, RACECAT and IPRCAT. The business datasets (cbp, ecnbasic, nonemp), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp declare filter dimensions such as industry (NAICS2017/NAICS2022), legal form (LFO), size class (EMPSZES/RCPSZES), tax status (TAXSTAT), operation type (TYPOP), sex (SEX), age (AGE), and population group (POPGROUP). The Census API can apply its own default to an unset filter: the all-categories total on cbp NAICS2017, one population group on dec/ddhca and dec/ddhcb POPGROUP, one sector on ecnbasic NAICS2022, or estimate year 2020 on both pep/charv vintages. The response notice names unset dimensions, and each row carries available defaults in applied_filters. Keys are matched case-insensitively, and a blank string is treated as omitted. A value of "*" returns one row per category of that dimension for each geography, each row labelled with its category in record (e.g. {"NAICS2017": "*"} gives King County one row per industry) — a breakdown that can run to over a thousand rows. Naming the dimension in variables with no predicate for it does the same. Code names vary by dataset and vintage — cbp 2023 uses NAICS2017 while nonemp 2023 uses NAICS2022 — so read them from the notice or from census_search_variables. Call census_list_predicate_values for the codes a dimension accepts; NAICS values are standard North American Industry Classification System codes (51 information, 5112 software publishers), except that cbp, ecnbasic, and nonemp publish three sectors only as ranges — 31-33 manufacturing, 44-45 retail trade, and 48-49 transportation and warehousing — so a two-digit code inside one, such as 48, returns no row.',
+      'Filter values keyed by variable code, sent as extra query parameters — e.g. {"NAICS2017": "5112"} to count only software publishers in cbp. BDS uses NAICS for industries, with sector detail below the national level. SAHIE uses AGECAT, SEXCAT, RACECAT and IPRCAT. The business datasets (cbp, ecnbasic, nonemp, timeseries/bds), pep/charv, dec/ddhca, dec/ddhcb, and acs/acs1/spp declare filter dimensions such as industry (NAICS2017/NAICS2022), legal form (LFO), size class (EMPSZES/RCPSZES), tax status (TAXSTAT), operation type (TYPOP), sex (SEX), age (AGE), and population group (POPGROUP). The Census API can apply its own default to an unset filter: the all-categories total on cbp NAICS2017, one population group on dec/ddhca and dec/ddhcb POPGROUP, one sector on ecnbasic NAICS2022, or estimate year 2020 on both pep/charv vintages. The response notice names unset dimensions, and each row carries available defaults in applied_filters. Keys are matched case-insensitively, and a blank string is treated as omitted. A value of "*" returns one row per category of that dimension for each geography, each row labelled with its category in record (e.g. {"NAICS2017": "*"} gives King County one row per industry) — a breakdown that can run to over a thousand rows. Naming the dimension in variables with no predicate for it does the same. Code names vary by dataset and vintage — cbp 2023 uses NAICS2017 while nonemp 2023 uses NAICS2022 — so read them from the notice or from census_search_variables. Call census_list_predicate_values for the codes a dimension accepts; NAICS values are standard North American Industry Classification System codes (51 information, 5112 software publishers), except that cbp, ecnbasic, nonemp and timeseries/bds publish three sectors only as ranges — 31-33 manufacturing, 44-45 retail trade, and 48-49 transportation and warehousing — so a two-digit code inside one, such as 48, returns no row.',
     ),
     dataset: z
       .string()
@@ -497,14 +489,14 @@ export const censusQueryData = tool('census_query_data', {
       .number()
       .optional()
       .describe(
-        'Vintage year (default: latest available for the dataset). On SAIPE and SAHIE, year selects the estimate year, as an alternative to predicates.YEAR. To enumerate every year, include YEAR in variables without a year filter. YEAR=* is unsupported.',
+        'Vintage year (default: latest available for the dataset and level). For pep/components, US, regions and states default to 2026 with NAME. Counties and metro/micro areas default to 2025. On SAIPE, SAHIE and BDS, year selects the estimate year, as an alternative to predicates.YEAR. To enumerate every year, include YEAR in variables without a year filter. YEAR=* is unsupported.',
       ),
     years: z
       .array(z.number().int())
       .min(1)
       .optional()
       .describe(
-        'Distinct vintages to query instead of year, returned in ascending year then GEOID and record order. Unavailable years, missing codes, tables or predicates and empty results are reported alongside successful years. On SAIPE and SAHIE these are estimate years, an alternative to predicates.YEAR. On pep/charv they are vintages, independent of the YEAR filter.',
+        'Distinct vintages to query instead of year, returned in ascending year then GEOID and record order (sort_by orders records within each geography and year). Unavailable years, missing codes, tables or predicates and empty results are reported alongside successful years. On SAIPE, SAHIE and BDS these are estimate years, an alternative to predicates.YEAR. On pep/charv they are vintages, independent of the YEAR filter.',
       ),
     tract_match: z
       .boolean()
@@ -512,6 +504,16 @@ export const censusQueryData = tool('census_query_data', {
       .describe(
         'On census tracts from 2010 onward, attach the corresponding tracts of the other census (2010 or 2020) and the share of land area in each overlap. Leaves estimates unchanged.',
       ),
+    sort_by: z
+      .string()
+      .optional()
+      .describe(
+        'One code named in variables, matched regardless of case. Orders categories by its numeric estimate within each geography and year before paging. Ties keep record code order. Withheld, empty and text values follow numbers in both directions. Omit for code order. NAICS "*" includes totals, sectors and their descendants together. List codes of one level in predicates to compare peers. Use census_compare_geographies to rank geographies.',
+      ),
+    sort_dir: z
+      .enum(['asc', 'desc'])
+      .optional()
+      .describe('Direction for sort_by (default: "desc", highest first). Ignored without sort_by.'),
     limit: LIMIT.schema,
     offset: z
       .number()
@@ -533,6 +535,7 @@ export const censusQueryData = tool('census_query_data', {
     within_county: 'county_fips',
   },
   output: z.object({
+    sources: fileSourcesSchema,
     variable_labels_by_year: z
       .record(z.string(), z.record(z.string(), z.string()))
       .optional()
@@ -604,7 +607,7 @@ export const censusQueryData = tool('census_query_data', {
               .object({})
               .passthrough()
               .describe(
-                'Map of variable code to value entry. Each key is a variable code from the variables input, or after them a column of the table requested in group, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; every cell of a code column comes back this way, leading zeros kept, as STATE "01", pep/charv AGE "0100", or cbp NAICS2017 "722511"; an annotation column requested by name returns the interval as published, as B19013_001EA "250,000+"), and neither is a cell with nothing in it — how a Puerto Rico–only table reads outside Puerto Rico and its national twin inside it; the notice names the table to use. suppression_reason carries the meaning the Census publishes for the sentinel or flag. On ACS, an estimate or margin the Census wrote as the symbol for a sentinel (-, N, (X), **, ***, *****), as acs/acs1 and acs/acs5 2010 and the 2008–2009 profiles do in some cells, reads as that sentinel. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0, not a suppression; the 0 acs/acs5 2009 publishes beside an estimate it could not compute is no margin, and reads suppressed with moe null. open_ended true marks an ACS median, quartile, or quintile upper limit that falls in the lowest or highest interval of an open-ended distribution, so the estimate stands for that interval ("2,000,000+", "10,000-", "1939-") rather than an exact value: usually the boundary (2000001, 9999), though some vintages write another figure (acs/acs5 2019 and 2021 write 0 for "1939-"). It is read from the code\'s annotation column, which the request adds while the column limit leaves room (the notice names any code it could not check), from a margin of error of -333333333, and from the cell itself where acs/acs1 and acs/acs5 2010 write the interval in place of the figure ("1939-" reads as 1939); its moe is null, and its M entry, when requested, reads suppressed. An M code requested without its E code is read against the E code\'s annotation column the same way, or against the E code\'s own cell on the acs/acs1 and acs/acs5 2010 year columns, and reads suppressed beside an open-ended estimate, where acs/acs5 2009 and acs/acs1 2005–2009 publish 0 and those 2010 columns at times a number. It does not say which end: request the code with A appended (B25077_001EA) to read the interval as published. flag is the symbol a business dataset (cbp, ecnbasic, nonemp) published beside the value: a withholding flag (D, S, an employment or sales range letter) comes with suppressed true, and so does a noise or data-quality band (G/H/J, 0-9) beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note (r revised, s high relative standard error) keeps the estimate.',
+                'Map of variable code to value entry. Each key is a variable code from the variables input, or after them a column of the table requested in group, in the dataset\'s spelling — uppercase except the comparison profiles\' significance columns (CP03_2024to2019_062SS) — and its label is in variable_labels; each value has: estimate (number|null), moe (number|null, optional), suppressed (boolean), suppression_reason (string, optional), open_ended (true, optional), flag ({code, meaning}, optional), value (string, optional). An estimate of null means one of three things and the other fields say which: suppressed true is a number the Census withheld, a value field is a cell holding text rather than a number (GEO_ID returns "0500000US53033"; every cell of a code column comes back this way, leading zeros kept, as STATE "01", pep/charv AGE "0100", or cbp NAICS2017 "722511"; an annotation column requested by name returns the interval as published, as B19013_001EA "250,000+"), and neither is a cell with nothing in it — how a Puerto Rico–only table reads outside Puerto Rico and its national twin inside it; the notice names the table to use. suppression_reason carries the meaning the Census publishes for the sentinel or flag. On ACS, an estimate or margin the Census wrote as the symbol for a sentinel (-, N, (X), **, ***, *****), as acs/acs1 and acs/acs5 2010 and the 2008–2009 profiles do in some cells, reads as that sentinel. On ACS, a margin of error the Census treats as zero (a controlled estimate) is moe 0, not a suppression; the 0 acs/acs5 2009 publishes beside an estimate it could not compute is no margin, and reads suppressed with moe null. open_ended true marks an ACS median, quartile, or quintile upper limit that falls in the lowest or highest interval of an open-ended distribution, so the estimate stands for that interval ("2,000,000+", "10,000-", "1939-") rather than an exact value: usually the boundary (2000001, 9999), though some vintages write another figure (acs/acs5 2019 and 2021 write 0 for "1939-"). It is read from the code\'s annotation column, which the request adds while the column limit leaves room (the notice names any code it could not check), from a margin of error of -333333333, and from the cell itself where acs/acs1 and acs/acs5 2010 write the interval in place of the figure ("1939-" reads as 1939); its moe is null, and its M entry, when requested, reads suppressed. An M code requested without its E code is read against the E code\'s annotation column the same way, or against the E code\'s own cell on the acs/acs1 and acs/acs5 2010 year columns, and reads suppressed beside an open-ended estimate, where acs/acs5 2009 and acs/acs1 2005–2009 publish 0 and those 2010 columns at times a number. It does not say which end: request the code with A appended (B25077_001EA) to read the interval as published. flag is the symbol a business dataset (cbp, ecnbasic, nonemp, timeseries/bds) published beside the value: a withholding flag (D, S, an employment or sales range letter) comes with suppressed true, and so does a noise or data-quality band (G/H/J, 0-9) beside a 0, which is the range a range column such as EMP_N or RCPTOT_IMP publishes in place of a number; a quality note (r revised, s high relative standard error) keeps the estimate.',
               ),
             applied_filters: z
               .object({})
@@ -618,7 +621,7 @@ export const censusQueryData = tool('census_query_data', {
               .passthrough()
               .optional()
               .describe(
-                'The record or category of this row, keyed by dimension. Each value carries a code and label (e.g. {"MONTH": {"code": "7", "label": "July"}}). Dimensions selected with "*" or a list, and filter dimensions named in variables with no predicate, also identify their code here, with the code as its label when unavailable. File datasets identify the Census source here. A bps record also identifies the period and, for an office, its survey ID and published codes. These file fields cannot be used as predicates. For API categories, pass a code in predicates (e.g. {"MONTH": "7"}) to select that category alone.',
+                'The record or category of this row, keyed by dimension. Each value carries a code and label (e.g. {"MONTH": {"code": "7", "label": "July"}}). Dimensions selected with "*" or a list, and filter dimensions named in variables with no predicate, also identify their code here, with the code as its label when unavailable. File sources and permit periods appear in sources. A bps office keeps its survey ID, published codes and months reported here when available. These file fields cannot be used as predicates. For API categories, pass a code in predicates (e.g. {"MONTH": "7"}) to select that category alone.',
               ),
           })
           .describe('Data for one geography — name, FIPS, and variable values.'),
@@ -660,7 +663,7 @@ export const censusQueryData = tool('census_query_data', {
       .string()
       .optional()
       .describe(
-        'Warning that the dataset declares filter dimensions the query left unset, naming each one alongside the label of the default the Census API applied to it. That default is an all-categories total on some dimensions and one ordinary category on others, so the label is what says which. Also carries the warning that a geography came back on more than one row, naming the column that separates the records and the values it took, or the dimension a "*" predicate or variables broke it down by; each 6-digit tract code, alone or inside a GEOID, sent as its first 4 digits because each 2000 Census file (dec/pl, dec/sf1, dec/sf3) lists a tract whose code ends in 00 that way; the codes of a comma-separated geography_fips that no row came back for, quoted as written and, for a GEOID naming a parent other than the one given, with the code and parent to send instead, with applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes, and, for a list of states or cross-state full GEOIDs, a code the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, and nonemp) named with the datasets that publish values for it in place of the width and ACS coverage guidance, which stay for any other code; each listed predicate value no row of the whole result came back for, with the NAICS sector range it sits in or a check that the value exists and is published at the level and alongside the other predicates; how many rows are remainder rows, each the part of a parent outside every geography at the level, with the codes they carry: placeholders, which stand for no geography of the level (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), or residual rows, whose people count toward the parent ("99999" at each school district level and "99997" and "99998" at school district (unified), the part of a state; "999" at tribal subdivision/remainder or american indian tribal subdivision (that level\'s name on most 2010–2019 ACS 5-year vintages), the part of an American Indian area; a voting district named "Voting Districts not defined", whatever its code, the part of a county, which the notice names in place of a code; and on ecnbasic an economic place, or a 2017 or 2012 place, whose place code is "98" plus its county\'s code, the county\'s balance, whose establishments count toward the county); a requested code or table in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, that reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it; a limit above 500 served at 500, and the range of rows returned when offset or limit left some out, with the offset of the next page; the sibling tables a missing group, geography, or value may sit in, on dec/ddhca and dec/ddhcb tables that split the population groups between them; and any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 — and, for the same reason, any ACS median, quartile, or quintile upper limit whose annotation column could not be read, or M code requested without its E code whose E code\'s interval could not be checked, which can leave an open-ended estimate reading as an exact figure and its margin as a number; each of these, and a category label left off for the same reason, says how many codes a call like this one checks or labels.',
+        'Warning that the dataset declares filter dimensions the query left unset, naming each one alongside the label of the default the Census API applied to it. That default is an all-categories total on some dimensions and one ordinary category on others, so the label is what says which. Also explains the order requested with sort_by and carries the warning that a geography came back on more than one row, naming the column that separates the records and the values it took, or the dimension a "*" predicate or variables broke it down by; each 6-digit tract code, alone or inside a GEOID, sent as its first 4 digits because each 2000 Census file (dec/pl, dec/sf1, dec/sf3) lists a tract whose code ends in 00 that way; the codes of a comma-separated geography_fips that no row came back for, quoted as written and, for a GEOID naming a parent other than the one given, with the code and parent to send instead, with applicable ACS publication coverage guidance and variable rediscovery when switching datasets, and, for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes, and, for a list of states or cross-state full GEOIDs, a code the vintage publishes no values for (an Island Area, or Puerto Rico on acs/acs1/spp, ecnbasic, nonemp, timeseries/bds and other releases without coverage) named with the datasets that publish values for it in place of the width and ACS coverage guidance, which stay for any other code; each listed predicate value no row of the whole result came back for, with the NAICS sector range it sits in or a check that the value exists and is published at the level and alongside the other predicates; how many rows are remainder rows, each the part of a parent outside every geography at the level, with the codes they carry: placeholders, which stand for no geography of the level (geography_fips "00000" at county subdivision, "ZZ" at congressional district, "ZZZ" at either state legislative district level), or residual rows, whose people count toward the parent ("99999" at each school district level and "99997" and "99998" at school district (unified), the part of a state; "999" at tribal subdivision/remainder or american indian tribal subdivision (that level\'s name on most 2010–2019 ACS 5-year vintages), the part of an American Indian area; a voting district named "Voting Districts not defined", whatever its code, the part of a county, which the notice names in place of a code; and on ecnbasic an economic place, or a 2017 or 2012 place, whose place code is "98" plus its county\'s code, the county\'s balance, whose establishments count toward the county); a requested code or table in an ACS Puerto Rico–only table, or in a national table with a Puerto Rico twin, that reads as an empty cell on a row the table does not cover, judged by the row\'s own state where its GEOID carries one (by the table alone at us, ZCTA, and CBSA, and not at all at an "(or part)" level), with the table\'s coverage and the twin table to use, naming the twin code only when its label matches and otherwise the census_search_variables call that lists it; a limit above 500 served at 500, and the range of rows returned when offset or limit left some out, with the offset of the next page; the sibling tables a missing group, geography, or value may sit in, on dec/ddhca and dec/ddhcb tables that split the population groups between them; and any variable codes whose flags could not be checked because the request had no room left under the Census 50-column limit — a withheld value there reads as 0 — and, for the same reason, any ACS median, quartile, or quintile upper limit whose annotation column could not be read, or M code requested without its E code whose E code\'s interval could not be checked, which can leave an open-ended estimate reading as an exact figure and its margin as a number; each of these, and a category label left off for the same reason, says how many codes a call like this one checks or labels.',
       ),
   },
   // The notice quotes geography_fips codes and the labels of applied defaults.
@@ -670,6 +673,12 @@ export const censusQueryData = tool('census_query_data', {
   },
 
   errors: [
+    {
+      reason: 'sort_by_not_requested',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'sort_by does not name exactly one of the codes in variables.',
+      recovery: 'Set sort_by to one code in variables, or omit sort_by for record code order.',
+    },
     ...ucgidScopeErrors,
     {
       reason: 'geography_scope_required',
@@ -792,7 +801,7 @@ export const censusQueryData = tool('census_query_data', {
     {
       reason: 'group_not_supported',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'group was set on a dataset with filter or record dimensions (SAIPE, SAHIE, cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp): requesting a table whole would turn the default each dimension takes into one row per category. Checked before the data request.',
+      when: 'group was set on a dataset with filter or record dimensions (SAIPE, SAHIE, timeseries/bds, cbp, ecnbasic, nonemp, pep/charv, dec/ddhca, dec/ddhcb, acs/acs1/spp): requesting a table whole would turn the default each dimension takes into one row per category. Checked before the data request.',
       recovery:
         "List the codes you need in variables instead — census_search_variables with the table ID as the query returns them — and set the dataset's filter dimensions in predicates.",
     },
@@ -861,6 +870,16 @@ export const censusQueryData = tool('census_query_data', {
       );
     }
 
+    const sort = readVariableCode(input.sort_by);
+    if (sort.kind !== 'omitted' && (sort.kind !== 'code' || !requested.includes(sort.code))) {
+      const sortBy = sort.kind === 'code' ? sort.code : sort.text;
+      throw ctx.fail(
+        'sort_by_not_requested',
+        `sort_by "${sortBy}" must name one code listed in variables${requested.length ? ` (${requested.join(', ')})` : ''}.`,
+        { sortBy, variables: requested },
+      );
+    }
+    const sortIndex = sort.kind === 'code' ? requested.indexOf(sort.code) : -1;
     const dataset = resolveDataset(input.dataset, 'acs/acs5');
     const series = isEstimateSeries(dataset);
     const years = input.years && [...new Set(input.years)].sort((a, b) => a - b);
@@ -874,18 +893,25 @@ export const censusQueryData = tool('census_query_data', {
     const unavailable =
       years?.filter((value) => !DATASET_AVAILABLE_YEARS[dataset]?.includes(value)) ?? [];
     const available = years?.filter((value) => DATASET_AVAILABLE_YEARS[dataset]?.includes(value));
-    const availability = unavailable.length
-      ? `${dataset} cannot be queried for ${unavailable.join(', ')}.`
-      : undefined;
+    const refused = `${dataset} cannot be queried for ${unavailable.join(', ')}.`;
     if (available?.length === 0)
-      throw ctx.fail('year_not_available', availability, {
+      throw ctx.fail('year_not_available', refused, {
         dataset,
         years,
         availableYears: DATASET_AVAILABLE_YEARS[dataset],
-        recovery: { hint: 'Retry with years from available_years in census_list_datasets.' },
+        recovery: { hint: availableYearsHint(dataset, DATASET_AVAILABLE_YEARS[dataset]) },
       });
+    const availability = unavailable.length
+      ? `${refused} ${releaseCoverage(dataset)}`.trim()
+      : undefined;
     if (series && available) predicates.YEAR = available.map(String);
-    const selected = selectDataYear(dataset, input.year, predicates, requested);
+    const selected = selectDataYear(
+      dataset,
+      input.year,
+      predicates,
+      requested,
+      input.geography_level,
+    );
     const vintages = available && !series ? available : [selected];
     const lookup = tractLookup(upstream);
     const listedPredicates = Object.keys(predicates).filter((code) =>
@@ -931,8 +957,7 @@ export const censusQueryData = tool('census_query_data', {
       signal: ctx.signal,
       async load(year) {
         const vintage: Vintage = { dataset, year };
-        const variableCacheService =
-          vintages.length > 1 ? new VariableCacheService() : getVariableCacheService();
+        const variableCacheService = getVariableCacheService();
         // Ahead of the geography check, which is the first request this handler makes. A vintage the
         // dataset does not serve has no geography metadata either, so leaving the check downstream
         // spends a round trip and reports the wrong problem for a year that is simply wrong.
@@ -1249,6 +1274,7 @@ export const censusQueryData = tool('census_query_data', {
         );
         const columns = { variables, ...(group && { group }) };
         const rowCodes = rowCodesFor(columns);
+        const sortBy = variables[sortIndex];
 
         // A filter dimension the request names in get= comes back once per category rather than at
         // the API's default, so it is a breakdown like a "*" predicate and is labelled the same way.
@@ -1288,7 +1314,7 @@ export const censusQueryData = tool('census_query_data', {
           defaultLabelColumns,
           recordColumns,
           wildcardColumns: wildcardColumnsFor(breakdowns, recordColumns, metadata),
-          flagColumns: flagColumnsFor(variables, metadata),
+          flagColumns: flagColumnsFor(sortBy ? [sortBy, ...variables] : variables, metadata),
           annotationColumns: openEndedColumnsFor(rowCodes, new Map([...metadata, ...estimates]), {
             dataset,
             year,
@@ -1331,17 +1357,17 @@ export const censusQueryData = tool('census_query_data', {
           dataset,
           year,
         };
-        const rows = await apiService.queryData(request, upstream);
+        const { rows, sources } = await queryDataWithSources(apiService, request, upstream);
+        const office = permitOfficeHint(
+          dataset,
+          level,
+          year,
+          geographyFips !== '*' && countyFips && countyFips !== '*'
+            ? `county_fips "${countyFips}"`
+            : undefined,
+        );
 
         if (rows.length === 0) {
-          const office = permitOfficeHint(dataset, level, year);
-          if (office)
-            throw ctx.fail('no_data', `No data returned for ${level} in ${dataset} (${year}).`, {
-              dataset,
-              year,
-              geographyLevel: level,
-              recovery: { hint: office },
-            });
           // Predicate publication and ACS coverage are possible causes alongside literal code errors.
           const predicateHint = describeEmptyPredicatedResult(
             unfiltered,
@@ -1381,6 +1407,18 @@ export const censusQueryData = tool('census_query_data', {
               vintage,
             ),
           });
+          if (office)
+            throw ctx.fail(
+              'no_data',
+              `No data returned for ${level} in ${dataset} (${year}).`,
+              {
+                dataset,
+                year,
+                geographyLevel: level,
+                recovery: { hint: boundary ? `${boundary.text} ${office}` : office },
+              },
+              boundary && { literals: boundary.literals },
+            );
           // A GEOID sent as written because it names another parent is a certain cause, named with the
           // call that reaches it; the width guidance after it also offers the GEOID form.
           const conflicts = describeGeoidConflicts(level, reading.members);
@@ -1397,6 +1435,7 @@ export const censusQueryData = tool('census_query_data', {
             (code) => code,
           );
           const explained = territory !== undefined && territory.unexplained.length === 0;
+          const fileCoverage = fileCoverageHint(dataset, level, year);
           const hint = explained
             ? [
                 territory.text,
@@ -1409,7 +1448,22 @@ export const censusQueryData = tool('census_query_data', {
               ]
                 .filter(Boolean)
                 .join(' ')
-            : `${territory ? `${territory.text} ` : ''}${predicateHint ? `${predicateHint} ` : ''}${coverage ? `${coverage} ` : ''}${effectiveTractNotice ? `${effectiveTractNotice} ` : ''}${boundary ? `${boundary.text} ` : ''}${conflicts ? `${conflicts.text} ` : ''}Confirm the FIPS codes exist in ${dataset} (${year}) — census_resolve_geography returns them for a place name, and geography_fips "*" lists the districts, urban areas, and American Indian areas it cannot name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51".${geoidForm ? ` ${geoidForm}` : ''} If the level itself is in doubt, call census_list_geographies.`;
+            : [
+                territory?.text,
+                predicateHint,
+                coverage,
+                effectiveTractNotice,
+                boundary?.text,
+                conflicts?.text,
+                fileCoverage,
+                isFileDataset(dataset)
+                  ? `Check the codes against geography_fips "*" at the same level in ${dataset} (${year})${level === 'us' || level === 'region' ? '' : ', or look one up by name with census_resolve_geography'}. Match the full width of each code, e.g. county "051" instead of "51".`
+                  : `Confirm the FIPS codes exist in ${dataset} (${year}) — census_resolve_geography returns them for a place name, and geography_fips "*" lists the districts, urban areas, and American Indian areas it cannot name. The Census API matches geography_fips literally at the width of its level, so a short code finds nothing: a county is "051", not "51".`,
+                geoidForm,
+                'If the level itself is in doubt, call census_list_geographies.',
+              ]
+                .filter(Boolean)
+                .join(' ');
           const relationships: string[] = [];
           if (!explained && level === 'tract' && year >= 2010 && year < 2020) {
             const relationshipGaps: TractMatchGap[] = [];
@@ -1445,8 +1499,15 @@ export const censusQueryData = tool('census_query_data', {
           );
         }
 
-        const ordered = pageOrder(rows);
-        const notices: string[] = [];
+        const { ordered, notice } = pageOrder(
+          rows,
+          sortBy,
+          input.sort_dir ?? 'desc',
+          plan.uncheckedFlags,
+        );
+        const notices: string[] = notice ? [notice] : [];
+        const release = fileReleaseNotice(sources, dataset, level, year);
+        if (release) notices.push(release);
         if (unfiltered.length > 0) {
           // The API applies the same default to every row, so the first one names them all.
           notices.push(
@@ -1471,6 +1532,7 @@ export const censusQueryData = tool('census_query_data', {
               predicateCheck.filterDimensions,
               listedPredicates,
               namedDimensions,
+              rows.length !== maxRowsPerGeography * perGeography.size,
             ),
           );
         }
@@ -1484,6 +1546,7 @@ export const censusQueryData = tool('census_query_data', {
           reading,
           rows,
           vintage,
+          office,
           (unmatched) =>
             describeBoundaryChange({
               tool: 'census_query_data',
@@ -1560,6 +1623,7 @@ export const censusQueryData = tool('census_query_data', {
         if (budget) notices.push(budget);
         return {
           ordered,
+          ...(sources && { sources }),
           labels: variableLabels(rowCodes, metadata),
           concepts: variableConcepts(columns, metadata),
           ...columns,
@@ -1618,6 +1682,7 @@ export const censusQueryData = tool('census_query_data', {
           openScopes,
           rankable,
           byYear: years !== undefined,
+          categorySort: sortIndex !== -1,
         }),
       );
     ctx.enrich({
@@ -1634,6 +1699,7 @@ export const censusQueryData = tool('census_query_data', {
 
     return {
       variable_labels: combined.labels,
+      ...(combined.sources.length > 0 && { sources: combined.sources }),
       ...(combined.changes && { variable_labels_by_year: combined.changes }),
       ...(combined.concepts && { variable_concepts_by_year: combined.concepts }),
       rows: enrichedRows,
@@ -1647,6 +1713,7 @@ export const censusQueryData = tool('census_query_data', {
       `**${count} geography ${count === 1 ? 'row' : 'rows'}**\n`,
     ];
     const legend = renderVariableLabels(result.variable_labels);
+    lines.push(...renderFileSources(result.sources));
     if (legend.length > 0) lines.push(...legend, '');
     const pushByYear = (
       byYear: Record<string, Record<string, string>> | undefined,

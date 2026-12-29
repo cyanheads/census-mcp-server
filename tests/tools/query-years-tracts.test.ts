@@ -49,12 +49,14 @@ const relabelledTable = (id: string, count: number, year: number) =>
     ]),
   );
 const files: string[] = [];
+const dictionaries: number[] = [];
 const dataCalls: URL[] = [];
 const headers = 'GEOID_TRACT_20|GEOID_TRACT_10|AREALAND_TRACT_20|AREALAND_TRACT_10|AREALAND_PART';
 beforeEach(() => {
   initCensusApiService();
   initVariableCacheService();
   files.length = 0;
+  dictionaries.length = 0;
   dataCalls.length = 0;
   vi.stubGlobal('fetch', async (input: URL | string) => {
     const url = new URL(input);
@@ -81,6 +83,7 @@ beforeEach(() => {
       );
     }
     const year = Number(url.pathname.split('/')[2]);
+    if (url.pathname.endsWith('/variables.json')) dictionaries.push(year);
     if (url.pathname.endsWith('/geography.json'))
       return Response.json({
         fips: [
@@ -407,6 +410,26 @@ it('matches both directions over one state file', async () => {
   });
   expect(files.length).toBeLessThanOrEqual(1);
 });
+it('reuses a primed vintage across pages, then serves a scalar call from that same cache', async () => {
+  const input = { ...survey, years: [2014, 2018, 2020, 2021, 2024], limit: 1 };
+  await runToolContract(censusQueryData, { ...survey, year: 2014 });
+  expect(dictionaries).toEqual([2014]);
+  for (const offset of [0, 1, 5]) {
+    const r = await runToolContract(censusQueryData, { ...input, offset });
+    expect(r.structuredContent).toMatchObject({ years: input.years });
+  }
+  await runToolContract(censusQueryData, { ...survey, year: 2024 });
+  expect(dictionaries.toSorted()).toEqual([2014, 2018, 2020, 2021, 2024]);
+});
+
+it('retains loaded dictionaries even when a sibling request fails', async () => {
+  const failed = await runToolContract(censusQueryData, { ...survey, years: [2014, 2015] });
+  expect(failed.structuredContent).toMatchObject({ error: { data: { status: 403 } } });
+  const retry = await runToolContract(censusQueryData, { ...survey, year: 2014 });
+  expect(retry.structuredContent).toMatchObject({ totalCount: 1 });
+  expect(dictionaries.toSorted()).toEqual([2014, 2015]);
+});
+
 it('pages the ordered union once and compares labels independently of paging', async () => {
   const input = { ...survey, years: [2024, 2014, 2014], limit: 1 };
   const first = await runToolContract(censusQueryData, input);

@@ -1,7 +1,8 @@
 /**
  * @fileoverview Boundary-vintage guidance for a named code the data tools found no row for: a
  * vintage drawn on earlier tracts than the 2020 ones census_resolve_geography returns, and
- * Connecticut's switch from eight counties to nine planning regions in the 2022 vintages.
+ * Connecticut's switch from eight counties to nine planning regions, in the 2022 vintages of most
+ * datasets.
  * @module mcp-server/tools/boundary-vintage
  */
 
@@ -25,9 +26,8 @@ function tractCensus(year: number): 2000 | 2010 | undefined {
 }
 
 /**
- * Which of Connecticut's two county schemes a code belongs to: the eight counties every vintage
- * through 2021 publishes (001–015), or the nine planning regions every vintage from 2022 publishes
- * in their place (110–190). A code in neither range names no Connecticut county at all.
+ * Which of Connecticut's two county schemes a code belongs to: the eight former counties
+ * (001–015) or the nine planning regions that replaced them (110–190).
  */
 function connecticutScheme(code: string): 'counties' | 'regions' | undefined {
   if (!/^\d{3}$/.test(code)) return;
@@ -35,6 +35,12 @@ function connecticutScheme(code: string): 'counties' | 'regions' | undefined {
   if (n >= 1 && n <= 15) return 'counties';
   if (n >= 110 && n <= 190) return 'regions';
   return;
+}
+
+/** The first vintage publishing the planning regions. BDS restates every year on them. */
+function firstRegionsYear(dataset: string): number {
+  if (dataset === 'timeseries/bds') return Number.NEGATIVE_INFINITY;
+  return dataset === 'bps' ? 2023 : 2022;
 }
 
 /** The data tool a hint is written for, which decides the inputs its steps name. */
@@ -48,8 +54,9 @@ export type BoundaryTool = 'census_query_data' | 'census_compare_geographies';
  *   a tract: the vintage publishes 2000 or 2010 tracts, and the resolver's tract codes are 2020 ones.
  *   A call that names no tract (a tract-level `"*"`) has nothing to mistake.
  * - A Connecticut county code in the scheme the vintage does not publish: a planning region on a
- *   vintage through 2021, or a pre-2022 county on one from 2022. Tracts and county subdivisions kept
- *   their codes across the change, so the step for those levels lists them by `"*"` county.
+ *   vintage before the switch, or an old county on one after it. Tracts and county subdivisions kept
+ *   their codes across the change, so the step for those levels lists them by `"*"` county. Permit
+ *   offices (`bps` places) take the county as a filter only, so their step drops it.
  *
  * `literals` are the values the text quotes for the caller to send back, for an error's `literals`.
  */
@@ -81,7 +88,10 @@ export function describeBoundaryChange(call: {
     if (query) literals.add('*');
   }
 
-  const published = year <= 2021 ? 'counties' : 'regions';
+  const switched = firstRegionsYear(dataset);
+  const published = year < switched ? 'counties' : 'regions';
+  // BDS has no earlier vintage of its own to contrast with.
+  const cut = Number.isFinite(switched) ? switched : 2022;
   const otherScheme = [...new Set(call.connecticutCounties)].filter((code) => {
     const scheme = connecticutScheme(code);
     return scheme !== undefined && scheme !== published;
@@ -93,14 +103,21 @@ export function describeBoundaryChange(call: {
         : `Connecticut's counties ${LIST.format(otherScheme)} are`;
     sentences.push(
       published === 'counties'
-        ? `${subject} among the nine planning regions (110–190) that vintages from 2022 publish; ${dataset} (${year}) publishes the eight counties from before 2022 (001–015) in their place.`
-        : `${subject} among the eight counties from before 2022 (001–015); ${dataset} (${year}) publishes the nine planning regions (110–190) that replaced them.`,
+        ? `${subject} among the nine planning regions (110–190) that vintages from ${cut} publish; ${dataset} (${year}) publishes the eight counties from before ${cut} (001–015) in their place.`
+        : `${subject} among the eight counties from before ${cut} (001–015); ${dataset} (${year}) publishes the nine planning regions (110–190) that replaced them.`,
     );
     if (level === 'county') {
       sentences.push(
         query
           ? 'geography_fips "*" at the county level with parent_fips "09" lists them.'
           : 'Omitting geographies at the county level with within "09" lists them.',
+      );
+      if (query) literals.add('*');
+    } else if (level === 'place') {
+      sentences.push(
+        query
+          ? 'geography_fips "*" with parent_fips "09" and no county_fips lists every permit office, with its county in record.COUNTY.'
+          : 'within "09" with no within_county or geographies lists every permit office, with its county in record.COUNTY.',
       );
       if (query) literals.add('*');
     } else {

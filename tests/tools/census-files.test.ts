@@ -46,11 +46,25 @@ it('queries places keylessly without counting their county parts twice', async (
     dataset: 'subcounty',
     geography_level: 'place',
     geography_fips: '5358410',
-    variables: ['popestimate2025'],
+    variables: ['popestimate2025', 'SUMLEV'],
   });
   expect(result.structuredContent).toMatchObject({
-    rows: [{ geography_geoid: '5358410', variables: { POPESTIMATE2025: { estimate: 16132 } } }],
+    sources: [
+      {
+        year: 2025,
+        publisher: 'U.S. Census Bureau',
+        url: expect.stringContaining('sub-est2025.csv'),
+      },
+    ],
+    rows: [
+      {
+        geography_geoid: '5358410',
+        variables: { POPESTIMATE2025: { estimate: 16132 }, SUMLEV: { value: '162' } },
+      },
+    ],
   });
+  expect(result.structuredContent).not.toHaveProperty('rows.0.record');
+  expect(result.structuredContent).not.toHaveProperty('sources.0.period');
   expect(JSON.stringify(result.content)).toContain('Ridgefield');
   expect(JSON.stringify(result.content)).toContain('sub-est2025.csv');
   const ranked = await runToolContract(censusCompareGeographies, {
@@ -64,6 +78,69 @@ it('queries places keylessly without counting their county parts twice', async (
     rows: [{ rank: 1, geography_geoid: '5358410' }],
   });
   expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('offers the ACS period estimate for uncovered subdivisions and CDPs', async () => {
+  vi.stubGlobal('fetch', async () => new Response(population));
+  const base = {
+    dataset: 'pep/subcounty',
+    geography_level: 'place',
+    variables: ['POPESTIMATE2025'],
+  };
+  const subdivision = { ...base, geography_level: 'county subdivision' };
+  for (const result of [
+    await runToolContract(censusQueryData, {
+      ...subdivision,
+      geography_fips: '*',
+      parent_fips: 'WA',
+    }),
+    await runToolContract(censusCompareGeographies, { ...subdivision, within: 'WA' }),
+  ]) {
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'no_data', recovery: { hint: expect.stringContaining('20 states') } },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('B01003_001E');
+  }
+  for (const result of [
+    await runToolContract(censusQueryData, { ...base, geography_fips: '2407125,5358410' }),
+    await runToolContract(censusCompareGeographies, {
+      ...base,
+      geographies: ['2407125', '5358410'],
+    }),
+  ]) {
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      notice: expect.stringContaining('Urban Honolulu'),
+    });
+    expect(JSON.stringify(result.content)).toContain('B01003_001E');
+  }
+  const invalid = await runToolContract(censusQueryData, {
+    ...base,
+    geography_fips: '*',
+    parent_fips: '53',
+    county_fips: '033',
+  });
+  expect(invalid.structuredContent).toMatchObject({
+    error: { data: { reason: 'parent_not_accepted' } },
+  });
+});
+
+it('names the release preserving the older state identifiers', async () => {
+  const result = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    year: 2026,
+    geography_fips: '53',
+    geography_level: 'state',
+    variables: ['STNAME', 'CTYNAME', 'COUNTY'],
+  });
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      data: { reason: 'variable_not_found', recovery: { hint: expect.stringContaining('2025') } },
+    },
+  });
+  expect(JSON.stringify(result.content)).toContain('2025');
 });
 
 it('uses local metadata for rates, intervals and annual coverage', async () => {
@@ -126,14 +203,257 @@ const permits = {
   geography_level: 'place',
   variables: ['UNITS', 'UNITS_5_PLUS', 'REPORTED_UNITS', 'VALUE'],
 };
-it('keeps offices with shared FIPS distinct across filters, shares, and pages', async () => {
-  const request = vi.fn(() =>
-    Promise.resolve(
-      new Response(
-        `${officeHeader}\n2025,36,082500,005,2505,51000,00000,1,2,3,,,10457,1,2,0,Bronx borough,${estimates}\n2025,36,084500,047,2505,51000,00000,1,2,3,,,11201,1,2,12,Brooklyn borough,${estimates}`,
-      ),
-    ),
+const countyHeader = `Survey,FIPS,FIPS,Region,Division,County\nDate,State,County,Code,Code,Name,${triples}`;
+const counties = { ...permits, geography_level: 'county' };
+const permitsByOffice = `${officeHeader}
+2025,36,082500,005,2505,51000,00000,1,2,3,,,10457,1,2,0,Bronx borough,${estimates}
+2025,36,084500,047,2505,51000,00000,1,2,3,,,11201,1,2,12,Brooklyn borough,${estimates}`;
+
+it('retains the published alternate name beside the original county GEOID', async () => {
+  vi.stubGlobal(
+    'fetch',
+    async () =>
+      new Response(`${countyHeader}
+2015,02,020,4,9,Anchorage Borough,${estimates}
+2015,02,020,4,9,Anchorage Municipality,${estimates}`),
   );
+  const result = await runToolContract(censusQueryData, {
+    ...counties,
+    year: 2015,
+    geography_fips: '02020',
+  });
+  expect(result.structuredContent).toMatchObject({
+    rows: [
+      { geography_geoid: '02020', record: { ALTERNATE_NAME: { code: 'Anchorage Municipality' } } },
+    ],
+  });
+  expect(JSON.stringify(result.content)).toContain('Anchorage Municipality');
+  expect(JSON.stringify(result.content)).toContain('Anchorage Borough, Alaska');
+});
+
+it('qualifies office names without duplicating a postal suffix', async () => {
+  vi.stubGlobal(
+    'fetch',
+    async () =>
+      new Response(`${officeHeader}
+2025,48,493500,085,2505,51000,00000,1,2,3,,,10457,1,2,0,Nevada,${estimates}
+2025,48,693500,037,2505,51000,00000,1,2,3,,,10457,1,2,0,Texarkana TX,${estimates}`),
+  );
+  const result = await runToolContract(censusCompareGeographies, { ...permits, within: 'TX' });
+  expect(result.structuredContent).toMatchObject({
+    rows: [{ geography_name: 'Nevada, Texas' }, { geography_name: 'Texarkana TX' }],
+  });
+  expect(JSON.stringify(result.content)).toContain('Nevada, Texas');
+});
+
+it('explains county coverage for empty and partially matched permit queries', async () => {
+  vi.stubGlobal(
+    'fetch',
+    async () => new Response(`${countyHeader}\n2025,48,201,3,7,Harris County,${estimates}`),
+  );
+  for (const empty of [
+    await runToolContract(censusQueryData, { ...counties, geography_fips: '48301' }),
+    await runToolContract(censusCompareGeographies, { ...counties, geographies: ['48301'] }),
+  ]) {
+    expect(empty.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'no_data', recovery: { hint: expect.stringContaining('zero permits') } },
+      },
+    });
+    expect(JSON.stringify(empty.content)).toContain('zero permits');
+    expect(JSON.stringify(empty.content)).not.toContain('Census API');
+  }
+  for (const partial of [
+    await runToolContract(censusQueryData, { ...counties, geography_fips: '48301,48201' }),
+    await runToolContract(censusCompareGeographies, {
+      ...counties,
+      geographies: ['48301', '48201'],
+    }),
+  ]) {
+    expect(partial.structuredContent).toMatchObject({
+      totalCount: 1,
+      notice: expect.stringContaining('zero permits'),
+    });
+    expect(JSON.stringify(partial.content)).toContain('zero permits');
+    expect(JSON.stringify(partial.content)).not.toContain('Census API');
+  }
+});
+
+it('filters shared place codes by office county before ranking or paging', async () => {
+  vi.stubGlobal('fetch', async () => new Response(permitsByOffice));
+  for (const scoped of [
+    await runToolContract(censusQueryData, {
+      ...permits,
+      geography_fips: '3651000',
+      county_fips: '5',
+    }),
+    await runToolContract(censusCompareGeographies, {
+      ...permits,
+      within: 'NY',
+      within_county: '005',
+      geographies: ['3651000'],
+    }),
+  ]) {
+    expect(scoped.structuredContent).toMatchObject({
+      totalCount: 1,
+      rows: [{ geography_geoid: '36082500' }],
+    });
+    expect(JSON.stringify(scoped.content)).toContain('Bronx borough');
+    expect(JSON.stringify(scoped.content)).not.toContain('Brooklyn');
+  }
+  const wildcard = await runToolContract(censusCompareGeographies, {
+    ...permits,
+    within: 'NY',
+    within_county: '*',
+  });
+  expect(wildcard.structuredContent).toMatchObject({ totalCount: 2 });
+  for (const invalid of [
+    await runToolContract(censusCompareGeographies, {
+      ...permits,
+      within: '*',
+      within_county: '005',
+    }),
+    await runToolContract(censusQueryData, { ...permits, geography_fips: '*', county_fips: '005' }),
+  ]) {
+    expect(invalid.structuredContent).toMatchObject({
+      error: { data: { reason: 'parent_required' } },
+    });
+    expect(JSON.stringify(invalid.content)).toContain('state');
+  }
+});
+it('names the county filter as one reason a valid office is left out', async () => {
+  vi.stubGlobal(
+    'fetch',
+    async () =>
+      new Response(`${officeHeader}
+2025,53,475000,033,2505,63000,00000,1,2,3,,,98104,4,9,12,Seattle,${estimates}
+2025,53,415000,053,2505,58235,00000,1,2,3,,,98391,4,9,12,Bonney Lake,${estimates}`),
+  );
+  for (const [input, results] of [
+    [
+      'county_fips "033"',
+      ['53415000,53475000', '53415000'].map((geography_fips) =>
+        runToolContract(censusQueryData, {
+          ...permits,
+          geography_fips,
+          parent_fips: '53',
+          county_fips: '033',
+        }),
+      ),
+    ],
+    [
+      'within_county "033"',
+      [['53415000', '53475000'], ['53415000']].map((geographies) =>
+        runToolContract(censusCompareGeographies, {
+          ...permits,
+          geographies,
+          within: 'WA',
+          within_county: '033',
+        }),
+      ),
+    ],
+  ] as const) {
+    for (const result of await Promise.all(results)) {
+      expect(JSON.stringify(result.structuredContent)).toContain(
+        JSON.stringify(input).slice(1, -1),
+      );
+      expect(JSON.stringify(result.content)).toContain('assigned county');
+    }
+  }
+  const unscoped = await runToolContract(censusQueryData, {
+    ...permits,
+    geography_fips: '53475000,53999999',
+  });
+  expect(JSON.stringify(unscoped.structuredContent)).toContain('53999999');
+  expect(JSON.stringify(unscoped.structuredContent)).not.toContain('assigned county');
+});
+
+it.each([
+  [2025, '110', '001', 'nine planning regions (110–190) that replaced them'],
+  [2022, '001', '110', 'eight counties from before 2023 (001–015)'],
+] as const)(
+  'explains a %i Connecticut office filter in the other county scheme',
+  async (year, published, asked, scheme) => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(
+          `${officeHeader}\n${year},09,012000,${published},2505,08000,00000,1,2,3,,,06604,1,1,12,Bridgeport,${estimates}`,
+        ),
+    );
+    for (const result of [
+      await runToolContract(censusQueryData, {
+        ...permits,
+        year,
+        geography_fips: '*',
+        parent_fips: '09',
+        county_fips: asked,
+      }),
+      await runToolContract(censusCompareGeographies, {
+        ...permits,
+        year,
+        within: 'CT',
+        within_county: asked,
+      }),
+    ]) {
+      expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'no_data' } } });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain(scheme);
+      expect(text).toContain('record.COUNTY');
+      expect(text).not.toContain('Tracts and county subdivisions');
+      expect(text).not.toContain('assigned county');
+    }
+  },
+);
+
+it('allows for unpublished areas, and dates micropolitan coverage', async () => {
+  const metro = {
+    ...permits,
+    geography_level: 'metropolitan statistical area/micropolitan statistical area',
+    geography_fips: '10140,10180',
+  };
+  const file = (period: string) =>
+    `Survey,CSA,CBSA,MONCOV,CBSA\nDate,Code,Code,,Name,${triples}\n${period},Abilene  TX,${estimates}`;
+  vi.stubGlobal(
+    'fetch',
+    async (url: string) =>
+      new Response(file(url.includes('2023') ? '202399,101,10180,C' : '202599,101,10180,2')),
+  );
+  const older = await runToolContract(censusQueryData, { ...metro, year: 2023 });
+  expect(older.structuredContent).toMatchObject({
+    totalCount: 1,
+    notice: expect.stringMatching(/10140.*from 2024/),
+  });
+  expect(JSON.stringify(older.content)).toContain('publishes nothing for');
+  expect(JSON.stringify(older.content)).not.toContain('Census API');
+  const newer = await runToolContract(censusQueryData, metro);
+  expect(newer.structuredContent).toMatchObject({
+    notice: expect.stringContaining('publishes nothing for'),
+  });
+  expect(JSON.stringify(newer.content)).not.toContain('from 2024');
+  for (const name of ['Abilene, TX', 'abilene TX', 'Abilene  TX']) {
+    const { geography_fips: _, ...scope } = metro;
+    const named = await runToolContract(censusCompareGeographies, {
+      ...scope,
+      geographies: [name],
+    });
+    expect(named.structuredContent).toMatchObject({ rows: [{ geography_geoid: '10180' }] });
+  }
+});
+
+it('points an unknown file code at the resolver for levels it can name', async () => {
+  vi.stubGlobal(
+    'fetch',
+    async () => new Response(`${countyHeader}\n2025,48,201,3,7,Harris County,${estimates}`),
+  );
+  const result = await runToolContract(censusQueryData, { ...counties, geography_fips: '48999' });
+  expect(result.structuredContent).toMatchObject({
+    error: { data: { recovery: { hint: expect.stringContaining('census_resolve_geography') } } },
+  });
+});
+
+it('keeps offices with shared FIPS distinct across filters, shares, and pages', async () => {
+  const request = vi.fn(async () => new Response(permitsByOffice));
   vi.stubGlobal('fetch', request);
   const result = await runToolContract(censusQueryData, {
     ...permits,
@@ -213,23 +533,70 @@ it('selects the newest common cumulative month across regions', async () => {
   expect(files.every((url) => url.endsWith('2609y.txt'))).toBe(true);
   expect(result.structuredContent).toMatchObject({
     totalCount: 4,
-    rows: expect.arrayContaining([
-      expect.objectContaining({
-        record: expect.objectContaining({
-          PERIOD: expect.objectContaining({ code: 'YTD' }),
-          LAST_MONTH: expect.objectContaining({ code: '09' }),
-        }),
-      }),
-    ]),
+    notice: expect.stringContaining('January–September'),
+    sources: ['ne', 'mw', 'so', 'we'].map((region) => ({
+      period: 'year_to_date',
+      last_month: '2026-09',
+      year: 2026,
+      url: expect.stringContaining(`${region}2609y.txt`),
+      publisher: 'U.S. Census Bureau',
+    })),
   });
   expect(JSON.stringify(result.content)).toContain('2026-09');
+  expect(JSON.stringify(result.content)).toContain('January–September');
+  expect(JSON.stringify(result.structuredContent)).not.toMatch(/"PERIOD"|"LAST_MONTH"|"SOURCE"/);
   const pair = await runToolContract(censusQueryData, {
     ...permits,
     year: 2026,
     geography_fips: '53001000,36001000',
   });
   expect(pair.structuredContent).toMatchObject({ totalCount: 2 });
+  expect(pair.structuredContent).toHaveProperty(
+    'sources',
+    expect.arrayContaining([
+      expect.objectContaining({ url: expect.stringContaining('we2609y.txt') }),
+      expect.objectContaining({ url: expect.stringContaining('ne2609y.txt') }),
+    ]),
+  );
   expect(JSON.stringify(pair.content)).not.toContain('No row came back');
+});
+
+it('distinguishes December YTD and annual provenance even past the last row', async () => {
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/')) return new Response('<a href="co2612y.txt"></a>');
+    const date = url.endsWith('y.txt') ? '202612' : '2025';
+    return new Response(`${countyHeader}\n${date},53,033,4,9,King County,${estimates}`);
+  });
+  const { year, ...input } = counties;
+  const annual = { year, period: 'annual', last_month: '2025-12' };
+  const ytd = { year: 2026, period: 'year_to_date', last_month: '2026-12' };
+  for (const offset of [0, 1, 2]) {
+    const query = await runToolContract(censusQueryData, {
+      ...input,
+      years: [2025, 2026],
+      geography_fips: '53033',
+      limit: 1,
+      offset,
+    });
+    expect(query.structuredContent).toMatchObject({ sources: [annual, ytd], totalCount: 2 });
+    expect(JSON.stringify(query.structuredContent)).not.toContain('"record"');
+    expect(JSON.stringify(query.content)).toContain('co2025a.txt');
+    const comparison = await runToolContract(censusCompareGeographies, {
+      ...input,
+      within: 'WA',
+      year: 2026,
+      offset,
+    });
+    expect(comparison.structuredContent).toMatchObject({ sources: [ytd], totalCount: 1 });
+    for (const result of [query, comparison]) {
+      expect(result.structuredContent).toHaveProperty(
+        'notice',
+        expect.stringContaining('January–December'),
+      );
+      expect(JSON.stringify(result.content)).toContain('January–December');
+      expect(JSON.stringify(result.content)).toContain('co2612y.txt');
+    }
+  }
 });
 
 it('never caches a failed release or turns blank reported cells into zeros', async () => {
@@ -261,7 +628,7 @@ it('never caches a failed release or turns blank reported cells into zeros', asy
 });
 
 it.each([
-  [1984, '8499,2,500,20,380,,4,9,12,12,ANCHORAGE BOROUGH', '02000500', 'ANCHORAGE BOROUGH'],
+  [1984, '8499,2,500,20,380,,4,9,12,12,ANCHORAGE BOROUGH', '02000500', 'ANCHORAGE BOROUGH, Alaska'],
   [1998, '9899,47,083000,163,3660,9999,3,6,12,,Bristol, TN', '47083000', 'Bristol, TN'],
 ] as const)(
   'keeps historical survey identity and local names in %i',
@@ -289,6 +656,14 @@ it.each([
     });
     expect(JSON.stringify(result.content)).toContain(name);
     const state = geoid.slice(0, 2);
+    const byCounty = await runToolContract(censusQueryData, {
+      ...permits,
+      year,
+      geography_fips: geoid,
+      county_fips: year === 1984 ? '020' : '163',
+    });
+    expect(byCounty.structuredContent).toMatchObject({ rows: [{ geography_geoid: geoid }] });
+    expect(JSON.stringify(byCounty.content)).toContain(name);
     for (const missing of [
       await runToolContract(censusQueryData, {
         ...permits,
@@ -389,29 +764,34 @@ it('stops an outstanding file fetch on caller cancellation', async () => {
 });
 
 it('isolates nested record fields from later queries of the same file', async () => {
-  const request = vi.fn(async () => new Response(population));
+  const request = vi.fn(async () => new Response(permitsByOffice));
   vi.stubGlobal('fetch', request);
   const files = new CensusFiles();
   const read = () =>
     files.query(
-      'pep/subcounty',
+      'bps',
       {
-        dataset: 'pep/subcounty',
+        dataset: 'bps',
         year: 2025,
         geographyLevel: 'place',
-        geographyFips: '58410',
-        parentFips: '53',
-        variables: ['POPESTIMATE2025'],
+        geographyFips: '082500',
+        parentFips: '36',
+        variables: ['UNITS'],
       },
       createMockContext(),
     );
-  const [row] = await read();
-  if (!row?.record?.SUMLEV) throw new Error('Missing summary level');
-  row.record.SUMLEV.code = '999';
-  delete row.record.SOURCE;
-  expect(await read()).toMatchObject([
-    { record: { SUMLEV: { code: '162' }, SOURCE: { label: 'U.S. Census Bureau' } } },
-  ]);
+  const {
+    rows: [row],
+    sources,
+  } = await read();
+  if (!row?.record?.COUNTY) throw new Error('Missing county');
+  row.record.COUNTY.code = '999';
+  delete row.record.PLACE;
+  sources.splice(0);
+  expect(await read()).toMatchObject({
+    rows: [{ record: { COUNTY: { code: '005' }, PLACE: { code: '51000' } } }],
+    sources: [{ publisher: 'U.S. Census Bureau' }],
+  });
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -441,7 +821,9 @@ it('keeps a shared download alive past the first caller’s remaining budget', a
     });
     const other = files.query('pep/subcounty', params, createMockContext());
     const expired = expect(first).rejects.toMatchObject({ data: { reason: 'upstream_error' } });
-    const survives = expect(other).resolves.toMatchObject([{ geographyGeoid: '5358410' }]);
+    const survives = expect(other).resolves.toMatchObject({
+      rows: [{ geographyGeoid: '5358410' }],
+    });
     const checks = Promise.all([expired, survives]);
     await vi.advanceTimersByTimeAsync(101);
     response.resolve(new Response(population));

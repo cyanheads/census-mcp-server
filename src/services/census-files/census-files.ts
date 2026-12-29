@@ -12,8 +12,15 @@ import {
 } from '@/services/census-api/census-request.js';
 import type { CensusDataRow, CensusGeographyLevel } from '@/services/census-api/types.js';
 import { type FileRow, invalidFile } from './file-row.js';
+import type { FileSource } from './file-source.js';
 import { CBSA, parsePermits, permitSources, permitVariables } from './permits.js';
-import { POPULATION_FILES, parsePopulation, populationVariables } from './population.js';
+import {
+  isPopulationDataset,
+  POPULATION_FILES,
+  parsePopulation,
+  populationPath,
+  populationVariables,
+} from './population.js';
 
 type FileDataset = keyof typeof POPULATION_FILES | 'bps';
 interface FileQuery {
@@ -28,12 +35,12 @@ interface FileQuery {
 
 /** File sources have local metadata and never call an API-key endpoint. */
 export function isFileDataset(dataset: string): dataset is FileDataset {
-  return dataset === 'bps' || Object.hasOwn(POPULATION_FILES, dataset);
+  return dataset === 'bps' || isPopulationDataset(dataset);
 }
 
 /** Local columns use the same spelling and label search as the API dictionaries. */
-export function fileVariables(dataset: FileDataset) {
-  return dataset === 'bps' ? permitVariables : populationVariables(dataset);
+export function fileVariables(dataset: FileDataset, year: number) {
+  return dataset === 'bps' ? permitVariables : populationVariables(dataset, year);
 }
 
 /** Only list summary levels represented by whole geographies in this vintage. */
@@ -41,9 +48,14 @@ export function fileLevels(dataset: FileDataset, year: number): CensusGeographyL
   const state = { name: 'state', geoLevelDisplay: '040' };
   const withinState = { requires: ['state'], wildcard: ['state'], optionalWithWCFor: 'state' };
   const county = { name: 'county', geoLevelDisplay: '050', ...withinState };
-  if (dataset === 'pep/components') return [state, county];
+  const cbsa = { name: CBSA, geoLevelDisplay: '310' };
+  if (dataset === 'pep/components')
+    return year === 2026
+      ? [{ name: 'us', geoLevelDisplay: '010' }, { name: 'region', geoLevelDisplay: '020' }, state]
+      : [state, county, cbsa];
   if (dataset === 'pep/subcounty')
     return [
+      ...(year === 2025 ? [] : [state, county]),
       { name: 'place', geoLevelDisplay: '162', ...withinState },
       {
         name: 'county subdivision',
@@ -57,8 +69,63 @@ export function fileLevels(dataset: FileDataset, year: number): CensusGeographyL
     state,
     ...(year >= 1990 ? [county] : []),
     { name: 'place', geoLevelDisplay: 'BPS', ...withinState },
-    { name: CBSA, geoLevelDisplay: '310' },
+    cbsa,
   ];
+}
+
+const EITHER = new Intl.ListFormat('en', { type: 'disjunction' });
+const NAME_COLUMNS = new Set(['NAME', 'STNAME', 'CTYNAME']);
+
+/** The column that names a `pep/components` row at one level of one release. */
+function nameColumn(year: number, level: string | undefined) {
+  if (year === 2026 || level === CBSA) return 'NAME';
+  return level === 'county' ? 'CTYNAME with STNAME' : 'STNAME';
+}
+
+/**
+ * Where a population dataset publishes columns this release or level lacks. The `pep/components`
+ * releases serve different levels under different names, so a step names a release only for a level
+ * it covers. `placed` holds the codes the hint accounts for. A lookup has no level.
+ */
+export function populationColumnHint(
+  dataset: string,
+  year: number,
+  missing: readonly string[],
+  level?: string,
+): { hint: string; placed: Set<string> } | undefined {
+  if (!isPopulationDataset(dataset)) return;
+  const published = [...POPULATION_FILES[dataset].keys()].flatMap((release) =>
+    fileLevels(dataset, release).map(({ name }) => ({
+      release,
+      name,
+      codes: new Set(populationVariables(dataset, release, name).map((v) => v.code)),
+    })),
+  );
+  const steps = new Map<string, string[]>();
+  for (const code of missing) {
+    const homes = published.filter(({ codes }) => codes.has(code));
+    if (!homes.length) continue;
+    const releases = (at: typeof homes) =>
+      EITHER.format(new Set(at.map(({ release }) => `${release}`)));
+    const column =
+      dataset === 'pep/components' && NAME_COLUMNS.has(code) ? nameColumn(year, level) : undefined;
+    const sameLevel = homes.filter(
+      ({ release, name }) => release !== year && (!level || name === level),
+    );
+    const here = homes.filter(({ release }) => release === year);
+    const levels = EITHER.format((here.length ? here : homes).map(({ name }) => `"${name}"`));
+    const step = sameLevel.length
+      ? `Use year: ${releases(sameLevel)}${column ? `, or ${column} in this release,` : ''} for`
+      : column
+        ? `Use ${column} in place of`
+        : `Use ${here.length ? '' : `year: ${releases(homes)} and `}geography_level ${levels} for`;
+    steps.set(step, [...(steps.get(step) ?? []), code]);
+  }
+  if (!steps.size) return;
+  return {
+    hint: [...steps].map(([step, codes]) => `${step} ${codes.join(', ')}.`).join(' '),
+    placed: new Set([...steps.values()].flat()),
+  };
 }
 
 const BPS_BASE = 'https://www2.census.gov/econ/bps/';
@@ -137,7 +204,7 @@ export class CensusFiles {
     if (dataset !== 'bps')
       return [
         {
-          url: `https://www2.census.gov/programs-surveys/popest/datasets/2020-2025/${POPULATION_FILES[dataset]}`,
+          url: `https://www2.census.gov/programs-surveys/popest/datasets/${populationPath(dataset, params.year, params.geographyLevel)}`,
           month: undefined,
         },
       ];
@@ -195,19 +262,31 @@ export class CensusFiles {
     dataset: FileDataset,
     params: FileQuery,
     ctx: CensusRequestContext,
-  ): Promise<CensusDataRow[]> {
+  ): Promise<{ rows: CensusDataRow[]; sources: FileSource[] }> {
     const { year, geographyLevel: level, variables, parentFips, countyFips } = params;
-    const known = new Set(fileVariables(dataset).map((v) => v.code));
+    const columns = dataset === 'bps' ? permitVariables : populationVariables(dataset, year, level);
+    const known = new Set(columns.map((v) => v.code));
     const missing = variables.filter((code) => !known.has(code));
-    if (missing.length)
-      throw notFound(`Unknown variables in ${dataset} (${year}): ${missing.join(', ')}.`, {
-        reason: 'variable_not_found',
-        dataset,
-        year,
-        recovery: {
-          hint: 'Use census_search_variables with this dataset to find published column names.',
+    if (missing.length) {
+      const elsewhere = populationColumnHint(dataset, year, missing, level);
+      const hint = [
+        elsewhere?.hint,
+        missing.every((code) => elsewhere?.placed.has(code))
+          ? ''
+          : 'Use census_search_variables with this dataset and year to find published column names.',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      throw notFound(
+        `Unknown variables at ${level} in ${dataset} (${year}): ${missing.join(', ')}.`,
+        {
+          reason: 'variable_not_found',
+          dataset,
+          year,
+          recovery: { hint },
         },
-      });
+      );
+    }
     const controller = new AbortController();
     const signal = AbortSignal.any([ctx.signal, controller.signal]);
     const waitMs = Math.min(DOWNLOAD_DEADLINE_MS, censusRemainingMs(ctx, params));
@@ -224,11 +303,13 @@ export class CensusFiles {
                 const result =
                   dataset === 'bps'
                     ? parsePermits(level, year, month, rows)
-                    : parsePopulation(dataset, rows);
-                if (!result.length || new Set(result.map((r) => r.geoid)).size !== result.length)
+                    : parsePopulation(dataset, year, level, rows);
+                // The US and the Northeast region both have code 1.
+                if (
+                  !result.length ||
+                  new Set(result.map((r) => `${r.level}:${r.geoid}`)).size !== result.length
+                )
                   throw invalidFile();
-                const source = { code: url, label: 'U.S. Census Bureau' };
-                for (const row of result) row.record.SOURCE = source;
                 return result;
               }),
             { signal },
@@ -242,7 +323,11 @@ export class CensusFiles {
         for (const { level: rowLevel, geoid, fips, name, record, values } of file) {
           if (level !== rowLevel) continue;
           if (parentFips && parentFips !== '*' && !geoid.startsWith(parentFips)) continue;
-          if (countyFips && countyFips !== '*' && geoid.slice(2, 5) !== countyFips) continue;
+          if (countyFips && countyFips !== '*') {
+            const county =
+              dataset === 'bps' && level === 'place' ? record.COUNTY?.code : geoid.slice(2, 5);
+            if (county !== countyFips) continue;
+          }
           const place = record.PLACE?.code;
           if (
             !wanted.has('*') &&
@@ -264,12 +349,23 @@ export class CensusFiles {
             geographyName: name,
             geographyGeoid: geoid,
             geographyFips: fips,
-            record: structuredClone(record),
+            ...(Object.keys(record).length && { record: structuredClone(record) }),
             variables: cells,
           });
         }
       }
-      return result.sort((a, b) => a.geographyGeoid.localeCompare(b.geographyGeoid));
+      return {
+        rows: result.sort((a, b) => a.geographyGeoid.localeCompare(b.geographyGeoid)),
+        sources: sources.map(({ url, month }) => ({
+          url,
+          publisher: 'U.S. Census Bureau',
+          year,
+          ...(dataset === 'bps' && {
+            period: month ? 'year_to_date' : 'annual',
+            last_month: `${year}-${month ?? '12'}`,
+          }),
+        })),
+      };
     } catch (error) {
       ctx.signal.throwIfAborted();
       if (signal.aborted)

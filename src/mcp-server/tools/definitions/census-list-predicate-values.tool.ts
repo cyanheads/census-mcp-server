@@ -192,7 +192,7 @@ async function fetchPublishedCodes(
 export const censusListPredicateValues = tool('census_list_predicate_values', {
   title: 'List Census Predicate Values',
   description:
-    'List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. The route depends on the vintage. Current NAICS and POPGROUP lists come from the dataset dictionary. For nonemp 1997–2007, use geography_level: "state" for NAICS. Those years need a Census API key for live enumeration, as do MONTH, UNIVERSE and the current EMPSZES, LFO, RCPSZES, TAXSTAT and TYPOP dimensions. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset\'s own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension\'s value in predicates.',
+    'List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. The route depends on the vintage. Current NAICS and POPGROUP lists come from the dataset dictionary. On timeseries/bds, use NAICS for industries (sectors below national level). For nonemp 1997–2007, use geography_level: "state" for NAICS. Those years need a Census API key for live enumeration, as do MONTH, UNIVERSE and the current EMPSZES, LFO, RCPSZES, TAXSTAT and TYPOP dimensions. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset\'s own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension\'s value in predicates.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     predicate: z
@@ -209,7 +209,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       .number()
       .optional()
       .describe(
-        'Vintage year (default: latest available for the dataset). On SAIPE and SAHIE, year selects the estimate year.',
+        'Vintage year (default: latest available for the dataset). On SAIPE, SAHIE and BDS, year selects the estimate year.',
       ),
     geography_level: z
       .string()
@@ -243,7 +243,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       ])
       .optional()
       .describe(
-        'Industry code to scope the enumeration by, for dimensions the Census publishes per industry. On ecnbasic, TAXSTAT and TYPOP return only the all-establishments row until a NAICS sector is named — pass a sector code such as "62" (Health Care) or "42" (Wholesale Trade) and the result is complete for that industry alone. cbp, ecnbasic, and nonemp publish three sectors only as ranges — "31-33" manufacturing, "44-45" retail trade, and "48-49" transportation and warehousing — so a two-digit code inside one, such as "31", returns nothing. Ignored for dimensions with a published value list. Get sector codes by calling this tool on the dataset\'s own NAICS dimension. An empty string is treated as omitted.',
+        'Industry code to scope the enumeration by, for dimensions the Census publishes per industry. On ecnbasic, TAXSTAT and TYPOP return only the all-establishments row until a NAICS sector is named — pass a sector code such as "62" (Health Care) or "42" (Wholesale Trade) and the result is complete for that industry alone. cbp, ecnbasic, nonemp and timeseries/bds publish three sectors only as ranges — "31-33" manufacturing, "44-45" retail trade, and "48-49" transportation and warehousing — so a two-digit code inside one, such as "31", returns nothing. Ignored for dimensions with a published value list. Get sector codes by calling this tool on the dataset\'s own NAICS dimension. An empty string is treated as omitted.',
       ),
     limit: LIMIT.schema,
   }),
@@ -296,7 +296,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     source: z
       .string()
       .describe(
-        'Where the codes came from. "dataset_catalog" lists supported estimate years on SAIPE and SAHIE, including years absent from the Census dictionary. "live_query" is a wildcard group-by against the data endpoint, which returns only codes the dataset publishes. "dataset_dictionary_verified" is the dataset\'s published value map with the codes it serves no rows for removed. Plain "dataset_dictionary" is that map unchecked — every code in it is declared by the dataset, but some of them return nothing at any geography, and the notice says why the check did not run.',
+        'Where the codes came from. "dataset_catalog" lists supported estimate years on SAIPE, SAHIE and BDS, including years absent from the Census dictionary. "live_query" is a wildcard group-by against the data endpoint, which returns only codes the dataset publishes. "dataset_dictionary_verified" is the dataset\'s published value map with the codes it serves no rows for removed. Plain "dataset_dictionary" is that map unchecked — every code in it is declared by the dataset, but some of them return nothing at any geography, and the notice says why the check did not run.',
       ),
     notice: z
       .string()
@@ -588,9 +588,11 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       );
     }
     const singleLiveCode = source === 'live_query' && all.length === 1;
+    // A lone record such as BDS METRO=A does not imply an industry-specific classification.
+    const industryFilter = naicsCode && isFilterDimension(variable) && naicsCode !== predicate;
     if (singleLiveCode && geographyLevel !== 'us') {
       const industryCheck =
-        naicsCode && !naicsScope
+        industryFilter && !naicsScope
           ? ' Set within_naics to a sector code (for example "62" or "42") to check publication in that industry at this level.'
           : '';
       notices.push(
@@ -601,7 +603,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       notices.push(
         `These codes are the ones ${predicate} takes under ${naicsScope.code}=${naicsScope.value}, and are complete for that industry only — a different industry can publish a different set. Send the same ${naicsScope.code} value alongside ${predicate} in predicates.`,
       );
-    } else if (singleLiveCode && geographyLevel === 'us' && naicsCode) {
+    } else if (singleLiveCode && geographyLevel === 'us' && industryFilter) {
       notices.push(
         `Only one code came back for ${predicate}, which is what a dimension published per industry rather than dataset-wide returns unscoped. Set within_naics to a sector code (for example "62" or "42") to see the codes ${predicate} takes there.`,
       );

@@ -2,6 +2,7 @@
  * @fileoverview Building Permits Survey geography and vintage-specific layouts.
  * @module services/census-files/permits
  */
+import { nameWithState } from '@/services/geography/us-states.js';
 import type { CensusVariable } from '@/services/variable-cache/types.js';
 import { type FileRow, fieldAt, invalidFile, measure } from './file-row.js';
 
@@ -116,12 +117,6 @@ export function parsePermits(
   const dates = month
     ? [`${year}${month}`]
     : [String(year), `${year}99`, `${String(year).slice(2)}99`];
-  const period = {
-    PERIOD: month
-      ? { code: 'YTD', label: `Year to date, ${year}` }
-      : { code: 'ANNUAL', label: `Annual, ${year}` },
-    LAST_MONTH: { code: month ?? '12', label: `${year}-${month ?? '12'}` },
-  };
   const result: FileRow[] = [];
   const counties = new Map<string, FileRow>();
   for (const row of rows.slice(2)) {
@@ -133,7 +128,7 @@ export function parsePermits(
     const name = row.slice(width - 25, -24).join(', ');
     if ((!unquotedState && row.length !== width) || !name || !dates.includes(fieldAt(row, 0)))
       throw invalidFile();
-    const record: FileRow['record'] = { ...period };
+    const record: FileRow['record'] = {};
     let fips: string;
     let geoid: string;
     if (metro) {
@@ -190,7 +185,7 @@ export function parsePermits(
       level,
       fips,
       geoid,
-      name,
+      name: office || level === 'county' ? nameWithState(name, geoid) : name,
       record,
       values: readMeasures(row, metro || level === 'state' ? 1000 : 1),
     };

@@ -1,5 +1,6 @@
 /**
- * @fileoverview Recovery for a level's own FIPS code passed as a parent.
+ * @fileoverview Recovery for gaps in file coverage, permit office codes, and a level's own FIPS code
+ * passed as a parent.
  * @module mcp-server/tools/geography-recovery
  */
 import type { SuppliedParent } from '@/services/census-api/types.js';

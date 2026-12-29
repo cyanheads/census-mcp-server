@@ -121,7 +121,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .string()
       .optional()
       .describe(
-        "Reports an empty or blank-only input list, identifies pep/components columns available in 2025 instead of 2026, or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
+        "Reports an empty or blank-only input list, names the release or column to use for a pep/components or pep/subcounty code this release lacks, or names the codes returned without universe because the dataset's universe lookup failed and says to retry.",
       ),
   },
 

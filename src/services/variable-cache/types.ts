@@ -64,7 +64,7 @@ export interface CensusVariable {
    * "POPGROUP_LABEL". Requesting it echoes the label for the row's code.
    */
   labelAttribute?: string;
-  /** Corresponding MOE variable code when this is an estimate variable. */
+  /** Corresponding MOE variable code when this is an estimate variable that publishes one. */
   moeCode?: string;
   /** Predicate type (e.g., "int", "string", "float"). */
   predicateType: string;

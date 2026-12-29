@@ -251,6 +251,40 @@ describe('VariableCacheService — margin-of-error inference on ACS', () => {
     expect(moe?.estimateCode).toBe('B19013_001E');
   });
 
+  it('invents no margin for an estimate whose attribute list names none', async () => {
+    queue({
+      variables: {
+        B19013_001E: {
+          label: 'Estimate!!Median household income',
+          predicateType: 'int',
+          group: 'B19013',
+          attributes: 'B19013_001EA,B19013_001M,B19013_001MA',
+        },
+        // api.census.gov answers B99191_001M with HTTP 400 "unknown variable".
+        B99191_001E: {
+          label: 'Estimate!!Total:',
+          concept: 'Allocation of Individuals Income',
+          predicateType: 'int',
+          group: 'B99191',
+          attributes: 'B99191_001EA',
+        },
+      },
+    });
+
+    const found = await service.lookupVariables(
+      ['B19013_001E', 'B19013_001M', 'B99191_001E', 'B99191_001M'],
+      'acs/acs5',
+      2024,
+      createMockContext(),
+    );
+    const table = await service.resolveGroup('B99191', 'acs/acs5', 2024, createMockContext());
+
+    expect([...found.keys()]).toEqual(['B19013_001E', 'B19013_001M', 'B99191_001E']);
+    expect(found.get('B19013_001E')?.moeCode).toBe('B19013_001M');
+    expect(found.get('B99191_001E')).not.toHaveProperty('moeCode');
+    expect(table.columns).toEqual(['B99191_001E', 'B99191_001EA']);
+  });
+
   /**
    * The Census publishes each M column's own record (`…/variables/B19013_001M.json`): the label
    * swaps the estimate's leading `Estimate!!` for `Margin of Error!!`, and the record names the

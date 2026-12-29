@@ -261,7 +261,7 @@ export function isAcsDataset(dataset: string): boolean {
 }
 
 /**
- * True for the ACS datasets that publish a margin of error beside each estimate. The comparison
+ * True for the ACS datasets that publish margins of error beside their estimates. The comparison
  * profiles (`acs/acs5/cprofile`, `acs/acs1/cprofile`) publish none — the data API answers
  * `CP03_2024_062M` with HTTP 400 — so inferring M codes there advertises columns that cannot be
  * queried. They still write ACS sentinels, which `isAcsDataset` keeps decoding.
@@ -2287,10 +2287,10 @@ export class VariableCacheService {
         variable.flagAttribute = flagAttribute;
       }
 
-      // Infer E↔M sibling codes by suffix pattern. ACS variables.json omits M-suffix
-      // (MOE) variables, but within ACS the pattern is reliable: B*E estimates always have a
-      // B*M counterpart accessible via the data API. Check rawVars first (some datasets do
-      // include M codes), then fall back to pattern-based inference for E-suffix codes.
+      // Infer E↔M sibling codes by suffix pattern: ACS variables.json omits M-suffix (MOE)
+      // variables, but the data API serves one for each estimate that lists it in `attributes`.
+      // The data-quality tables (B98, B99) list attributes without one, and the API rejects their
+      // M codes. An estimate with no attribute list keeps the inference.
       // A geography column (`STATE`, `PLACE`, `LSAD_NAME`) sits beside the estimates with
       // `group: "N/A"`; it can end in E, but it is no estimate and has no margin.
       if (inferMargins && entry.group !== 'N/A') {
@@ -2303,9 +2303,12 @@ export class VariableCacheService {
           }
         } else if (code.endsWith('E')) {
           const moeCode = `${code.slice(0, -1)}M`;
-          // Set moeCode regardless of whether the M code appears in variables.json —
-          // M-suffix variables work in census_query_data even though they aren't listed.
-          variable.moeCode = moeCode;
+          if (
+            attributes.length === 0 ||
+            attributes.includes(moeCode) ||
+            Object.hasOwn(rawVars, moeCode)
+          )
+            variable.moeCode = moeCode;
         }
       }
 

@@ -11759,6 +11759,29 @@ describe('census_compare_geographies ranks on a share of two variables (#148)', 
       shares: [{ percent: 15 }, { percent: null, reason: 'CP04_2024_003E was withheld' }],
     },
     {
+      // An allocation table: its attribute lists name no margin, and the API rejects an M code.
+      dataset: 'acs/acs5',
+      year: 2024,
+      variables: {
+        B99191_001E: { ...line('Estimate!!Total:', 'B99191'), attributes: 'B99191_001EA' },
+        B99191_002E: {
+          ...line('Estimate!!Total:!!No income allocated', 'B99191'),
+          attributes: 'B99191_002EA',
+        },
+      },
+      numerator: 'B99191_002E',
+      denominator: 'B99191_001E',
+      rows: [
+        ['001', { B99191_002E: '600', B99191_001E: '1000' }],
+        ['003', { B99191_002E: '5', B99191_001E: '0' }],
+      ],
+      reads: ['B99191_001E'],
+      shares: [
+        { percent: 60 },
+        { percent: null, reason: 'B99191_001E is 0, so the share is undefined' },
+      ],
+    },
+    {
       dataset: 'dec/pl',
       year: 2020,
       variables: {

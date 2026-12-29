@@ -4,7 +4,7 @@ description: "Census Bureau data through the census_* tools: choose the dataset 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.10"
+  version: "1.11"
 ---
 
 ## Scope
@@ -34,14 +34,14 @@ Dataset discovery, variable search and lookup, geography resolution, and geograp
 - For historical counts use dec/sf1 for 2000 and 2010. For income or rent in 2000 use dec/sf3. Its sample estimates have sampling error even though the API publishes no margins. Look up codes and groups separately in each vintage.
 
 **Read the margin before claiming a difference.**
-- Request the margin-of-error code (M suffix) beside every ACS estimate (E suffix) the answer relies on, except on the comparison profiles, which publish none.
+- Request the margin-of-error code (M suffix) beside every ACS estimate (E suffix) the answer relies on, except on the comparison profiles and the data-quality tables (B98, B99), which publish none.
 - ACS margins are 90 percent confidence intervals; the standard error is the margin divided by 1.645.
 - Call two ACS estimates different only when |X1 − X2| > √(MOE1² + MOE2²). Do not treat overlapping or non-overlapping intervals as the test; compute it.
 - In a ranking, run that test on any pair whose order the answer leans on. Two places whose difference fails it are not distinguishable, whatever their ranks.
 - A median, quartile, or quintile upper limit flagged `open_ended` falls in the lowest or highest interval of an open-ended distribution ("2,000,000+"), so its figure stands for that interval, not an exact value, and its margin is null. Geographies tied at a top or bottom code are not ordered among themselves, whatever order the ranking returns them in.
 
 **Change over time.**
-- Use years on census_query_data to compare vintages. Check variable_labels_by_year and variable_concepts_by_year (and the notice) before treating a code as a series: S2701_C05_001E measures the insured share in 2014 and the uninsured share in 2024, and on dec/sf1 codes such as P031001 keep the label "Total" while moving to a different table between 2000 and 2010. Identical labels and titles can still cover different populations, so verify the concept and universe with census_get_variable.
+- Use years on census_query_data to compare vintages. Check variable_labels_by_year and variable_concepts_by_year (and the notice) before treating a code as a series: S2701_C05_001E measures the insured share in 2014 and the uninsured share in 2024, and on dec/sf1 codes such as P031001 keep the label "Total" while moving to a different table between 2000 and 2010. With group, a changed table title is listed once under the table ID, and a long list of changed labels is only counted in the notice, so read the codes in variable_labels_by_year. Identical labels and titles can still cover different populations, so verify the concept and universe with census_get_variable.
 - On SAIPE and SAHIE, year selects the estimate year. Use years or a list in predicates.YEAR for several estimates. To enumerate all, request YEAR in variables without a year selector. Avoid YEAR="*" on these endpoints.
 - Consecutive 5-year estimates share four years of data. Compare 5-year periods that do not overlap (2015–2019 with 2020–2024), or 1-year with 1-year.
 - Prefer the comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) for change questions: the earlier period is restated in the vintage's dollars, and each line has a significance column ending in SS, marked `*` where the change is statistically significant at 90 percent and empty where it is not.

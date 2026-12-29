@@ -8,6 +8,7 @@
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import type { CensusFlag, CensusVariableValue } from '@/services/census-api/types.js';
+import type { CensusGroup } from '@/services/variable-cache/types.js';
 
 /** One variable's value as the data tools return it in `rows[].variables`. */
 export interface VariableEntry {
@@ -54,18 +55,22 @@ export function variableLabels(
 }
 
 /**
- * The per-code table title (`concept`) map for cross-vintage comparison, omitting codes whose
- * metadata carries no concept (shared columns, conceptless dictionaries, attribute columns).
+ * The table title (`concept`) of each of `variables` for cross-vintage comparison, then the title
+ * of `group` once under its table ID, which every titled column of a table carries. Codes whose
+ * metadata has no concept (shared columns, conceptless dictionaries, attribute columns) are omitted.
  */
 export function variableConcepts(
-  codes: readonly string[],
+  { variables, group }: { group?: CensusGroup; variables: readonly string[] },
   metadata: ReadonlyMap<string, { concept?: string }>,
 ): Record<string, string> {
   const map: Record<string, string> = Object.create(null);
-  for (const code of codes) {
-    const concept = metadata.get(code)?.concept?.trim();
-    if (concept) map[code] = concept;
+  const titleOf = (code: string) => metadata.get(code)?.concept?.trim();
+  for (const code of variables) {
+    const title = titleOf(code);
+    if (title) map[code] = title;
   }
+  const tableTitle = group?.columns.map(titleOf).find(Boolean);
+  if (group && tableTitle) map[group.id] = tableTitle;
   return map;
 }
 

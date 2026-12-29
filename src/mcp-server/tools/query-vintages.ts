@@ -4,16 +4,23 @@
  */
 import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import type { CensusGroup } from '@/services/variable-cache/types.js';
 import { directVtdNotices, geographyFields, type VtdGap } from './ucgid-scope.js';
 
 interface VintageResult {
+  /** Published table title of each code in `variables`, and of `group` under its table ID. */
   concepts: Record<string, string>;
+  /** Table the query requested whole. */
+  group?: CensusGroup;
+  /** Published label of every column the rows key. */
   labels: Record<string, string>;
   level: string;
   notices: string[];
   openScopes: string[];
   ordered: CensusDataRow[];
   rankable: boolean;
+  /** Codes the query named one by one, in the dataset's spelling. */
+  variables: readonly string[];
   vtd?: { gap: VtdGap | undefined };
 }
 
@@ -39,21 +46,46 @@ export function conceptKey(concept: string) {
     .trim();
 }
 
-/** Compare per-year metadata across vintages, including those outside the requested page. */
-function historyChanges(
+/** Metadata that differs between vintages, including those outside the requested page. */
+function changedEntries(
   history: Map<string, Record<string, string>>,
   keyOf: (value: string) => string,
-  noticeFor: (descriptions: string) => string,
 ) {
   const changed: Record<string, Record<string, string>> = Object.create(null);
-  const descriptions: string[] = [];
-  for (const [code, entries] of history) {
-    if (new Set(Object.values(entries).map(keyOf)).size < 2) continue;
-    changed[code] = entries;
-    descriptions.push(`${code} (${Object.keys(entries).join(', ')})`);
+  for (const [code, entries] of history)
+    if (new Set(Object.values(entries).map(keyOf)).size > 1) changed[code] = entries;
+  return Object.keys(changed).length > 0 ? changed : undefined;
+}
+
+/** Most relabelled columns of a requested table the notice names; past it they are counted. */
+const NAMED_COLUMNS = 10;
+
+/**
+ * Name each changed code with its years. Once more than `NAMED_COLUMNS` columns of `counted`
+ * changed, name only the codes it marks as requested, then count the table's columns.
+ */
+function listChanges(
+  changed: Record<string, Record<string, string>>,
+  counted?: { columns: ReadonlySet<string>; id: string; requested: ReadonlySet<string> },
+) {
+  const named = ([code, entries]: [string, Record<string, string>]) =>
+    `${code} (${Object.keys(entries).join(', ')})`;
+  const all = Object.entries(changed);
+  const inTable = all.filter(([code]) => counted?.columns.has(code));
+  if (!counted || inTable.length <= NAMED_COLUMNS) return all.map(named).join('; ');
+  // Counted per set of years, since a table can add or drop columns between vintages.
+  const counts = new Map<string, number>();
+  for (const [, entries] of inTable) {
+    const years = Object.keys(entries).join(', ');
+    counts.set(years, (counts.get(years) ?? 0) + 1);
   }
-  if (!descriptions.length) return;
-  return { changed, notice: noticeFor(descriptions.join('; ')) };
+  return [
+    ...all.filter(([code]) => counted.requested.has(code)).map(named),
+    ...[...counts].map(
+      ([years, count]) =>
+        `${count.toLocaleString('en-US')} ${count === 1 ? 'column' : 'columns'} of ${counted.id} (${years})`,
+    ),
+  ].join('; ');
 }
 
 function recordHistory(
@@ -111,6 +143,7 @@ export async function queryVintages(options: {
   const labels: Record<string, string> = Object.create(null);
   const history = new Map<string, Record<string, string>>();
   const conceptHistory = new Map<string, Record<string, string>>();
+  let table: { columns: Set<string>; id: string; requested: Set<string> } | undefined;
   const gaps: McpError[] = [];
   let totalCount = 0;
   let newest: number | undefined;
@@ -162,6 +195,11 @@ export async function queryVintages(options: {
     if (years && !series) {
       recordHistory(history, year, result.labels);
       recordHistory(conceptHistory, year, result.concepts);
+      if (result.group) {
+        table ??= { columns: new Set(), id: result.group.id, requested: new Set() };
+        for (const code of result.group.columns) table.columns.add(code);
+        for (const code of result.variables) table.requested.add(code);
+      }
     }
     const start = Math.max(0, offset - totalCount);
     const slice = ordered.slice(start, start + limit - page.length);
@@ -183,27 +221,23 @@ export async function queryVintages(options: {
       ...(first.literals && { literals: first.literals }),
     });
   }
-  const changes = historyChanges(
-    history,
-    labelKey,
-    (list) =>
-      `Labels differ by year for ${list}. Check variable_labels_by_year before comparing estimates. A label change alone does not establish a change in meaning.`,
-  );
-  if (changes) notices.push(changes.notice);
-  const concepts = historyChanges(
-    conceptHistory,
-    conceptKey,
-    (list) =>
-      `Table titles differ by year for ${list}. Check variable_concepts_by_year before comparing estimates. A title difference alone does not establish a change in meaning.`,
-  );
-  if (concepts) notices.push(concepts.notice);
+  const changes = changedEntries(history, labelKey);
+  if (changes)
+    notices.push(
+      `Labels differ by year for ${listChanges(changes, table)}. Check variable_labels_by_year before comparing estimates. A label change alone does not establish a change in meaning.`,
+    );
+  const concepts = changedEntries(conceptHistory, conceptKey);
+  if (concepts)
+    notices.push(
+      `Table titles differ by year for ${listChanges(concepts)}. Check variable_concepts_by_year before comparing estimates. A title difference alone does not establish a change in meaning.`,
+    );
   return {
     page,
     year: newest,
     notices,
     labels,
-    changes: changes?.changed,
-    concepts: concepts?.changed,
+    changes,
+    concepts,
     totalCount,
     level,
     openScopes,

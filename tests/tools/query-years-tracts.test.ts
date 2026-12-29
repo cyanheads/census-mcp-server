@@ -8,6 +8,7 @@ import { censusQueryData } from '@/mcp-server/tools/definitions/census-query-dat
 import { conceptKey } from '@/mcp-server/tools/query-vintages.js';
 import { initCensusApiService } from '@/services/census-api/census-api-service.js';
 import { initVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
+import { readVariableLabels } from '../helpers/variable-labels-readback.js';
 
 vi.mock('@/config/server-config.js', () => ({
   activeDiscoveryConfig: () => ({
@@ -31,6 +32,22 @@ const survey = {
   geography_fips: '53033',
   variables: ['S2701_C05_001E', 'S1701_C03_001E'],
 };
+/** `count` relabelled lines of a retitled table, each an estimate and its margin once parsed. */
+const relabelledTable = (id: string, count: number, year: number) =>
+  Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [
+      `${id}_C01_00${i + 1}E`,
+      {
+        label: `Estimate!!${year === 2014 ? 'Insured' : 'Uninsured'}!!Line ${i + 1}`,
+        concept:
+          year === 2014
+            ? 'HEALTH INSURANCE COVERAGE STATUS [6]'
+            : 'Selected Characteristics of Health Insurance Coverage',
+        predicateType: 'int',
+        group: id,
+      },
+    ]),
+  );
 const files: string[] = [];
 const dataCalls: URL[] = [];
 const headers = 'GEOID_TRACT_20|GEOID_TRACT_10|AREALAND_TRACT_20|AREALAND_TRACT_10|AREALAND_PART';
@@ -188,6 +205,23 @@ beforeEach(() => {
               group: 'DP02',
             },
           }),
+          ...(url.pathname.includes('/acs/acs5/subject') && {
+            ...relabelledTable('S2702', 6, year),
+            ...relabelledTable('S2703', 5, year),
+            // Four of its six lines start in 2014.
+            ...relabelledTable('S2704', year < 2014 ? 2 : 6, year),
+          }),
+          ...(url.pathname.includes('/acs/acs1/cprofile') && {
+            [`CP03_${year}_001E`]: {
+              label: `${year} Estimate!!EMPLOYMENT STATUS`,
+              concept:
+                year === 2012
+                  ? 'SELECTED ECONOMIC CHARACTERISTICS'
+                  : 'Comparative Economic Characteristics',
+              predicateType: 'int',
+              group: 'CP03',
+            },
+          }),
           SAEMHI_PT: { label: 'Income', predicateType: 'int' },
           B19013_001E: {
             label: `Income (in ${year} inflation-adjusted dollars)`,
@@ -292,6 +326,17 @@ beforeEach(() => {
       return Response.json([
         ['NAME', 'B27011_001E', 'state', 'county'],
         ['King County, Washington', year === 2014 ? '1000' : '1200', '53', '033'],
+      ]);
+    if (url.pathname.endsWith('/acs/acs1/cprofile'))
+      return Response.json([
+        ['NAME', `CP03_${year}_001E`, 'state', 'county'],
+        ['King County, Washington', '100', '53', '033'],
+      ]);
+    const table = /group\((S270[234])\)/.exec(url.searchParams.get('get') ?? '')?.[1];
+    if (table)
+      return Response.json([
+        ['NAME', `${table}_C01_001E`, `${table}_C01_001M`, 'state', 'county'],
+        ['King County, Washington', year === 2014 ? '1000' : '1200', '50', '53', '033'],
       ]);
     if (url.pathname.endsWith('/subject'))
       return Response.json([
@@ -617,16 +662,14 @@ it('ignores vintage suffixes, inflation dollar years, and missing-concept vintag
   });
   expect(groupConcept.structuredContent).toMatchObject({
     variable_concepts_by_year: {
-      B27011_001E: {
+      B27011: {
         2014: 'HEALTH INSURANCE COVERAGE STATUS AND TYPE BY EMPLOYMENT STATUS BY AGE [1]',
         2024: 'Health Insurance Coverage Status and Type by Employment Status',
       },
     },
-    notice: expect.stringContaining(
-      'Table titles differ by year for B27011_001E (2014, 2024); B27011_001M (2014, 2024).',
-    ),
+    notice: expect.stringContaining('Table titles differ by year for B27011 (2014, 2024).'),
   });
-  expect(text(groupConcept)).toContain('**Variable table titles by year**');
+  expect(text(groupConcept)).toContain('**Table titles by year**');
   expect(text(groupConcept)).toContain(
     'HEALTH INSURANCE COVERAGE STATUS AND TYPE BY EMPLOYMENT STATUS BY AGE \\[1\\]',
   );
@@ -646,6 +689,109 @@ it('ignores vintage suffixes, inflation dollar years, and missing-concept vintag
   expect(conceptKey('MEDIAN INCOME IN 2024 INFLATION-ADJUSTED DOLLARS')).not.toBe(
     conceptKey('MEDIAN INCOME IN INFLATION-ADJUSTED DOLLARS'),
   );
+});
+
+const subjectYears = {
+  dataset: 'acs/acs5/subject',
+  years: [2014, 2024],
+  geography_level: 'county',
+  geography_fips: '53033',
+};
+
+it('reports a retitled group once, whatever the page (#179)', async () => {
+  const input = { ...subjectYears, group: 'S2702', limit: 1 };
+  const titles = {
+    2014: 'HEALTH INSURANCE COVERAGE STATUS [6]',
+    2024: 'Selected Characteristics of Health Insurance Coverage',
+  };
+  for (const offset of [0, 1, 2]) {
+    const r = await runToolContract(censusQueryData, { ...input, offset });
+    const { notice, variable_concepts_by_year, variable_labels, variable_labels_by_year } =
+      r.structuredContent as {
+        notice: string;
+        variable_concepts_by_year: unknown;
+        variable_labels: Record<string, string>;
+        variable_labels_by_year: Record<string, unknown>;
+      };
+    expect(variable_concepts_by_year).toEqual({ S2702: titles });
+    expect(notice).toContain('Table titles differ by year for S2702 (2014, 2024).');
+    expect(notice).toContain('Labels differ by year for 12 columns of S2702 (2014, 2024).');
+    expect(notice).not.toContain('S2702_');
+    expect(Object.keys(variable_labels_by_year)).toHaveLength(12);
+    expect(variable_labels_by_year.S2702_C01_006M).toEqual({
+      2014: 'Margin of Error!!Insured!!Line 6',
+      2024: 'Margin of Error!!Uninsured!!Line 6',
+    });
+    const rendered = text(r);
+    expect(rendered).toContain('**Table titles by year**');
+    expect(rendered).toContain('- **S2702 (2014):** HEALTH INSURANCE COVERAGE STATUS \\[6\\]');
+    expect(rendered).toContain('- **S2702_C01_006M (2024):** Margin of Error!!Uninsured!!Line 6');
+    expect(readVariableLabels(rendered)).toEqual(variable_labels);
+  }
+});
+
+it('names requested codes beside a group, and the columns of one with few changes (#179)', async () => {
+  const beside = await runToolContract(censusQueryData, {
+    ...subjectYears,
+    variables: ['s2702_c01_002e'],
+    group: 'S2702',
+  });
+  expect(beside.structuredContent).toMatchObject({
+    notice: expect.stringMatching(
+      /Labels differ by year for S2702_C01_002E \(2014, 2024\); 12 columns of S2702 \(2014, 2024\)\..*Table titles differ by year for S2702_C01_002E \(2014, 2024\); S2702 \(2014, 2024\)\./,
+    ),
+  });
+  expect(
+    Object.keys(
+      (beside.structuredContent as { variable_concepts_by_year: object }).variable_concepts_by_year,
+    ),
+  ).toEqual(['S2702_C01_002E', 'S2702']);
+
+  const few = await runToolContract(censusQueryData, { ...subjectYears, group: 'S2703' });
+  const { notice } = few.structuredContent as { notice: string };
+  for (let line = 1; line <= 5; line++)
+    for (const suffix of ['E', 'M'])
+      expect(notice).toContain(`S2703_C01_00${line}${suffix} (2014, 2024)`);
+  expect(notice).not.toContain('columns of');
+});
+
+it('counts relabelled columns under the years that publish them (#179)', async () => {
+  const r = await runToolContract(censusQueryData, {
+    ...subjectYears,
+    years: [2012, 2014, 2024],
+    group: 'S2704',
+  });
+  expect(r.structuredContent).toMatchObject({
+    notice: expect.stringContaining(
+      'Labels differ by year for 4 columns of S2704 (2012, 2014, 2024); 8 columns of S2704 (2014, 2024).',
+    ),
+  });
+});
+
+it('compares the titles of a group whose column codes carry the year (#179)', async () => {
+  const input = {
+    dataset: 'acs/acs1/cprofile',
+    geography_level: 'county',
+    geography_fips: '53033',
+    group: 'CP03',
+  };
+  const r = await runToolContract(censusQueryData, { ...input, years: [2012, 2018, 2024] });
+  expect(r.structuredContent).toMatchObject({
+    variable_concepts_by_year: {
+      CP03: {
+        2012: 'SELECTED ECONOMIC CHARACTERISTICS',
+        2018: 'Comparative Economic Characteristics',
+        2024: 'Comparative Economic Characteristics',
+      },
+    },
+    notice: expect.stringContaining('Table titles differ by year for CP03 (2012, 2018, 2024).'),
+  });
+  expect(r.structuredContent).not.toHaveProperty('variable_labels_by_year');
+
+  const same = await runToolContract(censusQueryData, { ...input, years: [2018, 2024] });
+  expect(same.structuredContent).toMatchObject({ totalCount: 2 });
+  expect(same.structuredContent).not.toHaveProperty('variable_concepts_by_year');
+  expect(same.structuredContent).not.toHaveProperty('notice');
 });
 
 it('keeps successful vintages when a predicate exists in only some years (#176)', async () => {

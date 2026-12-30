@@ -568,3 +568,191 @@ it('keeps each recovery once when several releases fail', async () => {
   });
   expect(JSON.stringify(partial.content)).toContain('Use year: 2026');
 });
+
+it('keeps explicit pep/components years and sibling file datasets scoped per release', async () => {
+  const explicit2026 = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    year: 2026,
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(explicit2026.structuredContent).toMatchObject({
+    error: {
+      message:
+        'Geography level "place" does not exist in pep/components (2026). Available levels: us, region, state.',
+      data: {
+        reason: 'geography_not_supported',
+        year: 2026,
+        availableLevels: ['us', 'region', 'state'],
+      },
+    },
+  });
+
+  const explicit2025 = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    year: 2025,
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(explicit2025.structuredContent).toMatchObject({
+    error: {
+      message: `Geography level "place" does not exist in pep/components (2025). Available levels: state, county, ${cbsa}.`,
+      data: {
+        reason: 'geography_not_supported',
+        year: 2025,
+        availableLevels: ['state', 'county', cbsa],
+      },
+    },
+  });
+
+  const years2026Only = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    years: [2026],
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(years2026Only.structuredContent).toMatchObject({
+    error: {
+      message:
+        'Geography level "place" does not exist in pep/components (2026). Available levels: us, region, state.',
+      data: {
+        reason: 'geography_not_supported',
+        year: 2026,
+        availableLevels: ['us', 'region', 'state'],
+      },
+    },
+  });
+
+  const yearsBoth = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    years: [2025, 2026],
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(yearsBoth.structuredContent).toMatchObject({
+    error: {
+      message: expect.stringMatching(
+        /pep\/components \(2025\)\. Available levels: state, county.*pep\/components \(2026\)\. Available levels: us, region, state\./,
+      ),
+      data: { reason: 'geography_not_supported' },
+    },
+  });
+
+  const compareCounty2026 = await runToolContract(censusCompareGeographies, {
+    dataset: 'pep/components',
+    year: 2026,
+    geography_level: 'county',
+    within: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(compareCounty2026.structuredContent).toMatchObject({
+    error: {
+      message:
+        'Geography level "county" does not exist in pep/components (2026). Use year 2025 or omit year to select the latest release for this level. Available levels in 2026: us, region, state.',
+      data: { reason: 'geography_not_supported', year: 2026 },
+    },
+  });
+
+  for (const level of ['state', 'county'] as const) {
+    const subcounty = await runToolContract(censusQueryData, {
+      dataset: 'pep/subcounty',
+      geography_level: level,
+      geography_fips: '*',
+      variables: ['POPESTIMATE2025'],
+    });
+    expect(subcounty.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(
+          'Use year 2010 or 2020 for intercensal estimates, or pep/components for recent estimates.',
+        ),
+        data: { reason: 'geography_not_supported', year: 2025 },
+      },
+    });
+  }
+
+  const subcountyTract = await runToolContract(censusQueryData, {
+    dataset: 'pep/subcounty',
+    geography_level: 'tract',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(subcountyTract.structuredContent).toMatchObject({
+    error: {
+      message:
+        'Geography level "tract" does not exist in pep/subcounty (2025). Available levels: place, county subdivision.',
+      data: { reason: 'geography_not_supported', year: 2025 },
+    },
+  });
+
+  const bpsTract = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    geography_level: 'tract',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['UNITS'],
+  });
+  expect(bpsTract.structuredContent).toMatchObject({
+    error: {
+      message: `Geography level "tract" does not exist in bps (2026). Available levels: state, county, place, ${cbsa}.`,
+      data: { reason: 'geography_not_supported', year: 2026 },
+    },
+  });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(['place', 'tract', 'county subdivision'])(
+  'lists all five pep/components levels with their releases when year is omitted for %s (#196)',
+  async (geography_level) => {
+    const expectedLevels = ['state', 'county', cbsa, 'us', 'region'];
+    const expectedMessage = `Geography level "${geography_level}" does not exist in pep/components. Available levels: state (2025, 2026), county (2025), ${cbsa} (2025), us (2026), region (2026).`;
+
+    const queryResult = await runToolContract(censusQueryData, {
+      dataset: 'pep/components',
+      geography_level,
+      geography_fips: '*',
+      parent_fips: '53',
+      variables: ['POPESTIMATE2025'],
+    });
+    const compareResult = await runToolContract(censusCompareGeographies, {
+      dataset: 'pep/components',
+      geography_level,
+      within: '53',
+      variables: ['POPESTIMATE2025'],
+    });
+
+    for (const result of [queryResult, compareResult]) {
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: expectedMessage,
+          data: {
+            reason: 'geography_not_supported',
+            dataset: 'pep/components',
+            geographyLevel: geography_level,
+            availableLevels: expectedLevels,
+          },
+        },
+      });
+      const errorData = (result.structuredContent as { error: { data: Record<string, unknown> } })
+        .error.data;
+      expect(errorData).not.toHaveProperty('year');
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('pep/components. Available levels:');
+      expect(text).not.toContain('pep/components (2026)');
+      expect(text).toContain('county (2025)');
+      expect(text).toContain(`${cbsa} (2025)`);
+      expect(text).toContain('state (2025, 2026)');
+      expect(text).toContain('us (2026)');
+      expect(text).toContain('region (2026)');
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);

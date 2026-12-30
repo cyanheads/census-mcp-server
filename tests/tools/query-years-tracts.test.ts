@@ -62,6 +62,51 @@ beforeEach(() => {
     const url = new URL(input);
     if (url.hostname === 'www2.census.gov') {
       files.push(url.pathname);
+      if (url.pathname.endsWith('/')) return new Response('<a href="co2612y.txt"></a>');
+      if (url.pathname.includes('/bps/')) {
+        const triples = 'Bldgs,Units,Value,'.repeat(8).slice(0, -1);
+        const header = `Survey,FIPS,FIPS,Region,Division,County\nDate,State,County,Code,Code,Name,${triples}`;
+        const date = url.pathname.endsWith('y.txt')
+          ? '202612'
+          : url.pathname.includes('1990')
+            ? '1990'
+            : '2025';
+        const vals = '4,4,100,1,2,200,1,3,300,1,8,400,4,4,100,1,2,200,1,3,300,0,0,0';
+        return new Response(`${header}\n${date},53,033,4,9,King County,${vals}`);
+      }
+      if (url.pathname.includes('co-est2025-alldata.csv')) {
+        const yrs = [2020, 2021, 2022, 2023, 2024, 2025];
+        const rates = ['BIRTH', 'DEATH', 'NATURALCHG', 'INTERNATIONALMIG', 'DOMESTICMIG', 'NETMIG'];
+        const fields = [
+          'SUMLEV',
+          'REGION',
+          'DIVISION',
+          'STATE',
+          'COUNTY',
+          'STNAME',
+          'CTYNAME',
+          'ESTIMATESBASE2020',
+          ...['POPESTIMATE', 'NPOPCHG', 'BIRTHS', 'DEATHS', ...rates.slice(2), 'RESIDUAL'].flatMap(
+            (prefix) => yrs.map((y) => `${prefix}${y}`),
+          ),
+          'GQESTIMATESBASE2020',
+          ...yrs.map((y) => `GQESTIMATES${y}`),
+          ...rates.flatMap((prefix) => yrs.slice(1).map((y) => `R${prefix}${y}`)),
+        ];
+        const row: Record<string, string> = {
+          SUMLEV: '050',
+          REGION: '4',
+          DIVISION: '9',
+          STATE: '53',
+          COUNTY: '033',
+          STNAME: 'Washington',
+          CTYNAME: 'King County',
+          POPESTIMATE2025: '2344939',
+        };
+        return new Response(
+          [fields.join(','), fields.map((key) => row[key] ?? '').join(',')].join('\n'),
+        );
+      }
       if (url.pathname.endsWith('st06.txt')) return new Response('not found', { status: 404 });
       if (url.pathname.endsWith('st09.txt'))
         return new Response(
@@ -84,25 +129,52 @@ beforeEach(() => {
     }
     const year = Number(url.pathname.split('/')[2]);
     if (url.pathname.endsWith('/variables.json')) dictionaries.push(year);
-    if (url.pathname.endsWith('/geography.json'))
-      return Response.json({
-        fips: [
-          {
-            name: 'county',
-            geoLevelDisplay: '050',
-            requires: ['state'],
-            wildcard: ['state'],
-            optionalWithWCFor: 'state',
-          },
-          {
-            name: 'tract',
-            geoLevelDisplay: '140',
-            requires: ['state', 'county'],
-            wildcard: ['county'],
-            optionalWithWCFor: 'county',
-          },
-        ],
-      });
+    if (url.pathname.endsWith('/geography.json')) {
+      const baseLevels = [
+        {
+          name: 'county',
+          geoLevelDisplay: '050',
+          requires: ['state'],
+          wildcard: ['state'],
+          optionalWithWCFor: 'state',
+        },
+        {
+          name: 'tract',
+          geoLevelDisplay: '140',
+          requires: ['state', 'county'],
+          wildcard: ['county'],
+          optionalWithWCFor: 'county',
+        },
+      ];
+      if (url.pathname.endsWith('/acs/acs5/geography.json')) {
+        const extra = Array.from({ length: 11 }, (_, i) => ({
+          name: `level ${i + 1}`,
+          geoLevelDisplay: String(200 + i),
+        }));
+        return Response.json({
+          fips: [
+            ...baseLevels,
+            ...extra,
+            ...(year >= 2011 ? [{ name: 'zip code tabulation area', geoLevelDisplay: '860' }] : []),
+          ],
+        });
+      }
+      if (url.pathname.endsWith('/dec/pl/geography.json')) {
+        return Response.json({
+          fips: [
+            ...baseLevels,
+            {
+              name: 'voting district',
+              geoLevelDisplay: '700',
+              requires: ['state', 'county'],
+              wildcard: ['county'],
+              optionalWithWCFor: 'county',
+            },
+          ],
+        });
+      }
+      return Response.json({ fips: baseLevels });
+    }
     if (url.pathname.endsWith('/variables.json'))
       return Response.json({
         variables: {
@@ -124,6 +196,11 @@ beforeEach(() => {
           ucgid: { label: 'Census geographies' },
           YEAR: { label: 'Year', predicateType: 'int' },
           ...(url.pathname.includes('pep/charv') && {
+            YEAR: {
+              label: 'Year',
+              predicateType: 'int',
+              required: 'default displayed',
+            },
             MONTH: {
               label: 'Month',
               attributes: 'MONTH_DESC',
@@ -135,6 +212,10 @@ beforeEach(() => {
               ...(year === 2023 && { concept: 'Annual Resident Population Estimates' }),
               predicateType: 'int',
             },
+          }),
+          ...(url.pathname.includes('/dec/pl') && {
+            P001001: { label: 'Total', predicateType: 'int' },
+            VTD: { label: 'Voting District', predicateType: 'string' },
           }),
           ...(url.pathname.includes('/dec/sf1') && {
             P031001: {
@@ -181,10 +262,23 @@ beforeEach(() => {
               predicateType: 'int',
               group: `CB${String(year).slice(2)}00CBP`,
             },
+            EMPSZES: {
+              label: 'Employment size of establishments',
+              attributes: 'EMPSZES_LABEL',
+              predicateType: 'string',
+              required: 'default displayed',
+            },
+            LFO: {
+              label: 'Legal form of organization',
+              attributes: 'LFO_LABEL',
+              predicateType: 'string',
+              required: 'default displayed',
+            },
             ...(year >= 2017
               ? {
                   NAICS2017: {
                     label: '2017 NAICS code',
+                    attributes: 'NAICS2017_LABEL',
                     predicateType: 'string',
                     required: 'default displayed',
                   },
@@ -192,6 +286,7 @@ beforeEach(() => {
               : {
                   NAICS2012: {
                     label: '2012 NAICS code',
+                    attributes: 'NAICS2012_LABEL',
                     predicateType: 'string',
                     required: 'default displayed',
                   },
@@ -288,10 +383,56 @@ beforeEach(() => {
       ]);
     }
     if (url.pathname.endsWith('/cbp')) {
-      const estab = year === 2017 ? '412' : year === 2021 ? '507' : '577';
+      const naicsList = url.searchParams.getAll('NAICS2017');
+      if (naicsList.includes('999999')) return new Response(null, { status: 204 });
+      const getCols = (url.searchParams.get('get') ?? 'NAME,ESTAB').split(',');
+      const defaultCell = (col: string, naicsCode?: string): string => {
+        if (col === 'NAME') return 'King County, Washington';
+        if (col === 'ESTAB') {
+          if (naicsCode === '11') return year === 2021 ? '85' : '90';
+          if (naicsCode === '21') return year === 2021 ? '14' : '15';
+          if (naicsCode === '22') return year === 2021 ? '44' : '46';
+          return year === 2017 ? '412' : year === 2021 ? '507' : '577';
+        }
+        if (col === 'EMPSZES_LABEL') return 'All establishments';
+        if (col === 'LFO_LABEL') return 'All establishments';
+        if (col === 'NAICS2017_LABEL') {
+          const labels: Record<string, string> = {
+            '11': 'Agriculture, forestry, fishing and hunting',
+            '21': 'Mining, quarrying, and oil and gas extraction',
+            '22': 'Utilities',
+          };
+          return (naicsCode && labels[naicsCode]) || 'Total for all sectors';
+        }
+        if (col === 'NAICS2012_LABEL') return 'Total for all sectors';
+        return '0';
+      };
+      if (naicsList.length > 1) {
+        return Response.json([
+          [...getCols, 'NAICS2017', 'state', 'county'],
+          ...naicsList.map((code) => [
+            ...getCols.map((col) => defaultCell(col, code)),
+            code,
+            '53',
+            '033',
+          ]),
+        ]);
+      }
       return Response.json([
-        ['NAME', 'ESTAB', 'state', 'county'],
-        ['King County, Washington', estab, '53', '033'],
+        [...getCols, 'state', 'county'],
+        [...getCols.map((col) => defaultCell(col)), '53', '033'],
+      ]);
+    }
+    if (url.pathname.endsWith('/dec/pl') && url.searchParams.has('ucgid')) {
+      return Response.json([
+        ['NAME', 'P001001', 'VTD', 'ucgid'],
+        ['Twiggs Precinct', '500', 'JV/W', '7000000US13289000001'],
+      ]);
+    }
+    if (url.searchParams.get('for')?.startsWith('zip code tabulation area:')) {
+      return Response.json([
+        ['NAME', 'B01003_001E', 'zip code tabulation area'],
+        ['ZCTA5 98101', '14500', '98101'],
       ]);
     }
     if (url.pathname.endsWith('/acs/acs5/profile'))
@@ -987,3 +1128,290 @@ it('keeps conceptKey normalization linear across large inputs', () => {
     }
   }
 }, 0);
+
+const PREDICATE_RECOVERY =
+  'Remove the unrecognized key. Call census_search_variables on this dataset and year for the codes it does define — predicate names are vintage-specific, so NAICS2017 and NAICS2022 belong to different years.';
+const GEOGRAPHY_RECOVERY =
+  'Call census_list_geographies to see supported geography levels for this dataset.';
+
+it('keeps scalar, single-year years[], and timeseries notices/hints intact (characterization)', async () => {
+  const singleYearPredicate = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2016],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '72' },
+  });
+  expect(singleYearPredicate.structuredContent).toMatchObject({
+    error: {
+      data: {
+        reason: 'predicate_not_supported',
+        recovery: { hint: PREDICATE_RECOVERY },
+      },
+    },
+  });
+  expect(text(singleYearPredicate)).not.toContain('For 2016:');
+
+  const scalarCbp = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    year: 2021,
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '72' },
+  });
+  const scalarNotice = (scalarCbp.structuredContent as { notice?: string }).notice ?? '';
+  expect(scalarNotice).toContain('cbp (2021) filters on dimensions this query left unset');
+  expect(scalarNotice).not.toMatch(/^2021: /);
+
+  const seriesResult = await runToolContract(censusQueryData, {
+    dataset: 'timeseries/poverty/saipe',
+    years: [2014, 2024],
+    geography_level: 'county',
+    geography_fips: '53033,53999',
+    variables: ['SAEMHI_PT'],
+  });
+  const seriesNotice = (seriesResult.structuredContent as { notice?: string }).notice ?? '';
+  expect(seriesNotice).toContain('No row came back for 1 of the 2 geography_fips codes: 53999.');
+  expect(seriesNotice).not.toMatch(/^(2014|2024): /);
+});
+
+it('falls back to declared errors[] recovery for predicate_not_supported and geography_not_supported gaps (#194)', async () => {
+  // Partial-success API predicate_not_supported collapses shared recovery across failing years.
+  const partialPredicate = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2015, 2016, 2018],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '72' },
+  });
+  const partialPredicateNotice =
+    (partialPredicate.structuredContent as { notice?: string }).notice ?? '';
+  expect(partialPredicate.structuredContent).toMatchObject({
+    totalCount: 1,
+    rows: [{ year: 2018 }],
+  });
+  expect(partialPredicateNotice).toContain('NAICS2017 is not a variable in cbp (2015).');
+  expect(partialPredicateNotice).toContain('NAICS2017 is not a variable in cbp (2016).');
+  expect(partialPredicateNotice).toContain(`For 2015-2016: ${PREDICATE_RECOVERY}`);
+  expect(partialPredicateNotice.match(/Remove the unrecognized key/g)).toHaveLength(1);
+  expect(text(partialPredicate)).toContain(`For 2015-2016: ${PREDICATE_RECOVERY}`);
+  expect(dataCalls).toHaveLength(1);
+
+  // Uniform multi-year all-fail keeps predicate_not_supported reason and collapses the declared hint.
+  const uniformAllFail = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2016, 2018],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { BAD: '1' },
+  });
+  expect(uniformAllFail.structuredContent).toMatchObject({
+    error: {
+      data: {
+        reason: 'predicate_not_supported',
+        recovery: { hint: `For 2016, 2018: ${PREDICATE_RECOVERY}` },
+      },
+    },
+  });
+  expect(text(uniformAllFail)).toContain(`For 2016, 2018: ${PREDICATE_RECOVERY}`);
+
+  // Mixed multi-year all-fail (predicate_not_supported + no_data) preserves BOTH hints.
+  const mixedAllFail = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2016, 2018],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '999999' },
+  });
+  const mixedHint =
+    (mixedAllFail.structuredContent as { error?: { data?: { recovery?: { hint?: string } } } })
+      .error?.data?.recovery?.hint ?? '';
+  expect(mixedAllFail.structuredContent).toMatchObject({
+    error: { data: { reason: 'predicate_not_supported' } },
+  });
+  expect(mixedHint).toContain(`For 2016: ${PREDICATE_RECOVERY}`);
+  expect(mixedHint).toContain('For 2018:');
+  expect(text(mixedAllFail)).toContain(`For 2016: ${PREDICATE_RECOVERY}`);
+  expect(text(mixedAllFail)).toContain('For 2018:');
+
+  // Partial-success API geography_not_supported (>12 levels, no levels listed in message).
+  const acsGeo = await runToolContract(censusQueryData, {
+    dataset: 'acs/acs5',
+    years: [2009, 2010, 2011],
+    geography_level: 'zip code tabulation area',
+    geography_fips: '98101',
+    variables: ['B01003_001E'],
+  });
+  const acsGeoNotice = (acsGeo.structuredContent as { notice?: string }).notice ?? '';
+  expect(acsGeo.structuredContent).toMatchObject({
+    totalCount: 1,
+    rows: [{ year: 2011 }],
+  });
+  expect(acsGeoNotice).toContain('It publishes 13 geography levels.');
+  expect(acsGeoNotice).toContain(`For 2009-2010: ${GEOGRAPHY_RECOVERY}`);
+  expect(acsGeoNotice.match(/census_list_geographies/g)).toHaveLength(1);
+  expect(text(acsGeo)).toContain(`For 2009-2010: ${GEOGRAPHY_RECOVERY}`);
+
+  // Partial-success file-dataset geography_not_supported: bps [1989, 1990] county and pep/components [2025, 2026] county.
+  const bpsGeo = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    years: [1989, 1990],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['UNITS'],
+  });
+  const bpsGeoNotice = (bpsGeo.structuredContent as { notice?: string }).notice ?? '';
+  expect(bpsGeo.structuredContent).toMatchObject({
+    totalCount: 1,
+    rows: [{ year: 1990 }],
+  });
+  expect(bpsGeoNotice).toContain('County permit files start in 1990');
+  expect(bpsGeoNotice).toContain(`For 1989: ${GEOGRAPHY_RECOVERY}`);
+  expect(text(bpsGeo)).toContain(`For 1989: ${GEOGRAPHY_RECOVERY}`);
+
+  const pepGeo = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    years: [2025, 2026],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['POPESTIMATE2025'],
+  });
+  const pepGeoNotice = (pepGeo.structuredContent as { notice?: string }).notice ?? '';
+  expect(pepGeo.structuredContent).toMatchObject({
+    totalCount: 1,
+    rows: [{ year: 2025 }],
+  });
+  expect(pepGeoNotice).toContain(`For 2026: ${GEOGRAPHY_RECOVERY}`);
+  expect(text(pepGeo)).toContain(`For 2026: ${GEOGRAPHY_RECOVERY}`);
+});
+
+it('groups repeated per-vintage notices per item while preserving data years and splits (#197)', async () => {
+  // Identical notices across contiguous range collapse under one year-range prefix.
+  const contiguous = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2021, 2022, 2023],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: ['11', '21', '22'] },
+    sort_by: 'ESTAB',
+  });
+  const contiguousNotice = (contiguous.structuredContent as { notice?: string }).notice ?? '';
+  expect(contiguousNotice).toContain('2021-2023: Categories are ordered by ESTAB descending');
+  expect(contiguousNotice).toContain('cbp filters on dimensions this query left unset');
+  expect(contiguousNotice).toContain(
+    'The query returns the published combinations for the listed predicates.',
+  );
+  expect(contiguousNotice.match(/Categories are ordered by ESTAB/g)).toHaveLength(1);
+  expect(contiguousNotice.match(/filters on dimensions this query left unset/g)).toHaveLength(1);
+  expect(contiguousNotice.match(/published combinations for the listed predicates/g)).toHaveLength(
+    1,
+  );
+  expect(contiguousNotice).not.toContain('cbp (2021)');
+  expect(contiguousNotice).not.toContain('cbp (2022)');
+  expect(contiguousNotice).not.toContain('cbp (2023)');
+  expect(text(contiguous)).toContain('2021-2023: Categories are ordered by ESTAB descending');
+
+  // Offset past the end and clamped limit keep grouped per-vintage notices alongside global notices.
+  const pastEnd = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2021, 2022],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: ['11', '21', '22'] },
+    sort_by: 'ESTAB',
+    offset: 100,
+    limit: 600,
+  });
+  const pastNotice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+  expect(pastEnd.structuredContent).toMatchObject({ totalCount: 6, rows: [] });
+  expect(pastNotice).toContain('2021-2022: Categories are ordered by ESTAB descending');
+  expect(pastNotice).toContain('500');
+  expect(pastNotice).toContain('offset 100 is past the last');
+
+  // Substantive split + non-contiguous collapse: 2016 (NAICS2012) vs 2018, 2021 (NAICS2017).
+  const split = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2016, 2018, 2021],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+  });
+  const splitNotice = (split.structuredContent as { notice?: string }).notice ?? '';
+  expect(splitNotice).toContain('2016: cbp filters on dimensions this query left unset');
+  expect(splitNotice).toContain('NAICS2012 (2012 NAICS code)');
+  expect(splitNotice).toContain('2018, 2021: cbp filters on dimensions this query left unset');
+  expect(splitNotice).toContain('NAICS2017 (2017 NAICS code)');
+  expect(splitNotice).not.toContain('cbp (2016)');
+  expect(splitNotice).not.toContain('cbp (2018)');
+  expect(splitNotice).not.toContain('cbp (2021)');
+  expect(splitNotice.match(/NAICS2017 \(2017 NAICS code\)/g)).toHaveLength(1);
+  expect(text(split)).toContain('2018, 2021: cbp filters on dimensions this query left unset');
+
+  // Per-item split + collapse: pep/charv [2023, 2025] unset YEAR splits {"YEAR": "2023"} vs {"YEAR": "2025"}
+  // while collapsing the shared MONTH split under 2023, 2025:.
+  const pepCharv = await runToolContract(censusQueryData, {
+    dataset: 'pep/charv',
+    years: [2023, 2025],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['POP'],
+  });
+  const pepNotice = (pepCharv.structuredContent as { notice?: string }).notice ?? '';
+  expect(pepNotice).toContain('2023: pep/charv filters on dimensions this query left unset');
+  expect(pepNotice).toContain('{"YEAR": "2023"}');
+  expect(pepNotice).toContain('2025: pep/charv filters on dimensions this query left unset');
+  expect(pepNotice).toContain('{"YEAR": "2025"}');
+  expect(pepNotice).toContain(
+    '2023, 2025: Each geography came back on 2 rows, one per record pep/charv publishes for it',
+  );
+  expect(pepNotice.match(/Each geography came back on 2 rows/g)).toHaveLength(1);
+  expect(pepNotice).not.toContain('pep/charv (2023)');
+  expect(pepNotice).not.toContain('pep/charv (2025)');
+  expect(text(pepCharv)).toContain('2023, 2025: Each geography came back on 2 rows');
+
+  // BPS YTD preserves data year ("January–December 2026") under 2026:.
+  const bpsYtd = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    years: [2025, 2026],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['UNITS'],
+  });
+  const bpsYtdNotice = (bpsYtd.structuredContent as { notice?: string }).notice ?? '';
+  expect(bpsYtdNotice).toContain('2026: Year-to-date permit totals cover January–December 2026.');
+
+  // directVtdNotices collapses across dec/pl [2000, 2010] under 2000, 2010:.
+  const vtd = await runToolContract(censusQueryData, {
+    dataset: 'dec/pl',
+    years: [2000, 2010],
+    ucgid: 'pseudo(0500000US13289$7000000)',
+    variables: ['P001001'],
+  });
+  const vtdNotice = (vtd.structuredContent as { notice?: string }).notice ?? '';
+  expect(vtdNotice).toContain(
+    '2000, 2010: The Census API rejects a period or slash in a direct voting district query.',
+  );
+  expect(vtdNotice.match(/period or slash in a direct voting district query/g)).toHaveLength(1);
+
+  // Combined #194 gap + #197 grouped per-vintage notices on cbp [2016, 2018, 2021].
+  const combined = await runToolContract(censusQueryData, {
+    dataset: 'cbp',
+    years: [2016, 2018, 2021],
+    geography_level: 'county',
+    geography_fips: '53033',
+    variables: ['ESTAB'],
+    predicates: { NAICS2017: '72' },
+  });
+  const combinedNotice = (combined.structuredContent as { notice?: string }).notice ?? '';
+  expect(combinedNotice).toContain('NAICS2017 is not a variable in cbp (2016).');
+  expect(combinedNotice).toContain(`For 2016: ${PREDICATE_RECOVERY}`);
+  expect(combinedNotice).toContain('2018, 2021: cbp filters on dimensions this query left unset');
+  expect(combinedNotice.match(/filters on dimensions this query left unset/g)).toHaveLength(1);
+});

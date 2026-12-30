@@ -19,6 +19,7 @@ import {
 import {
   fileCoverageHint,
   misplacedCodeHint,
+  permitOfficeCountyHint,
   permitOfficeHint,
 } from '@/mcp-server/tools/geography-recovery.js';
 import {
@@ -80,7 +81,7 @@ import {
 import { censusCallContext } from '@/services/census-api/census-request.js';
 import { availableYearsHint, levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow, SuppliedParent } from '@/services/census-api/types.js';
-import { isFileDataset } from '@/services/census-files/census-files.js';
+import { fileLevelsAcrossReleases, isFileDataset } from '@/services/census-files/census-files.js';
 import { releaseCoverage } from '@/services/census-files/population.js';
 import {
   describeTractMatchGaps,
@@ -948,6 +949,7 @@ export const censusQueryData = tool('census_query_data', {
     }
     const offset = input.offset ?? 0;
     const combined = await queryVintages({
+      dataset,
       years,
       series,
       vintages,
@@ -955,6 +957,13 @@ export const censusQueryData = tool('census_query_data', {
       limit,
       offset,
       signal: ctx.signal,
+      gapRecoveries: {
+        variable_not_found: ctx.recoveryFor('variable_not_found').recovery?.hint,
+        predicate_not_supported: ctx.recoveryFor('predicate_not_supported').recovery?.hint,
+        no_data: ctx.recoveryFor('no_data').recovery?.hint,
+        geography_not_supported: ctx.recoveryFor('geography_not_supported').recovery?.hint,
+        ucgid_not_supported: ctx.recoveryFor('ucgid_not_supported').recovery?.hint,
+      },
       async load(year) {
         const vintage: Vintage = { dataset, year };
         const variableCacheService = getVariableCacheService();
@@ -1040,14 +1049,27 @@ export const censusQueryData = tool('census_query_data', {
               );
 
         if (check.status === 'level_not_supported') {
+          const releaseLevels =
+            dataset === 'pep/components' && input.year === undefined && !years
+              ? fileLevelsAcrossReleases('pep/components')
+              : undefined;
+          const availableLevels = releaseLevels
+            ? releaseLevels.map((entry) => entry.name)
+            : check.availableLevels;
           throw ctx.fail(
             'geography_not_supported',
-            levelNotSupportedMessage(level, dataset, year, check.availableLevels),
+            levelNotSupportedMessage(
+              level,
+              dataset,
+              releaseLevels ? undefined : year,
+              availableLevels,
+              releaseLevels,
+            ),
             {
               dataset,
-              year,
+              ...(releaseLevels ? {} : { year }),
               geographyLevel: level,
-              availableLevels: check.availableLevels,
+              availableLevels,
             },
           );
         }
@@ -1357,7 +1379,11 @@ export const censusQueryData = tool('census_query_data', {
           dataset,
           year,
         };
-        const { rows, sources } = await queryDataWithSources(apiService, request, upstream);
+        const { rows, sources, stateHasRows } = await queryDataWithSources(
+          apiService,
+          request,
+          upstream,
+        );
         const office = permitOfficeHint(
           dataset,
           level,
@@ -1407,7 +1433,23 @@ export const censusQueryData = tool('census_query_data', {
               vintage,
             ),
           });
-          if (office)
+          // A state the vintage publishes no values for — as the code, the parent, or a GEOID's — is
+          // the whole cause of the empty geography when it is every state the call names, and leads the
+          // guidance otherwise. Evaluated ahead of permit-office recovery so unpublished territories
+          // explain their coverage gap rather than returning place-FIPS advice.
+          const territory = explainTerritoryMisses(
+            vintage,
+            statesNamedBy(level, reading, vintage),
+            (code) => code,
+          );
+          const explained = territory !== undefined && territory.unexplained.length === 0;
+          if (!explained && office) {
+            const hint =
+              geographyFips === '*' && boundary
+                ? boundary.text
+                : geographyFips === '*' && countyFips && countyFips !== '*' && stateHasRows
+                  ? permitOfficeCountyHint('county_fips', countyFips, parentFips, year)
+                  : [territory?.text, boundary?.text, office].filter(Boolean).join(' ');
             throw ctx.fail(
               'no_data',
               `No data returned for ${level} in ${dataset} (${year}).`,
@@ -1415,26 +1457,19 @@ export const censusQueryData = tool('census_query_data', {
                 dataset,
                 year,
                 geographyLevel: level,
-                recovery: { hint: boundary ? `${boundary.text} ${office}` : office },
+                recovery: { hint },
               },
               boundary && { literals: boundary.literals },
             );
+          }
           // A GEOID sent as written because it names another parent is a certain cause, named with the
           // call that reaches it; the width guidance after it also offers the GEOID form.
           const conflicts = describeGeoidConflicts(level, reading.members);
           const geoidForm = describeGeoidForm(level, vintage);
-          // A state the vintage publishes no values for — as the code, the parent, or a GEOID's — is
-          // the whole cause of the empty geography when it is every state the call names, and leads the
-          // guidance otherwise. The predicate guidance follows it: all of it beside a state left
+          // The predicate guidance follows territory coverage: all of it beside a state left
           // unexplained, and only the check of the values sent when the reason covers every state,
           // since a value that exists nowhere is a fault of its own while setting a dimension or
           // switching tables cannot fill a state the vintage does not publish.
-          const territory = explainTerritoryMisses(
-            vintage,
-            statesNamedBy(level, reading, vintage),
-            (code) => code,
-          );
-          const explained = territory !== undefined && territory.unexplained.length === 0;
           const fileCoverage = fileCoverageHint(dataset, level, year);
           const hint = explained
             ? [

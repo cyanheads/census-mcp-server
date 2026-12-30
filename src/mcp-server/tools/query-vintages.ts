@@ -99,27 +99,50 @@ function recordHistory(
   }
 }
 
-const GAPS = new Set([
+const GAP_REASONS = [
   'variable_not_found',
   'predicate_not_supported',
   'no_data',
   'geography_not_supported',
   'ucgid_not_supported',
-]);
+] as const;
+
+/** Error reasons treated as per-vintage gaps when querying multiple years. */
+export type GapReason = (typeof GAP_REASONS)[number];
+
+const GAPS = new Set<string>(GAP_REASONS);
+
+function isGapReason(value: unknown): value is GapReason {
+  return typeof value === 'string' && GAPS.has(value);
+}
 
 /**
  * The next step of each vintage that failed. Steps alike but for the "(2019)" naming their vintage
  * are given once, under every year they apply to.
  */
-function gapRecoveries(gaps: ReadonlyArray<{ year: number; error: McpError }>) {
+function gapRecoveries(
+  gaps: ReadonlyArray<{ year: number; reason: GapReason; error: McpError }>,
+  fallback?: Partial<Record<GapReason, string | undefined>>,
+) {
   const steps = new Map<string, number[]>();
-  for (const { year, error } of gaps) {
-    const hint = (error.data?.recovery as { hint?: string } | undefined)?.hint;
+  for (const { year, reason, error } of gaps) {
+    const hint =
+      (error.data?.recovery as { hint?: string } | undefined)?.hint || fallback?.[reason];
     if (!hint) continue;
     const step = hint.replaceAll(` (${year})`, '');
     steps.set(step, [...(steps.get(step) ?? []), year]);
   }
   return [...steps].map(([step, years]) => `For ${formatYears(years)}: ${step}`);
+}
+
+/**
+ * Collapse per-vintage notices that differ only by `<dataset> (<year>)` into one entry per shared
+ * year set, preserving first-seen order of both notices and year groups.
+ */
+function groupVintageNotices(perNotice: ReadonlyMap<string, number[]>) {
+  return [...Map.groupBy(perNotice, ([, entryYears]) => formatYears(entryYears))].map(
+    ([label, items]) => `${label}: ${items.map(([text]) => text).join(' ')}`,
+  );
 }
 
 /** Bound concurrent downloads and live row sets independently of the shared dictionary cache. */
@@ -142,6 +165,7 @@ async function* loadVintages(
 
 /** Each call loads one vintage, or all requested estimate years from a single timeseries endpoint. */
 export async function queryVintages(options: {
+  dataset: string;
   vintages: number[];
   availability: string | undefined;
   years: number[] | undefined;
@@ -149,9 +173,10 @@ export async function queryVintages(options: {
   offset: number;
   limit: number;
   signal: AbortSignal;
+  gapRecoveries?: Record<GapReason, string | undefined>;
   load: (year: number) => Promise<VintageResult>;
 }) {
-  const { years, series, offset, limit, signal } = options;
+  const { dataset, years, series, offset, limit, signal } = options;
   const page: Array<{ row: CensusDataRow; year: number }> = [];
   const notices: string[] = options.availability ? [options.availability] : [];
   const sources: FileSource[] = [];
@@ -159,7 +184,8 @@ export async function queryVintages(options: {
   const history = new Map<string, Record<string, string>>();
   const conceptHistory = new Map<string, Record<string, string>>();
   let table: { columns: Set<string>; id: string; requested: Set<string> } | undefined;
-  const gaps: Array<{ year: number; error: McpError }> = [];
+  const gaps: Array<{ year: number; reason: GapReason; error: McpError }> = [];
+  const vintageNotices = new Map<string, number[]>();
   let totalCount = 0;
   let newest: number | undefined;
   let openScopes: string[] = [];
@@ -173,14 +199,14 @@ export async function queryVintages(options: {
     if (outcome.status === 'rejected') {
       const error: unknown = outcome.reason;
       if (signal.aborted || !years || !(error instanceof McpError)) throw error;
-      const reason = String(error.data?.reason);
+      const reason = error.data?.reason;
       // A dataset-wide predicate refusal (file datasets, no vintage year) cannot succeed in any year.
       if (
-        !GAPS.has(reason) ||
+        !isGapReason(reason) ||
         (reason === 'predicate_not_supported' && error.data?.year === undefined)
       )
         throw error;
-      gaps.push({ year, error });
+      gaps.push({ year, reason, error });
       notices.push(
         error.message.includes(`(${year})`) ? error.message : `${year}: ${error.message}`,
       );
@@ -224,15 +250,24 @@ export async function queryVintages(options: {
     if (result.vtd)
       result.notices.push(...directVtdNotices(slice.map(geographyFields), result.vtd.gap));
     if (result.notices.length) {
-      const notice = result.notices.join(' ');
-      notices.push(years && !series ? `${year}: ${notice}` : notice);
+      if (years && !series) {
+        const vintageStamp = `${dataset} (${year})`;
+        for (const text of result.notices) {
+          const normalized = text.replaceAll(vintageStamp, dataset);
+          const seen = vintageNotices.get(normalized);
+          if (!seen) vintageNotices.set(normalized, [year]);
+          else if (seen.at(-1) !== year) seen.push(year);
+        }
+      } else {
+        notices.push(result.notices.join(' '));
+      }
     }
   }
   if (newest === undefined) {
     const first = gaps[0]?.error;
     if (!first) throw new Error('Expected a vintage result or a typed Census error.');
     if (gaps.length === 1 && !options.availability) throw first;
-    const hint = gapRecoveries(gaps).join(' ');
+    const hint = gapRecoveries(gaps, options.gapRecoveries).join(' ');
     const literals = [...new Set(gaps.flatMap(({ error }) => error.literals ?? []))];
     throw new McpError(
       first.code,
@@ -241,7 +276,8 @@ export async function queryVintages(options: {
       { cause: first, ...(literals.length > 0 && { literals }) },
     );
   }
-  notices.push(...gapRecoveries(gaps));
+  notices.push(...gapRecoveries(gaps, options.gapRecoveries));
+  notices.push(...groupVintageNotices(vintageNotices));
   const changes = changedEntries(history, labelKey);
   if (changes)
     notices.push(

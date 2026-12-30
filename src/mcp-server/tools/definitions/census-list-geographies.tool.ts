@@ -7,8 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCensusApiService } from '@/services/census-api/census-api-service.js';
 import type { CensusGeographyLevel } from '@/services/census-api/types.js';
-import { fileLevels } from '@/services/census-files/census-files.js';
-import { POPULATION_FILES } from '@/services/census-files/population.js';
+import { fileLevelsAcrossReleases } from '@/services/census-files/census-files.js';
 import {
   getVariableCacheService,
   latestYearOf,
@@ -126,20 +125,10 @@ export const censusListGeographies = tool('census_list_geographies', {
     ctx.log.info('Listing geography levels', { dataset, year });
 
     // Only components chooses a default release per level. API hierarchies must stay separate.
-    let levels: (CensusGeographyLevel & { releases?: number[] })[];
-    if (dataset === 'pep/components' && input.year === undefined) {
-      const byName = new Map<string, CensusGeographyLevel & { releases: number[] }>();
-      for (const release of POPULATION_FILES[dataset].keys()) {
-        for (const level of fileLevels(dataset, release)) {
-          const existing = byName.get(level.name);
-          if (existing) existing.releases.push(release);
-          else byName.set(level.name, { ...level, releases: [release] });
-        }
-      }
-      levels = [...byName.values()];
-    } else {
-      levels = await getCensusApiService().fetchGeographyLevels(dataset, year, ctx);
-    }
+    const levels: (CensusGeographyLevel & { releases?: number[] })[] =
+      dataset === 'pep/components' && input.year === undefined
+        ? fileLevelsAcrossReleases('pep/components')
+        : await getCensusApiService().fetchGeographyLevels(dataset, year, ctx);
 
     if (levels.length === 0) {
       // A listed year that 404s means the catalog drifted from the API: naming it as available

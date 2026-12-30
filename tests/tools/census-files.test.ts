@@ -366,6 +366,76 @@ it('names the county filter as one reason a valid office is left out', async () 
   });
   expect(JSON.stringify(unscoped.structuredContent)).toContain('53999999');
   expect(JSON.stringify(unscoped.structuredContent)).not.toContain('assigned county');
+
+  // Characterization: named-office calls with an unmatched county keep the assigned-county + office hint.
+  const namedQuery = await runToolContract(censusQueryData, {
+    ...permits,
+    geography_fips: '5363000',
+    parent_fips: '53',
+    county_fips: '999',
+  });
+  expect(namedQuery.structuredContent).toMatchObject({
+    error: {
+      data: {
+        reason: 'no_data',
+        recovery: { hint: expect.stringContaining('county_fips "999" keeps only offices') },
+      },
+    },
+  });
+  expect(JSON.stringify(namedQuery.content)).toContain('assigned county');
+  expect(JSON.stringify(namedQuery.content)).toContain('survey ID');
+
+  const namedCompare = await runToolContract(censusCompareGeographies, {
+    ...permits,
+    within: 'WA',
+    within_county: '999',
+    geographies: ['53475000'],
+  });
+  expect(namedCompare.structuredContent).toMatchObject({
+    error: {
+      data: {
+        reason: 'no_data',
+        recovery: { hint: expect.stringContaining('within_county "999" keeps only offices') },
+      },
+    },
+  });
+  expect(JSON.stringify(namedCompare.content)).toContain('assigned county');
+  expect(JSON.stringify(namedCompare.content)).toContain('survey ID');
+
+  // Characterization: wildcard county "*" is treated as omitted and returns every state office.
+  const starCounty = await runToolContract(censusQueryData, {
+    ...permits,
+    geography_fips: '*',
+    parent_fips: '53',
+    county_fips: '*',
+  });
+  expect(starCounty.structuredContent).toMatchObject({ totalCount: 2 });
+
+  // Characterization: census_compare_geographies reports territory coverage gaps ahead of office advice.
+  vi.stubGlobal('fetch', async (url: string) => {
+    const year = url.match(/(\d{4})a\.txt$/)?.[1] ?? '2024';
+    return new Response(
+      `${officeHeader}\n${year},53,475000,033,2505,63000,00000,1,2,3,,,98104,4,9,12,Seattle,${estimates}`,
+    );
+  });
+  for (const [year, within, territory] of [
+    [2024, '66', 'Guam (state 66)'],
+    [2020, '72', 'Puerto Rico (state 72)'],
+  ] as const) {
+    const gap = await runToolContract(censusCompareGeographies, {
+      ...permits,
+      year,
+      within,
+      within_county: '999',
+    });
+    expect(gap.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'no_data', recovery: { hint: expect.stringContaining(territory) } },
+      },
+    });
+    expect(JSON.stringify(gap.content)).toContain(territory);
+    expect(JSON.stringify(gap.content)).not.toContain('within_county');
+  }
 });
 
 it.each([
@@ -402,9 +472,256 @@ it.each([
       expect(text).toContain('record.COUNTY');
       expect(text).not.toContain('Tracts and county subdivisions');
       expect(text).not.toContain('assigned county');
+      expect(text).not.toContain('A published place FIPS');
+      expect(text).not.toContain('survey ID');
     }
   },
 );
+
+it('names an unmatched county filter on wildcard and unfiltered permit office calls (#195)', async () => {
+  const officeHeader2005 = `Survey,State,6-Digit,County,Census Place,Pop,CSA,CBSA,Footnote,Central,Zip,Region,Months Rep,Place\nDate,Code,ID,Code,Code,,Code,Code,Code,City,Code,Code,Months Rep,Name,${triples}`;
+  const request = vi.fn(async (input: string) => {
+    const url = String(input);
+    const year = url.match(/(\d{4})a\.txt$/)?.[1] ?? '2024';
+    if (year === '2005') {
+      return new Response(
+        `${officeHeader2005}\n2005,53,475000,033,2505,1,2,3,,,98104,4,12,Seattle,${estimates}`,
+      );
+    }
+    const state = url.includes('Northeast') ? '09' : '53';
+    const county = state === '09' ? (Number(year) >= 2023 ? '110' : '009') : '033';
+    const name = state === '09' ? 'Bridgeport' : 'Seattle';
+    return new Response(
+      `${officeHeader}\n${year},${state},475000,${county},2505,63000,00000,1,2,3,,,98104,4,9,12,${name},${estimates}`,
+    );
+  });
+  vi.stubGlobal('fetch', request);
+
+  // Wildcard query + unfiltered compare with 3-digit, 1-digit, and 2-digit county codes.
+  for (const [raw, padded] of [
+    ['999', '999'],
+    ['2', '002'],
+    ['98', '098'],
+  ] as const) {
+    const q = await runToolContract(censusQueryData, {
+      ...permits,
+      year: 2024,
+      geography_fips: '*',
+      parent_fips: '53',
+      county_fips: raw,
+    });
+    expect(q.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: {
+            hint: `No permit offices in state 53 matched county_fips "${padded}" in bps (2024). Check the 3-digit county FIPS with census_resolve_geography, or omit county_fips to list all offices in state 53 with their county in record.COUNTY.`,
+          },
+        },
+      },
+    });
+    const qText = JSON.stringify(q.content);
+    expect(qText).toContain(`county_fips \\"${padded}\\"`);
+    expect(qText).toContain('bps (2024)');
+    expect(qText).not.toContain('A published place FIPS');
+    expect(qText).not.toContain('survey ID');
+    expect(qText).not.toContain('assigned county');
+
+    const c = await runToolContract(censusCompareGeographies, {
+      ...permits,
+      year: 2024,
+      within: 'WA',
+      within_county: raw,
+    });
+    expect(c.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: {
+            hint: `No permit offices in state 53 matched within_county "${padded}" in bps (2024). Check the 3-digit county FIPS with census_resolve_geography, or omit within_county to list all offices in state 53 with their county in record.COUNTY.`,
+          },
+        },
+      },
+    });
+    const cText = JSON.stringify(c.content);
+    expect(cText).toContain(`within_county \\"${padded}\\"`);
+    expect(cText).toContain('bps (2024)');
+    expect(cText).not.toContain('A published place FIPS');
+    expect(cText).not.toContain('survey ID');
+    expect(cText).not.toContain('assigned county');
+  }
+  // All 6 probes above reused the cached we2024a.txt download (zero extra fetches for stateHasRows).
+  expect(request).toHaveBeenCalledTimes(1);
+
+  // Pre-2007 wildcard + unfiltered compare name the county filter without pre-2007 place-FIPS text.
+  for (const [result, field] of [
+    [
+      await runToolContract(censusQueryData, {
+        ...permits,
+        year: 2005,
+        geography_fips: '*',
+        parent_fips: '53',
+        county_fips: '999',
+      }),
+      'county_fips',
+    ],
+    [
+      await runToolContract(censusCompareGeographies, {
+        ...permits,
+        year: 2005,
+        within: 'WA',
+        within_county: '999',
+      }),
+      'within_county',
+    ],
+  ] as const) {
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'no_data',
+          recovery: { hint: expect.stringContaining(`${field} "999" in bps (2005)`) },
+        },
+      },
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).not.toContain('before 2007');
+    expect(text).not.toContain('survey ID');
+  }
+
+  // Multi-year query deduplicates the unmatched-county recovery via `bps (<year>)`.
+  const multiYear = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    years: [2023, 2024],
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '53',
+    county_fips: '999',
+    variables: ['UNITS'],
+  });
+  expect(multiYear.structuredContent).toMatchObject({
+    error: {
+      data: {
+        reason: 'no_data',
+        recovery: {
+          hint: 'For 2023-2024: No permit offices in state 53 matched county_fips "999" in bps. Check the 3-digit county FIPS with census_resolve_geography, or omit county_fips to list all offices in state 53 with their county in record.COUNTY.',
+        },
+      },
+    },
+  });
+  expect(JSON.stringify(multiYear.content)).toContain('For 2023-2024:');
+
+  // Connecticut non-scheme county code (999) gets the unmatched-county hint, not a scheme hint.
+  const ctNonScheme = await runToolContract(censusQueryData, {
+    ...permits,
+    year: 2023,
+    geography_fips: '*',
+    parent_fips: '09',
+    county_fips: '999',
+  });
+  expect(ctNonScheme.structuredContent).toMatchObject({
+    error: {
+      data: {
+        reason: 'no_data',
+        recovery: { hint: expect.stringContaining('county_fips "999" in bps (2023)') },
+      },
+    },
+  });
+  expect(JSON.stringify(ctNonScheme.content)).not.toContain('planning regions');
+
+  // Connecticut multi-year cross-scheme returns 2022 rows + 2023 boundary notice without boilerplate.
+  const ctMulti = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    years: [2022, 2023],
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '09',
+    county_fips: '009',
+    variables: ['UNITS'],
+  });
+  expect(ctMulti.structuredContent).toMatchObject({
+    totalCount: 1,
+    rows: [{ year: 2022, geography_geoid: '09475000' }],
+    notice: expect.stringContaining('nine planning regions (110–190)'),
+  });
+  expect(JSON.stringify(ctMulti.content)).not.toContain('assigned county');
+  expect(JSON.stringify(ctMulti.content)).not.toContain('A published place FIPS');
+
+  // Fold-in 195-A: census_query_data reports territory gaps ahead of office advice for Guam 66 & PR 72 (2020).
+  for (const [year, parent_fips, county_fips, territory] of [
+    [2024, '66', '999', 'Guam (state 66)'],
+    [2020, '72', undefined, 'Puerto Rico (state 72)'],
+    [2020, '72', '999', 'Puerto Rico (state 72)'],
+  ] as const) {
+    const gap = await runToolContract(censusQueryData, {
+      ...permits,
+      year,
+      geography_fips: '*',
+      parent_fips,
+      ...(county_fips ? { county_fips } : {}),
+    });
+    expect(gap.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'no_data', recovery: { hint: expect.stringContaining(territory) } },
+      },
+    });
+    const text = JSON.stringify(gap.content);
+    expect(text).toContain(territory);
+    expect(text).not.toContain('county_fips');
+    expect(text).not.toContain('A published place FIPS');
+  }
+
+  // Empty-state guard: PR 72 (2024), USVI 78 (2024), and invalid state 99 have zero offices in the
+  // place file, so neither tool blames county_fips / within_county.
+  for (const state of ['72', '78', '99'] as const) {
+    const qEmpty = await runToolContract(censusQueryData, {
+      ...permits,
+      year: 2024,
+      geography_fips: '*',
+      parent_fips: state,
+      county_fips: '999',
+    });
+    expect(qEmpty.structuredContent).toMatchObject({ error: { data: { reason: 'no_data' } } });
+    expect(JSON.stringify(qEmpty.structuredContent)).not.toContain('county_fips');
+    expect(JSON.stringify(qEmpty.content)).not.toContain('county_fips');
+
+    const cEmpty = await runToolContract(censusCompareGeographies, {
+      ...permits,
+      year: 2024,
+      within: state,
+      within_county: '999',
+    });
+    expect(cEmpty.structuredContent).toMatchObject({ error: { data: { reason: 'no_data' } } });
+    expect(JSON.stringify(cEmpty.structuredContent)).not.toContain('within_county');
+    expect(JSON.stringify(cEmpty.content)).not.toContain('within_county');
+  }
+});
+
+it('notes county permit files start in 1990 for pre-1990 bps county calls (196-A)', async () => {
+  const request = vi.fn();
+  vi.stubGlobal('fetch', request);
+  for (const result of [
+    await runToolContract(censusQueryData, {
+      ...counties,
+      year: 1989,
+      geography_fips: '*',
+      parent_fips: '53',
+    }),
+    await runToolContract(censusCompareGeographies, {
+      ...counties,
+      year: 1989,
+      within: 'WA',
+    }),
+  ]) {
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('1990'),
+        data: { reason: 'geography_not_supported', year: 1989 },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('1990');
+  }
+  expect(request).not.toHaveBeenCalled();
+});
 
 it('allows for unpublished areas, and dates micropolitan coverage', async () => {
   const metro = {

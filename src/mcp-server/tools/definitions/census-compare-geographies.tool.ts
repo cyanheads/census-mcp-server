@@ -17,6 +17,7 @@ import {
 import {
   fileCoverageHint,
   misplacedCodeHint,
+  permitOfficeCountyHint,
   permitOfficeHint,
 } from '@/mcp-server/tools/geography-recovery.js';
 import {
@@ -76,6 +77,7 @@ import {
 import { censusCallContext } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import { fileLevelsAcrossReleases } from '@/services/census-files/census-files.js';
 import { preprocessStateScope } from '@/services/geography/us-states.js';
 import {
   ambiguousRowDetails,
@@ -722,14 +724,27 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
           );
 
     if (check.status === 'level_not_supported') {
+      const releaseLevels =
+        dataset === 'pep/components' && input.year === undefined
+          ? fileLevelsAcrossReleases('pep/components')
+          : undefined;
+      const availableLevels = releaseLevels
+        ? releaseLevels.map((entry) => entry.name)
+        : check.availableLevels;
       throw ctx.fail(
         'geography_not_supported',
-        levelNotSupportedMessage(level, dataset, year, check.availableLevels),
+        levelNotSupportedMessage(
+          level,
+          dataset,
+          releaseLevels ? undefined : year,
+          availableLevels,
+          releaseLevels,
+        ),
         {
           dataset,
-          year,
+          ...(releaseLevels ? {} : { year }),
           geographyLevel: level,
-          availableLevels: check.availableLevels,
+          availableLevels,
         },
       );
     }
@@ -945,7 +960,11 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       dataset,
       year,
     };
-    const { rows, sources } = await queryDataWithSources(apiService, request, upstream);
+    const { rows, sources, stateHasRows } = await queryDataWithSources(
+      apiService,
+      request,
+      upstream,
+    );
     // A blank entry names no geography, so a list of nothing but blanks is no subset: every
     // geography in scope is compared, with no scope_rank or scopeCount, as for an empty list.
     const subset = [...new Set((input.geographies ?? []).map((g) => g.trim()).filter(Boolean))];
@@ -991,18 +1010,18 @@ export const censusCompareGeographies = tool('census_compare_geographies', {
       // of its own; setting a dimension or switching tables cannot fill that state, so that advice
       // is left out.
       const territory = describeTerritoryGap(vintage, parentFips ? [parentFips] : []);
+      const officeFallback = office
+        ? !hasSubset && boundary
+          ? undefined
+          : !hasSubset && countyFips && countyFips !== '*' && stateHasRows
+            ? permitOfficeCountyHint('within_county', countyFips, parentFips, year)
+            : office
+        : `Confirm ${level} is supported in ${dataset} (${year}) with census_list_geographies, and check the state and county FIPS codes with census_resolve_geography.`;
       const hint = territory
         ? [territory.text, describeSentPredicateValues(predicates, dataset, year)]
             .filter(Boolean)
             .join(' ')
-        : [
-            predicateHint,
-            coverage,
-            boundary?.text,
-            fileCoverage,
-            office ??
-              `Confirm ${level} is supported in ${dataset} (${year}) with census_list_geographies, and check the state and county FIPS codes with census_resolve_geography.`,
-          ]
+        : [predicateHint, coverage, boundary?.text, fileCoverage, officeFallback]
             .filter(Boolean)
             .join(' ');
       throw ctx.fail(

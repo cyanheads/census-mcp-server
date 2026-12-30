@@ -8,7 +8,9 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { defaultIsTransient, fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { censusHttpError } from '@/services/census-api/errors.js';
+import { censusHttpError, levelNotSupportedMessage } from '@/services/census-api/errors.js';
+import { fileLevelsAcrossReleases } from '@/services/census-files/census-files.js';
+import { CBSA } from '@/services/census-files/permits.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
 
 /** The servlet container error page the Census API answers a missing dataset+year path with. */
@@ -129,5 +131,44 @@ describe('censusHttpError', () => {
       expect(error.code).toBe(failure.code);
       expect(defaultIsTransient(error)).toBe(retryable);
     });
+  });
+});
+
+describe('levelNotSupportedMessage', () => {
+  it('lists all pep/components levels with their releases when year is omitted (#196)', () => {
+    const releaseLevels = fileLevelsAcrossReleases('pep/components');
+    expect(
+      levelNotSupportedMessage(
+        'place',
+        'pep/components',
+        undefined,
+        releaseLevels.map((entry) => entry.name),
+        releaseLevels,
+      ),
+    ).toBe(
+      `Geography level "place" does not exist in pep/components. Available levels: state (2025, 2026), county (2025), ${CBSA} (2025), us (2026), region (2026).`,
+    );
+  });
+
+  it('keeps explicit-year pep/components release hints intact', () => {
+    expect(
+      levelNotSupportedMessage('county', 'pep/components', 2026, ['us', 'region', 'state']),
+    ).toBe(
+      'Geography level "county" does not exist in pep/components (2026). Use year 2025 or omit year to select the latest release for this level. Available levels in 2026: us, region, state.',
+    );
+    expect(
+      levelNotSupportedMessage('region', 'pep/components', 2025, ['state', 'county', CBSA]),
+    ).toBe(
+      `Geography level "region" does not exist in pep/components (2025). Use year 2026 or omit year to select the latest release for this level. Available levels in 2025: state, county, ${CBSA}.`,
+    );
+  });
+
+  it('notes county permit files start in 1990 for pre-1990 bps county requests (196-A)', () => {
+    expect(levelNotSupportedMessage('county', 'bps', 1989, ['state', 'place', CBSA])).toBe(
+      `Geography level "county" does not exist in bps (1989). County permit files start in 1990; use year 1990 or later, or omit year for the latest year. Available levels in 1989: state, place, ${CBSA}.`,
+    );
+    expect(levelNotSupportedMessage('tract', 'bps', 1989, ['state', 'place', CBSA])).toBe(
+      `Geography level "tract" does not exist in bps (1989). Available levels: state, place, ${CBSA}.`,
+    );
   });
 });

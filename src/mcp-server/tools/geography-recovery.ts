@@ -43,6 +43,20 @@ export function permitOfficeHint(
   return `${county}${coverage} Use the two-digit state plus six-digit survey ID for one office. List offices with census_query_data at geography_level "place" and geography_fips "*" without parents in the same year and dataset, then copy geography_geoid. Any state filter must match its first two digits.`;
 }
 
+/**
+ * Unmatched county filter on a wildcard or unfiltered `bps` `place` call whose state has offices in
+ * that year's file. Formats the vintage as `bps (<year>)` so multi-year recoveries deduplicate.
+ */
+export function permitOfficeCountyHint(
+  field: 'county_fips' | 'within_county',
+  countyFips: string,
+  stateFips: string | undefined,
+  year: number,
+): string {
+  const inState = stateFips ? ` in state ${stateFips}` : '';
+  return `No permit offices${inState} matched ${field} "${countyFips}" in bps (${year}). Check the 3-digit county FIPS with census_resolve_geography, or omit ${field} to list all offices${inState} with their county in record.COUNTY.`;
+}
+
 /** Offer a single target only for a concrete misplaced code and no competing selection. */
 export function misplacedCodeHint(
   level: string,

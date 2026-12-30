@@ -73,6 +73,24 @@ export function fileLevels(dataset: FileDataset, year: number): CensusGeographyL
   ];
 }
 
+/**
+ * Every distinct geography level a population dataset publishes across all its releases, with the
+ * release years that carry each level (oldest first, matching `POPULATION_FILES`).
+ */
+export function fileLevelsAcrossReleases(
+  dataset: keyof typeof POPULATION_FILES,
+): Array<CensusGeographyLevel & { releases: number[] }> {
+  const byName = new Map<string, CensusGeographyLevel & { releases: number[] }>();
+  for (const release of POPULATION_FILES[dataset].keys()) {
+    for (const level of fileLevels(dataset, release)) {
+      const existing = byName.get(level.name);
+      if (existing) existing.releases.push(release);
+      else byName.set(level.name, { ...level, releases: [release] });
+    }
+  }
+  return [...byName.values()];
+}
+
 const EITHER = new Intl.ListFormat('en', { type: 'disjunction' });
 const NAME_COLUMNS = new Set(['NAME', 'STNAME', 'CTYNAME']);
 
@@ -262,7 +280,7 @@ export class CensusFiles {
     dataset: FileDataset,
     params: FileQuery,
     ctx: CensusRequestContext,
-  ): Promise<{ rows: CensusDataRow[]; sources: FileSource[] }> {
+  ): Promise<{ rows: CensusDataRow[]; sources: FileSource[]; stateHasRows: boolean }> {
     const { year, geographyLevel: level, variables, parentFips, countyFips } = params;
     const columns = dataset === 'bps' ? permitVariables : populationVariables(dataset, year, level);
     const known = new Set(columns.map((v) => v.code));
@@ -319,10 +337,12 @@ export class CensusFiles {
       signal.throwIfAborted();
       const wanted = new Set(params.geographyFips.split(',').map((s) => s.trim()));
       const result: CensusDataRow[] = [];
+      let stateHasRows = false;
       for (const file of files) {
         for (const { level: rowLevel, geoid, fips, name, record, values } of file) {
           if (level !== rowLevel) continue;
           if (parentFips && parentFips !== '*' && !geoid.startsWith(parentFips)) continue;
+          stateHasRows = true;
           if (countyFips && countyFips !== '*') {
             const county =
               dataset === 'bps' && level === 'place' ? record.COUNTY?.code : geoid.slice(2, 5);
@@ -365,6 +385,7 @@ export class CensusFiles {
             last_month: `${year}-${month ?? '12'}`,
           }),
         })),
+        stateHasRows,
       };
     } catch (error) {
       ctx.signal.throwIfAborted();

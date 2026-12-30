@@ -40,19 +40,30 @@ const LEVELS_NAMED_LIMIT = 12;
  * Message for a geography level a dataset and vintage do not publish. A short level list is
  * spelled out, so a caller that sees only the text answer can retry without another call; a
  * long one is counted, and the contract's recovery points at `census_list_geographies` for it.
+ * When `year` is omitted and `releaseLevels` carries each level's releases (e.g. `pep/components`),
+ * every level is listed alongside its release years instead of stamping one release.
  */
 export function levelNotSupportedMessage(
   level: string,
   dataset: string,
-  year: number,
+  year: number | undefined,
   availableLevels: string[],
+  releaseLevels?: ReadonlyArray<{ name: string; releases: readonly number[] }>,
 ): string {
-  const head = `Geography level "${level}" does not exist in ${dataset} (${year}).`;
+  if (year === undefined && releaseLevels?.length) {
+    const listed = releaseLevels
+      .map((entry) => `${entry.name} (${entry.releases.join(', ')})`)
+      .join(', ');
+    return `Geography level "${level}" does not exist in ${dataset}. Available levels: ${listed}.`;
+  }
+  const head = `Geography level "${level}" does not exist in ${dataset}${year === undefined ? '' : ` (${year})`}.`;
   const otherRelease = year === 2026 ? ['county', CBSA] : ['us', 'region'];
-  if (dataset === 'pep/components' && otherRelease.includes(level))
+  if (dataset === 'pep/components' && year !== undefined && otherRelease.includes(level))
     return `${head} Use year ${year === 2026 ? 2025 : 2026} or omit year to select the latest release for this level. Available levels in ${year}: ${availableLevels.join(', ')}.`;
   if (dataset === 'pep/subcounty' && year === 2025 && (level === 'county' || level === 'state'))
     return `${head} Use year 2010 or 2020 for intercensal estimates, or pep/components for recent estimates.`;
+  if (dataset === 'bps' && year !== undefined && year < 1990 && level === 'county')
+    return `${head} County permit files start in 1990; use year 1990 or later, or omit year for the latest year. Available levels in ${year}: ${availableLevels.join(', ')}.`;
   return availableLevels.length <= LEVELS_NAMED_LIMIT
     ? `${head} Available levels: ${availableLevels.join(', ')}.`
     : `${head} It publishes ${availableLevels.length} geography levels.`;

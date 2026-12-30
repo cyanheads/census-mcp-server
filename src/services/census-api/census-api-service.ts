@@ -10,7 +10,7 @@ import {
   unauthorized,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
+import { BoundedCache, fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import { getDiscoveryConfig, getServerConfig } from '@/config/server-config.js';
 import {
   canonicalGeoid,
@@ -1019,22 +1019,12 @@ function judgeEntry(
   return { ...changes, check: { status: 'ok', acceptedParents: required } };
 }
 
-interface GeographyLevelsCacheEntry {
-  fetchedAt: number;
-  levels: CensusGeographyLevel[];
-}
-
-interface PredicateValuesCacheEntry {
-  fetchedAt: number;
-  values: CensusPredicateValue[];
-}
-
 /** Route keyless downloads before the API key check, retaining provenance independently of rows. */
 export async function queryDataWithSources(
   service: CensusApiService,
   params: Parameters<CensusApiService['queryData']>[0],
   ctx: Context,
-): Promise<{ rows: CensusDataRow[]; sources?: FileSource[] }> {
+): Promise<{ rows: CensusDataRow[]; sources?: FileSource[]; stateHasRows?: boolean }> {
   if (isFileDataset(params.dataset)) return service.files.query(params.dataset, params, ctx);
   return { rows: await service.queryData(params, ctx) };
 }
@@ -1042,11 +1032,21 @@ export async function queryDataWithSources(
 export class CensusApiService {
   readonly files = new CensusFiles();
 
-  /** geography.json per dataset+year — immutable upstream, cached for the discovery TTL. */
-  private readonly geographyLevelsCache = new Map<string, GeographyLevelsCacheEntry>();
+  /** geography.json per dataset+year — bounded by entry count, estimated bytes, and discovery TTL. */
+  private readonly geographyLevelsCache = new BoundedCache<CensusGeographyLevel[]>({
+    name: 'census-geography-levels',
+    maxEntries: 512,
+    maxBytes: 16 * 1024 * 1024,
+    ttlMs: () => Math.max(0, getDiscoveryConfig().variableCacheTtlHours * 3_600_000),
+  });
 
-  /** Wildcard group-by enumerations per dataset+year+dimension+NAICS scope. */
-  private readonly predicateValuesCache = new Map<string, PredicateValuesCacheEntry>();
+  /** Wildcard group-by enumerations per dataset+year+dimension+scope — bounded by entry count, estimated bytes, and discovery TTL. */
+  private readonly predicateValuesCache = new BoundedCache<CensusPredicateValue[]>({
+    name: 'census-predicate-values',
+    maxEntries: 512,
+    maxBytes: 16 * 1024 * 1024,
+    ttlMs: () => Math.max(0, getDiscoveryConfig().variableCacheTtlHours * 3_600_000),
+  });
 
   /**
    * The configured Census API key, read by each method that sends one before it builds a request.
@@ -1344,12 +1344,11 @@ export class CensusApiService {
     ctx: Context,
   ): Promise<CensusGeographyLevel[]> {
     if (isFileDataset(dataset)) return fileLevels(dataset, year);
-    const ttlMs = getDiscoveryConfig().variableCacheTtlHours * 60 * 60 * 1000;
     const cacheKey = `${dataset}|${year}`;
     const cached = this.geographyLevelsCache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAt < ttlMs) {
+    if (cached !== undefined) {
       ctx.log.debug('Geography levels cache hit', { dataset, year });
-      return cached.levels;
+      return cached;
     }
 
     const url = `${censusDatasetUrl(dataset, year)}/geography.json`;
@@ -1419,7 +1418,7 @@ export class CensusApiService {
       { dataset, year },
     );
 
-    this.geographyLevelsCache.set(cacheKey, { levels, fetchedAt: Date.now() });
+    this.geographyLevelsCache.set(cacheKey, levels);
     return levels;
   }
 
@@ -1469,16 +1468,15 @@ export class CensusApiService {
     ctx: Context,
   ): Promise<CensusPredicateValue[]> {
     const censusApiKey = this.requireApiKey();
-    const ttlMs = getDiscoveryConfig().variableCacheTtlHours * 60 * 60 * 1000;
     const scopeKey = params.naicsScope
       ? `${params.naicsScope.code}=${params.naicsScope.value}`
       : '';
     const geographyLevel = params.geographyLevel ?? 'us';
     const cacheKey = `${params.dataset}|${params.year}|${params.code}|${scopeKey}|${params.measure ?? ''}|${geographyLevel}`;
     const cached = this.predicateValuesCache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAt < ttlMs) {
+    if (cached !== undefined) {
       ctx.log.debug('Predicate values cache hit', { dataset: params.dataset, code: params.code });
-      return cached.values;
+      return cached;
     }
 
     const scopeClause = params.naicsScope
@@ -1551,7 +1549,7 @@ export class CensusApiService {
       values.sort((a, b) => a.code.localeCompare(b.code));
     }
 
-    this.predicateValuesCache.set(cacheKey, { values, fetchedAt: Date.now() });
+    this.predicateValuesCache.set(cacheKey, values);
     ctx.log.info('Predicate values enumerated', { code: params.code, valueCount: values.length });
     return values;
   }

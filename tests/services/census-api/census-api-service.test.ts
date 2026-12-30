@@ -7,7 +7,7 @@
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getServerConfig } from '@/config/server-config.js';
+import { getDiscoveryConfig, getServerConfig } from '@/config/server-config.js';
 import {
   CensusApiService,
   codesSentFor,
@@ -1745,6 +1745,86 @@ describe('CensusApiService.queryData — empty upstream response', () => {
   });
 });
 
+/** Verify 512-entry LRU eviction and dynamic discovery TTL (1h hit/expiry, 0h uncached). */
+async function expectBoundedDiscoveryCache<K>(options: {
+  fetchStub: (url: string | URL) => Response;
+  keyAt: (index: number) => K;
+  loadEntry: (
+    target: CensusApiService,
+    key: K,
+    ctx: ReturnType<typeof createMockContext>,
+  ) => Promise<unknown>;
+  ttlKey: K;
+  uncachedKey: K;
+}) {
+  vi.useFakeTimers();
+  const defaultDiscovery = {
+    variableCacheTtlHours: 24,
+    clampLimits: true,
+    partialVariableLookup: true,
+    shortTractFips: true,
+    predicateLists: true,
+  };
+  try {
+    const ctx = createMockContext();
+    const cap = 512;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(options.fetchStub(url));
+      }),
+    );
+
+    // Fill to the 512-entry cap, touch entry 0 so entry 1 is LRU, then insert a 513th entry.
+    for (let i = 0; i < cap; i++) {
+      await options.loadEntry(service, options.keyAt(i), ctx);
+    }
+    expect(requestedUrls).toHaveLength(cap);
+
+    // Re-reading entry 0 refreshes its recency without fetching.
+    await options.loadEntry(service, options.keyAt(0), ctx);
+    expect(requestedUrls).toHaveLength(cap);
+
+    // The 513th distinct key evicts entry 1 (LRU), keeping entry 0.
+    await options.loadEntry(service, options.keyAt(cap), ctx);
+    expect(requestedUrls).toHaveLength(cap + 1);
+
+    await options.loadEntry(service, options.keyAt(0), ctx);
+    expect(requestedUrls).toHaveLength(cap + 1);
+
+    await options.loadEntry(service, options.keyAt(1), ctx);
+    expect(requestedUrls).toHaveLength(cap + 2);
+
+    // Dynamic TTL: a 1-hour discovery TTL expires after 1 hour; 0 hours skips caching.
+    const ttlService = new CensusApiService();
+    vi.mocked(getDiscoveryConfig).mockReturnValue({
+      ...defaultDiscovery,
+      variableCacheTtlHours: 1,
+    });
+    requestedUrls = [];
+    await options.loadEntry(ttlService, options.ttlKey, ctx);
+    await vi.advanceTimersByTimeAsync(59 * 60 * 1000);
+    await options.loadEntry(ttlService, options.ttlKey, ctx);
+    expect(requestedUrls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(2 * 60 * 1000);
+    await options.loadEntry(ttlService, options.ttlKey, ctx);
+    expect(requestedUrls).toHaveLength(2);
+
+    vi.mocked(getDiscoveryConfig).mockReturnValue({
+      ...defaultDiscovery,
+      variableCacheTtlHours: 0,
+    });
+    await options.loadEntry(ttlService, options.uncachedKey, ctx);
+    await options.loadEntry(ttlService, options.uncachedKey, ctx);
+    expect(requestedUrls).toHaveLength(4);
+  } finally {
+    vi.mocked(getDiscoveryConfig).mockReturnValue(defaultDiscovery);
+    vi.useRealTimers();
+  }
+}
+
 describe('CensusApiService.fetchGeographyLevels', () => {
   it('serves a repeat dataset+year from cache instead of refetching', async () => {
     queue(geographyJson);
@@ -1766,6 +1846,20 @@ describe('CensusApiService.fetchGeographyLevels', () => {
 
     expect(requestedUrls).toHaveLength(2);
     expect(requestedUrls[1]).toContain('/2022/acs/acs5/geography.json');
+  });
+
+  it('evicts the least recently used entry at the 512-entry cap and expires entries after the discovery TTL', async () => {
+    await expectBoundedDiscoveryCache({
+      fetchStub: () =>
+        new Response(JSON.stringify(geographyJson), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      keyAt: (i) => 1000 + i,
+      loadEntry: (target, year, ctx) => target.fetchGeographyLevels('acs/acs5', year, ctx),
+      ttlKey: 2024,
+      uncachedKey: 2023,
+    });
   });
 });
 
@@ -1814,6 +1908,27 @@ describe('CensusApiService.fetchPredicateValues', () => {
     expect(new URL(requestedUrls[0]!).searchParams.get('for')).toBe('us:1');
     expect(new URL(requestedUrls[1]!).searchParams.get('for')).toBe('county:*');
   });
+
+  it('evicts the least recently used entry at the 512-entry cap and expires entries after the discovery TTL', async () => {
+    await expectBoundedDiscoveryCache({
+      fetchStub: (url) => {
+        const code = new URL(String(url)).searchParams.get('get') ?? 'DIM';
+        return new Response(
+          JSON.stringify([
+            [code, 'us'],
+            ['01', '1'],
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      keyAt: (i) => `DIM_${i}`,
+      loadEntry: (target, code, ctx) =>
+        target.fetchPredicateValues({ dataset: 'cbp', year: 2023, code }, ctx),
+      ttlKey: 'EMPSZES',
+      uncachedKey: 'LFO',
+    });
+  });
+
   const enumerate = (overrides: Record<string, unknown> = {}) =>
     service.fetchPredicateValues(
       {

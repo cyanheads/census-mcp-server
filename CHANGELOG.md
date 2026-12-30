@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.1](changelog/0.11.x/0.11.1.md) — 2026-12-29
+
+Compact dictionary cache, multi-year notices and file-dataset hints
+
 ## [0.11.0](changelog/0.11.x/0.11.0.md) — 2026-12-29 · ⚠️ Breaking
 
 New 2026 and 2000–2019 population releases, metro areas and Business Dynamics Statistics, plus category sorting and name filters. File datasets move source details out of record, and pep/components state data now defaults to 2026.

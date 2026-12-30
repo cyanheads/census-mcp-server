@@ -51,12 +51,14 @@ import type {
 } from './types.js';
 import {
   CODE_CHARACTERS,
+  type CompactVariableSource,
   codeToken,
   isPuertoRicoTable,
   isSharedAcrossTables,
   looksLikeCode,
   rankVariables,
   tableOf,
+  tableOfGroup,
   type VariableSearchResult,
 } from './variable-search.js';
 
@@ -454,13 +456,13 @@ function describePuertoRicoTables(
   empty: readonly string[],
   {
     tables,
-    variables,
+    entry,
     dataset,
     year,
     group,
   }: {
     tables: ReadonlyMap<string, TableMembers>;
-    variables: ReadonlyMap<string, CensusVariable>;
+    entry: CacheEntry;
     dataset: string;
     year: number;
     group: string | undefined;
@@ -468,7 +470,7 @@ function describePuertoRicoTables(
 ): string {
   const byTable = Map.groupBy(
     empty.flatMap((code) => {
-      const variable = variables.get(code);
+      const variable = getVariable(entry, code);
       const table = variable && tableOf(variable);
       return table ? [{ code, table, label: variable.label }] : [];
     }),
@@ -497,15 +499,18 @@ function describePuertoRicoTables(
       const unpaired: string[] = [];
       for (const { code, label } of entries) {
         const twinCode = `${twin.id}${code.slice(table.length)}`;
-        if (variables.get(twinCode)?.label === label) pairs.push(`${twinCode} in place of ${code}`);
+        if (getVariable(entry, twinCode)?.label === label)
+          pairs.push(`${twinCode} in place of ${code}`);
         else unpaired.push(code);
       }
       const mapping = pairs.length > 0 ? ` — ${listCodes(pairs)}` : '';
       const one = unpaired.length === 1;
-      const twinColumns = twin.members.filter((code) => {
-        const variable = variables.get(code);
-        return variable !== undefined && tableOf(variable) === twin.id;
-      }).length;
+      let twinColumns = 0;
+      for (const memberCode of twin.members) {
+        const stored = entry.variables.get(memberCode);
+        if (!stored || tableOfGroup(groupOf(entry, stored)) !== twin.id) continue;
+        twinColumns += (stored.flags & VAR_FLAG_SYNTH_MOE) !== 0 ? 2 : 1;
+      }
       const lookup =
         unpaired.length > 0
           ? ` ${listCodes(unpaired)} ${one ? 'has' : 'have'} no line of the same number and label in ${twin.id}: find ${one ? 'its' : 'their'} counterpart with census_search_variables, query "${twin.id}", dataset "${dataset}", year ${year}, limit ${twinColumns}.`
@@ -1300,29 +1305,74 @@ const ATTRIBUTE_FETCH_CONCURRENCY = 4;
  */
 const UNIVERSE_DEADLINE_MS = 20_000;
 
-/** A table's ID in the dataset's spelling, and every column variables.json files under it. */
+/** A table's ID in the dataset's spelling, and every raw column variables.json files under it. */
 interface TableMembers {
   id: string;
   members: string[];
 }
 
+/** Bitmask flags packed onto each raw `StoredVariable` in `CacheEntry.variables`. */
+const VAR_FLAG_PT_INT = 1 << 0;
+const VAR_FLAG_PT_FLOAT = 1 << 1;
+const VAR_FLAG_PT_STRING = 1 << 2;
+const VAR_FLAG_REQUIRED = 1 << 3;
+const VAR_FLAG_CODE_COLUMN = 1 << 4;
+const VAR_FLAG_HAS_ANNOTATION = 1 << 5;
+const VAR_FLAG_HAS_FLAG = 1 << 6;
+const VAR_FLAG_HAS_MOE = 1 << 7;
+/** Estimate has an inferred `M` sibling omitted from `variables.json` (synthesized on demand). */
+const VAR_FLAG_SYNTH_MOE = 1 << 8;
+/** Raw `M` entry explicitly published in `variables.json` beside its `E` estimate. */
+const VAR_FLAG_EXPLICIT_MOE = 1 << 9;
+/** `attributes` is literally `[`${stem}EA`]` for an uppercase `E`-ending variable code. */
+const VAR_FLAG_STD_ATTR_EA = 1 << 10;
+/** `attributes` is literally `[`${stem}EA`, `${stem}M`, `${stem}MA`]` for an uppercase `E`-ending variable code. */
+const VAR_FLAG_STD_ATTR_EAMMA = 1 << 11;
+/** `attributes` is literally `[`${stem}M`, `${stem}MA`, `${stem}EA`]` (older ACS subject / 2005 vintages). */
+const VAR_FLAG_STD_ATTR_MMAEA = 1 << 12;
+const VAR_FLAG_STD_ATTR_WITH_MOE = VAR_FLAG_STD_ATTR_EAMMA | VAR_FLAG_STD_ATTR_MMAEA;
+const VAR_FLAG_STD_ATTR_ANY = VAR_FLAG_STD_ATTR_EA | VAR_FLAG_STD_ATTR_WITH_MOE;
+
+/**
+ * Compact internal storage for one raw variable in `CacheEntry.variables`. The variable's `code`
+ * lives only as the `Map` key, repeated `concept`/`group` strings live in entry-level pools by
+ * numeric ID, and common `predicateType`, ACS attribute lists, and boolean flags pack into
+ * `flags` — keeping every full multi-year ACS history well below `BoundedCache`'s 512 MiB cap in
+ * both `estimateHeapBytes` and real RSS.
+ */
+interface StoredVariable {
+  /** Index into `CacheEntry.concepts`, absent when the variable carries no concept. */
+  conceptId?: number;
+  flags: number;
+  /** Index into `CacheEntry.groups`, absent when variables.json omits `group`. */
+  groupId?: number;
+  label: string;
+  labelAttribute?: string;
+  /** Present only when `predicateType` is neither `int`, `float`, nor `string`. */
+  predicateType?: string;
+  values?: Record<string, string>;
+}
+
 interface CacheEntry {
   /**
-   * Each entry's `attributes` list, in the order listed, for the entries that list any — the
-   * annotation, margin-of-error, and significance columns a `group(<ID>)` request returns right
-   * after the column they belong to (`B01001_001E` → `B01001_001EA`, `B01001_001M`, `B01001_001MA`).
+   * Non-standard `attributes` lists, in the order listed — `GEO_ID` → `["NAME"]`,
+   * `CP03_2019_001E` → `["CP03_2019_001EA", "CP03_2024to2019_001SS"]`, business-dataset flags,
+   * and any list whose order or members differ from standard ACS `[EA]` / `[EA, M, MA]`.
    */
   attributeLists: Map<string, string[]>;
   /**
-   * Every column named in some entry's `attributes` list — `B19013_001EA`, `EMP_F`,
-   * `NAICS2017_LABEL`. variables.json gives these no entry of their own, so this index is what
-   * separates a column the dataset has from a code it does not.
+   * Non-standard attribute column names not covered by `VAR_FLAG_STD_ATTR_*` on a base `E` code.
+   * `hasAttributeName` checks both this set and the standard ACS flags.
    */
   attributeNames: Set<string>;
   /** Attribute columns already resolved from the per-variable endpoint. */
   attributes: Map<string, CensusVariable>;
   /** No variable carries a concept of its own, so a keyword search matches labels alone. */
   conceptless: boolean;
+  /** Distinct table concepts referenced by `StoredVariable.conceptId`. */
+  concepts: string[];
+  /** Distinct `group` values referenced by `StoredVariable.groupId`. */
+  groups: string[];
   /**
    * The dataset's spelling of each column name that is not all uppercase, keyed by its uppercase
    * form. Only the comparison profiles have any (`CP03_2024to2019_062SS`), and upstream rejects
@@ -1330,14 +1380,236 @@ interface CacheEntry {
    */
   spellings: Map<string, string>;
   supportsUcgid: boolean;
-  /** Each table's ID and member columns, keyed by the ID uppercased; built by `tablesOf`. */
+  /** Each table's ID and raw member columns, keyed by the ID uppercased; built by `tablesOf`. */
   tables?: Map<string, TableMembers>;
   /**
    * Universe per table from groups.json, loaded on the first lookup that needs one. Unset after a
    * failed read, so the next lookup tries again.
    */
   universes?: Map<string, string>;
-  variables: Map<string, CensusVariable>;
+  /** Raw variables only (no synthesized ACS `M` entries); `getVariable` hydrates/synthesizes on demand. */
+  variables: Map<string, StoredVariable>;
+}
+
+type FileDataset = Parameters<typeof fileVariables>[0];
+
+function poolIndex(pool: string[], index: Map<string, number>, value: string): number {
+  let id = index.get(value);
+  if (id === undefined) {
+    id = pool.length;
+    pool.push(value);
+    index.set(value, id);
+  }
+  return id;
+}
+
+function predicateTypeFlags(predicateType: string): number {
+  if (predicateType === 'int') return VAR_FLAG_PT_INT;
+  if (predicateType === 'float') return VAR_FLAG_PT_FLOAT;
+  if (predicateType === 'string') return VAR_FLAG_PT_STRING;
+  return 0;
+}
+
+function predicateTypeOf(stored: StoredVariable): string {
+  const { flags } = stored;
+  if ((flags & VAR_FLAG_PT_INT) !== 0) return 'int';
+  if ((flags & VAR_FLAG_PT_FLOAT) !== 0) return 'float';
+  if ((flags & VAR_FLAG_PT_STRING) !== 0) return 'string';
+  return stored.predicateType ?? 'string';
+}
+
+function conceptOf(entry: CacheEntry, stored: StoredVariable): string | undefined {
+  return stored.conceptId === undefined ? undefined : entry.concepts[stored.conceptId];
+}
+
+function groupOf(entry: CacheEntry, stored: StoredVariable): string | undefined {
+  return stored.groupId === undefined ? undefined : entry.groups[stored.groupId];
+}
+
+/** Hydrate a raw `StoredVariable` into its public `CensusVariable` shape. */
+function hydrateVariable(entry: CacheEntry, code: string, stored: StoredVariable): CensusVariable {
+  const { flags } = stored;
+  const variable: CensusVariable = {
+    code,
+    label: stored.label,
+    predicateType: predicateTypeOf(stored),
+  };
+  const concept = conceptOf(entry, stored);
+  if (concept !== undefined) variable.concept = concept;
+  if ((flags & VAR_FLAG_REQUIRED) !== 0) variable.required = true;
+  if (stored.values !== undefined) variable.values = stored.values;
+  const group = groupOf(entry, stored);
+  if (group !== undefined) variable.group = group;
+  if ((flags & VAR_FLAG_CODE_COLUMN) !== 0) variable.codeColumn = true;
+  if (stored.labelAttribute !== undefined) variable.labelAttribute = stored.labelAttribute;
+  if ((flags & VAR_FLAG_HAS_ANNOTATION) !== 0) variable.annotationAttribute = `${code}A`;
+  if ((flags & VAR_FLAG_HAS_FLAG) !== 0) variable.flagAttribute = `${code}_F`;
+  if ((flags & VAR_FLAG_HAS_MOE) !== 0) variable.moeCode = `${code.slice(0, -1)}M`;
+  if ((flags & VAR_FLAG_EXPLICIT_MOE) !== 0) {
+    const estimateCode = `${code.slice(0, -1)}E`;
+    variable.estimateCode = estimateCode;
+    variable.attributeOf = estimateCode;
+    variable.attributeType = 'MARGIN_OF_ERROR';
+  }
+  return variable;
+}
+
+/**
+ * Synthesize the `M` entry that ACS `variables.json` leaves out, matching the per-variable record
+ * the Census API publishes. A margin is typed `int` unless its estimate is `float` (year medians
+ * are `string` estimates whose published margins are `int`).
+ */
+function synthesizeMoe(
+  entry: CacheEntry,
+  estimateCode: string,
+  estimate: StoredVariable,
+): CensusVariable {
+  const concept = conceptOf(entry, estimate);
+  const group = groupOf(entry, estimate);
+  return {
+    code: `${estimateCode.slice(0, -1)}M`,
+    label: marginOfErrorLabel(estimate.label),
+    ...(concept !== undefined && { concept }),
+    ...(group !== undefined && { group }),
+    predicateType: (estimate.flags & VAR_FLAG_PT_FLOAT) !== 0 ? 'float' : 'int',
+    estimateCode,
+    attributeOf: estimateCode,
+    attributeType: 'MARGIN_OF_ERROR',
+  };
+}
+
+/** Look up a raw variable or synthesize its omitted ACS `M` sibling on demand. */
+function getVariable(entry: CacheEntry, code: string): CensusVariable | undefined {
+  const stored = entry.variables.get(code);
+  if (stored) return hydrateVariable(entry, code, stored);
+  if (code.endsWith('M')) {
+    const estimateCode = `${code.slice(0, -1)}E`;
+    const estimate = entry.variables.get(estimateCode);
+    if (estimate && (estimate.flags & VAR_FLAG_SYNTH_MOE) !== 0) {
+      return synthesizeMoe(entry, estimateCode, estimate);
+    }
+  }
+  return;
+}
+
+/** Whether `code` resolves to a raw variable or a synthesized ACS `M` entry. */
+function hasVariable(entry: CacheEntry, code: string): boolean {
+  if (entry.variables.has(code)) return true;
+  if (code.endsWith('M')) {
+    const estimate = entry.variables.get(`${code.slice(0, -1)}E`);
+    return estimate !== undefined && (estimate.flags & VAR_FLAG_SYNTH_MOE) !== 0;
+  }
+  return false;
+}
+
+/**
+ * Bitmask flag for standard uppercase ACS `attributes` lists (`[EA]`, `[EA, M, MA]`, `[M, MA, EA]`),
+ * or 0 when the list must be stored verbatim in `CacheEntry.attributeLists`.
+ */
+function standardAttributeFlag(code: string, attributes: readonly string[]): number {
+  if (!code.endsWith('E') || code !== code.toUpperCase()) return 0;
+  const stem = code.slice(0, -1);
+  if (attributes.length === 1 && attributes[0] === `${stem}EA`) return VAR_FLAG_STD_ATTR_EA;
+  if (attributes.length !== 3) return 0;
+  const [a, b, c] = attributes;
+  if (a === `${stem}EA` && b === `${stem}M` && c === `${stem}MA`) return VAR_FLAG_STD_ATTR_EAMMA;
+  if (a === `${stem}M` && b === `${stem}MA` && c === `${stem}EA`) return VAR_FLAG_STD_ATTR_MMAEA;
+  return 0;
+}
+
+/** Whether `code` appears in any variable's `attributes` list (sparse set or standard ACS flags). */
+function hasAttributeName(entry: CacheEntry, code: string): boolean {
+  if (entry.attributeNames.has(code)) return true;
+  if (code.endsWith('EA')) {
+    const base = entry.variables.get(`${code.slice(0, -2)}E`);
+    return base !== undefined && (base.flags & VAR_FLAG_STD_ATTR_ANY) !== 0;
+  }
+  if (code.endsWith('MA')) {
+    const base = entry.variables.get(`${code.slice(0, -2)}E`);
+    return base !== undefined && (base.flags & VAR_FLAG_STD_ATTR_WITH_MOE) !== 0;
+  }
+  if (code.endsWith('M')) {
+    const base = entry.variables.get(`${code.slice(0, -1)}E`);
+    return base !== undefined && (base.flags & VAR_FLAG_STD_ATTR_WITH_MOE) !== 0;
+  }
+  return false;
+}
+
+/** The `attributes` list for `code` in exact published order. */
+function attributesOf(entry: CacheEntry, code: string): readonly string[] {
+  const stored = entry.variables.get(code);
+  if (stored) {
+    if ((stored.flags & VAR_FLAG_STD_ATTR_EAMMA) !== 0) {
+      const stem = code.slice(0, -1);
+      return [`${stem}EA`, `${stem}M`, `${stem}MA`];
+    }
+    if ((stored.flags & VAR_FLAG_STD_ATTR_MMAEA) !== 0) {
+      const stem = code.slice(0, -1);
+      return [`${stem}M`, `${stem}MA`, `${stem}EA`];
+    }
+    if ((stored.flags & VAR_FLAG_STD_ATTR_EA) !== 0) {
+      return [`${code.slice(0, -1)}EA`];
+    }
+  }
+  return entry.attributeLists.get(code) ?? [];
+}
+
+/** Compact view of `entry` for `rankVariables` so searches allocate only the returned page. */
+function compactSearchSource(entry: CacheEntry): CompactVariableSource {
+  return {
+    forEachRaw(visit) {
+      for (const [code, stored] of entry.variables) {
+        const estimateCode =
+          (stored.flags & VAR_FLAG_EXPLICIT_MOE) !== 0 ? `${code.slice(0, -1)}E` : undefined;
+        visit(
+          code,
+          stored.label,
+          conceptOf(entry, stored),
+          groupOf(entry, stored),
+          estimateCode,
+          (stored.flags & VAR_FLAG_SYNTH_MOE) !== 0,
+        );
+      }
+    },
+    labelOf: (code) => entry.variables.get(code)?.label,
+    materialize: (code) => getVariable(entry, code),
+  };
+}
+
+/** Build a compact immutable `CacheEntry` for a local file-dataset descriptor. */
+function buildLocalEntry(localVars: readonly CensusVariable[]): CacheEntry {
+  const variables = new Map<string, StoredVariable>();
+  const concepts: string[] = [];
+  const conceptIds = new Map<string, number>();
+  const groups: string[] = [];
+  const groupIds = new Map<string, number>();
+  const spellings = new Map<string, string>();
+  for (const v of localVars) {
+    const ptFlags = predicateTypeFlags(v.predicateType);
+    let flags = ptFlags;
+    if (v.required) flags |= VAR_FLAG_REQUIRED;
+    if (v.codeColumn) flags |= VAR_FLAG_CODE_COLUMN;
+    const stored: StoredVariable = { flags, label: v.label };
+    if (ptFlags === 0) stored.predicateType = v.predicateType;
+    if (v.concept !== undefined) stored.conceptId = poolIndex(concepts, conceptIds, v.concept);
+    if (v.group !== undefined) stored.groupId = poolIndex(groups, groupIds, v.group);
+    if (v.labelAttribute !== undefined) stored.labelAttribute = v.labelAttribute;
+    if (v.values !== undefined) stored.values = v.values;
+    variables.set(v.code, stored);
+    const upper = v.code.toUpperCase();
+    if (upper !== v.code) spellings.set(upper, v.code);
+  }
+  return {
+    variables,
+    concepts,
+    groups,
+    supportsUcgid: false,
+    spellings,
+    attributeNames: new Set(),
+    attributeLists: new Map(),
+    attributes: new Map(),
+    conceptless: false,
+  };
 }
 
 /** A lookup keeps the original failure and its sibling hints when no partial result is available. */
@@ -1405,12 +1677,12 @@ function spellingIn(entry: CacheEntry, code: string): string {
 function tablesOf(entry: CacheEntry): Map<string, TableMembers> {
   if (entry.tables) return entry.tables;
   const tables = new Map<string, TableMembers>();
-  for (const variable of entry.variables.values()) {
-    for (const name of variable.group?.split(',') ?? []) {
+  for (const [code, stored] of entry.variables) {
+    for (const name of groupOf(entry, stored)?.split(',') ?? []) {
       const id = name.trim();
       if (!id || id === 'N/A') continue;
       const table = tables.get(id.toUpperCase()) ?? { id, members: [] };
-      table.members.push(variable.code);
+      table.members.push(code);
       tables.set(id.toUpperCase(), table);
     }
   }
@@ -1468,6 +1740,13 @@ export class VariableCacheService {
     ttlMs: () => Math.max(0, getDiscoveryConfig().variableCacheTtlHours * 3_600_000),
   });
 
+  /**
+   * Immutable local file-dataset dictionaries (`bps`, `pep/subcounty:<release>`,
+   * `pep/components:<release>` — at most 6 tiny descriptors) kept outside `this.cache` so querying
+   * local file datasets never consumes LRU slots or evicts downloaded API dictionaries.
+   */
+  private readonly localEntries = new Map<string, CacheEntry>();
+
   /** Whether the dataset's raw variables metadata declares the geography predicate. */
   async supportsUcgid(dataset: string, year: number, ctx: Context): Promise<boolean> {
     return (await this.getEntry(dataset, year, ctx)).supportsUcgid;
@@ -1501,7 +1780,7 @@ export class VariableCacheService {
     const code = token === undefined ? undefined : spellingIn(entry, token);
     const conceptYear = entry.conceptless ? nearestConceptVintage(dataset, year) : undefined;
     const result = {
-      ...rankVariables(entry.variables, params.query, params.limit, code, params.offset),
+      ...rankVariables(compactSearchSource(entry), params.query, params.limit, code, params.offset),
       ...(entry.conceptless && {
         labelsOnly: conceptYear === undefined ? {} : { conceptYear },
       }),
@@ -1510,7 +1789,7 @@ export class VariableCacheService {
     if (!unmatched || code === undefined || !looksLikeCode(code)) return result;
 
     const empty = { ...result, variables: [], totalMatches: 0, matchedTermCount: 0 };
-    if (entry.attributeNames.has(code)) return { ...empty, codeMiss: { kind: 'attribute', code } };
+    if (hasAttributeName(entry, code)) return { ...empty, codeMiss: { kind: 'attribute', code } };
     const kind = code.includes('_') ? 'variables' : 'groups';
     const sibling = (await this.findSiblingDatasets([code], dataset, year, ctx, kind)).get(code);
     if (sibling) return { ...empty, codeMiss: { kind: 'sibling', code, sibling } };
@@ -1587,11 +1866,20 @@ export class VariableCacheService {
 
     // Each column is followed by its attributes, as the Census API lays a group out; a column
     // already placed — an ACS margin of error is both an attribute and a synthesized entry — stays
-    // where it was first placed.
+    // where it was first placed. Synthesized margins are included in sorted order so an estimate
+    // with no attribute list still places its margin beside it.
+    const members: string[] = [];
+    for (const code of table.members) {
+      members.push(code);
+      const stored = entry.variables.get(code);
+      if (stored && (stored.flags & VAR_FLAG_SYNTH_MOE) !== 0) {
+        members.push(`${code.slice(0, -1)}M`);
+      }
+    }
     const columns = new Set<string>();
-    for (const code of [...table.members].sort()) {
+    for (const code of members.sort()) {
       columns.add(code);
-      for (const attribute of entry.attributeLists.get(code) ?? []) columns.add(attribute);
+      for (const attribute of attributesOf(entry, code)) columns.add(attribute);
     }
     return { id: table.id, columns: [...columns] };
   }
@@ -1637,7 +1925,7 @@ export class VariableCacheService {
     const states = rows.map((row) => stateOfRow(level, row));
     const stateUnknown = level.endsWith('(or part)');
     const empty = nulls.filter((code) => {
-      const variable = entry.variables.get(code);
+      const variable = getVariable(entry, code);
       const table = variable && tableOf(variable);
       const puertoRicoOnly = table !== undefined && isPuertoRicoTable(table);
       return rows.some((row, i) => {
@@ -1648,7 +1936,7 @@ export class VariableCacheService {
     });
     return describePuertoRicoTables(empty, {
       tables: tablesOf(entry),
-      variables: entry.variables,
+      entry,
       dataset,
       year,
       group,
@@ -1741,8 +2029,8 @@ export class VariableCacheService {
     const missing: string[] = [];
     const requestedAttributes = new Set<string>();
     for (const code of codes) {
-      if (entry.variables.has(code)) continue;
-      if (!entry.attributeNames.has(code)) missing.push(code);
+      if (hasVariable(entry, code)) continue;
+      if (!hasAttributeName(entry, code)) missing.push(code);
       else requestedAttributes.add(code);
     }
 
@@ -1768,7 +2056,7 @@ export class VariableCacheService {
     }
 
     const resolved = codes.flatMap((code) => {
-      const variable = entry.variables.get(code) ?? entry.attributes.get(code);
+      const variable = getVariable(entry, code) ?? entry.attributes.get(code);
       return variable ? [variable] : [];
     });
 
@@ -1806,17 +2094,19 @@ export class VariableCacheService {
         unknownPredicates: params.supplied,
         recovery: { hint: 'Omit predicates and select the published columns in variables.' },
       });
-    const variables = await this.getVariables(params.dataset, params.year, ctx);
+    const entry = await this.getEntry(params.dataset, params.year, ctx);
     const supplied = new Set(params.supplied);
 
     const filterDimensions: string[] = [];
     const unset: UnsetPredicate[] = [];
-    for (const variable of variables.values()) {
+    for (const [code, stored] of entry.variables) {
+      if ((stored.flags & VAR_FLAG_REQUIRED) === 0) continue;
+      const variable = hydrateVariable(entry, code, stored);
       if (!isFilterDimension(variable)) continue;
-      filterDimensions.push(variable.code);
-      if (!supplied.has(variable.code)) {
+      filterDimensions.push(code);
+      if (!supplied.has(code)) {
         unset.push({
-          code: variable.code,
+          code,
           label: variable.label,
           ...(variable.labelAttribute && { labelAttribute: variable.labelAttribute }),
         });
@@ -1828,7 +2118,7 @@ export class VariableCacheService {
     return {
       filterDimensions,
       unset,
-      unknown: params.supplied.filter((code) => !variables.has(code)),
+      unknown: params.supplied.filter((code) => !hasVariable(entry, code)),
     };
   }
 
@@ -1844,10 +2134,10 @@ export class VariableCacheService {
     year: number,
     ctx: Context,
   ): Promise<Map<string, CensusVariable>> {
-    const variables = await this.getVariables(dataset, year, ctx);
+    const entry = await this.getEntry(dataset, year, ctx);
     const found = new Map<string, CensusVariable>();
     for (const code of codes) {
-      const variable = variables.get(code);
+      const variable = getVariable(entry, code);
       if (variable) found.set(code, variable);
     }
     return found;
@@ -1860,8 +2150,8 @@ export class VariableCacheService {
     year: number,
     ctx: Context,
   ): Promise<CensusVariable | undefined> {
-    const variables = await this.getVariables(dataset, year, ctx);
-    return variables.get(code);
+    const entry = await this.getEntry(dataset, year, ctx);
+    return getVariable(entry, code);
   }
 
   /**
@@ -1878,7 +2168,7 @@ export class VariableCacheService {
     ctx: Context,
   ): Promise<ShareRelation> {
     const entry = await this.getEntry(dataset, year, ctx);
-    const total = entry.variables.get(denominator);
+    const total = getVariable(entry, denominator);
     const table = total?.group;
     if (!total || !table || !isAcsDataset(dataset) || !DETAILED_TABLE.test(table)) {
       return { nested: false, notComputed: [] };
@@ -1886,13 +2176,24 @@ export class VariableCacheService {
     const totalPath = labelPath(total.label);
     const lineUnder = (variable: CensusVariable | undefined): variable is CensusVariable =>
       variable?.group === table && isUnder(labelPath(variable.label), totalPath);
-    const part = entry.variables.get(numerator);
-    const notComputed = (tablesOf(entry).get(table.toUpperCase())?.members ?? [])
-      .filter((code) => {
-        const line = entry.variables.get(code);
-        return lineUnder(line) && labelPath(line.label).at(-1)?.toLowerCase() === 'not computed';
-      })
-      .sort();
+    const part = getVariable(entry, numerator);
+    const isNotComputedUnder = (label: string) => {
+      const path = labelPath(label);
+      return isUnder(path, totalPath) && path.at(-1)?.toLowerCase() === 'not computed';
+    };
+    const notComputed: string[] = [];
+    for (const code of tablesOf(entry).get(table.toUpperCase())?.members ?? []) {
+      const stored = entry.variables.get(code);
+      if (!stored || groupOf(entry, stored) !== table) continue;
+      if (isNotComputedUnder(stored.label)) notComputed.push(code);
+      if (
+        (stored.flags & VAR_FLAG_SYNTH_MOE) !== 0 &&
+        isNotComputedUnder(marginOfErrorLabel(stored.label))
+      ) {
+        notComputed.push(`${code.slice(0, -1)}M`);
+      }
+    }
+    notComputed.sort();
     return {
       nested: part?.group === table && (numerator === denominator || lineUnder(part)),
       notComputed,
@@ -1905,10 +2206,14 @@ export class VariableCacheService {
     year: number,
     ctx: Context,
   ): Promise<CensusVariable[]> {
-    const variables = await this.getVariables(dataset, year, ctx);
-    return [...variables.values()]
-      .filter(isFilterDimension)
-      .sort((a, b) => a.code.localeCompare(b.code));
+    const entry = await this.getEntry(dataset, year, ctx);
+    const dimensions: CensusVariable[] = [];
+    for (const [code, stored] of entry.variables) {
+      if ((stored.flags & VAR_FLAG_REQUIRED) === 0) continue;
+      const variable = hydrateVariable(entry, code, stored);
+      if (isFilterDimension(variable)) dimensions.push(variable);
+    }
+    return dimensions.sort((a, b) => a.code.localeCompare(b.code));
   }
 
   /**
@@ -1921,11 +2226,20 @@ export class VariableCacheService {
     year: number,
     ctx: Context,
   ): Promise<RecordDimension[]> {
-    const variables = await this.getVariables(dataset, year, ctx);
-    return [...variables.values()]
-      .filter(isRecordDimension)
-      .map((v) => ({ code: v.code, label: v.label, labelAttribute: v.labelAttribute }))
-      .sort((a, b) => a.code.localeCompare(b.code));
+    const entry = await this.getEntry(dataset, year, ctx);
+    const dimensions: RecordDimension[] = [];
+    for (const [code, stored] of entry.variables) {
+      if (stored.labelAttribute === undefined) continue;
+      const variable = hydrateVariable(entry, code, stored);
+      if (isRecordDimension(variable)) {
+        dimensions.push({
+          code: variable.code,
+          label: variable.label,
+          labelAttribute: variable.labelAttribute,
+        });
+      }
+    }
+    return dimensions.sort((a, b) => a.code.localeCompare(b.code));
   }
 
   /**
@@ -1953,18 +2267,20 @@ export class VariableCacheService {
    * probe, which leaves the value map unchecked rather than checked against a guess.
    */
   async findPublicationProbes(dataset: string, year: number, ctx: Context): Promise<string[]> {
-    const variables = await this.getVariables(dataset, year, ctx);
+    const entry = await this.getEntry(dataset, year, ctx);
     const tables = new Map<string, string[]>();
     const untabled: string[] = [];
-    for (const v of variables.values()) {
-      if (v.required || v.predicateType !== 'int') continue;
-      if (!v.group || v.group === 'N/A') {
-        untabled.push(v.code);
+    for (const [code, stored] of entry.variables) {
+      if ((stored.flags & VAR_FLAG_REQUIRED) !== 0 || (stored.flags & VAR_FLAG_PT_INT) === 0)
+        continue;
+      const group = groupOf(entry, stored);
+      if (!group || group === 'N/A') {
+        untabled.push(code);
         continue;
       }
-      const members = tables.get(v.group) ?? [];
-      members.push(v.code);
-      tables.set(v.group, members);
+      const members = tables.get(group) ?? [];
+      members.push(code);
+      tables.set(group, members);
     }
     const firstMeasureOf = (table: string) => tables.get(table)?.sort().slice(0, 1) ?? [];
     const [coarsest] = [...tables.keys()].sort(
@@ -2000,15 +2316,6 @@ export class VariableCacheService {
         recovery: DATASET_RECOVERY,
       });
     }
-  }
-
-  /** The variable map for a dataset+year. */
-  private async getVariables(
-    dataset: string,
-    year: number,
-    ctx: Context,
-  ): Promise<Map<string, CensusVariable>> {
-    return (await this.getEntry(dataset, year, ctx)).variables;
   }
 
   /**
@@ -2228,10 +2535,22 @@ export class VariableCacheService {
     return universes;
   }
 
+  /** Serve an immutable local file-dataset descriptor outside the downloaded-dictionary LRU. */
+  private getFileEntry(dataset: FileDataset, year: number): CacheEntry {
+    const localKey = dataset === 'bps' ? 'bps' : `${dataset}:${year}`;
+    const existing = this.localEntries.get(localKey);
+    if (existing) return existing;
+    const entry = buildLocalEntry(fileVariables(dataset, year));
+    this.localEntries.set(localKey, entry);
+    return entry;
+  }
+
   /** Get or fetch the cache entry for a dataset+year. Cached in-memory with TTL. */
   private async getEntry(dataset: string, year: number, ctx: Context): Promise<CacheEntry> {
     this.validateDataset(dataset);
     this.validateYear(dataset, year);
+
+    if (isFileDataset(dataset)) return this.getFileEntry(dataset, year);
 
     const cacheKey = censusDatasetUrl(dataset, year);
     const existing = this.cache.get(cacheKey);
@@ -2241,19 +2560,6 @@ export class VariableCacheService {
       return existing;
     }
 
-    if (isFileDataset(dataset)) {
-      const entry: CacheEntry = {
-        variables: new Map(fileVariables(dataset, year).map((v) => [v.code, v])),
-        supportsUcgid: false,
-        spellings: new Map(),
-        attributeNames: new Set(),
-        attributeLists: new Map(),
-        attributes: new Map(),
-        conceptless: false,
-      };
-      this.cache.set(cacheKey, entry);
-      return entry;
-    }
     ctx.log.info('Fetching variables.json', { dataset, year });
     const raw = (await this.fetchMetadata(
       `${cacheKey}/variables.json`,
@@ -2270,9 +2576,14 @@ export class VariableCacheService {
       },
     )) as RawVariablesJson;
 
-    const variables = new Map<string, CensusVariable>();
+    const variables = new Map<string, StoredVariable>();
+    const concepts: string[] = [];
+    const conceptIds = new Map<string, number>();
+    const groups: string[] = [];
+    const groupIds = new Map<string, number>();
     const attributeNames = new Set<string>();
     const attributeLists = new Map<string, string[]>();
+    const spellings = new Map<string, string>();
     const rawVars = raw.variables ?? {};
     // The E/M suffix convention is an ACS table convention, not a Census-wide one — inferring
     // it elsewhere, or on the ACS comparison profiles, invents codes the dataset does not have.
@@ -2281,51 +2592,53 @@ export class VariableCacheService {
     for (const [code, entry] of Object.entries(rawVars)) {
       if (code === 'for' || code === 'in' || code === 'ucgid' || code === 'time') continue;
 
-      const variable: CensusVariable = {
-        code,
-        label: entry.label ?? '',
-        predicateType: entry.predicateType ?? 'string',
-      };
-
-      if (entry.concept && !isSharedAcrossTables(entry.group)) variable.concept = entry.concept;
-      if (entry.required != null) variable.required = true;
-      if (entry.values?.item) variable.values = entry.values.item;
-      if (entry.group) variable.group = entry.group;
+      const predicateType = entry.predicateType ?? 'string';
+      const ptFlags = predicateTypeFlags(predicateType);
+      let flags = ptFlags;
+      if (entry.required != null) flags |= VAR_FLAG_REQUIRED;
       // From the raw entry: `predicateType` above reads a missing type as `string`.
-      if (isCodeColumn(code, entry, dataset)) variable.codeColumn = true;
+      if (isCodeColumn(code, entry, dataset)) flags |= VAR_FLAG_CODE_COLUMN;
 
       // `attributes` is a comma-separated list mixing flag columns with the label column
-      // (e.g. "NAICS2017_F,NAICS2017_LABEL,NAICS2017_F").
+      // (e.g. "NAICS2017_F,NAICS2017_LABEL,NAICS2017_F"). Standard uppercase ACS patterns
+      // (`[EA]` and `[EA, M, MA]`) pack into `flags` instead of duplicating ~110k strings.
       const attributes =
         entry.attributes
           ?.split(',')
           .map((name) => name.trim())
           .filter(Boolean) ?? [];
-      for (const name of attributes) attributeNames.add(name);
-      if (attributes.length > 0) attributeLists.set(code, attributes);
+      if (attributes.length > 0) {
+        const stdAttrFlag = standardAttributeFlag(code, attributes);
+        if (stdAttrFlag !== 0) {
+          flags |= stdAttrFlag;
+        } else {
+          for (const name of attributes) attributeNames.add(name);
+          attributeLists.set(code, attributes);
+        }
+      }
+
       // `_TTL` labels a filter dimension on some vintages (`acs/acs1/spp` 2012–2017 `POPGROUP_TTL`).
       // It is read only on a required dimension, since a labelled column that is not required is
       // taken as a record dimension, and requesting one changes which rows a query returns.
-      const labelAttribute = attributes.find(
+      let labelAttribute = attributes.find(
         (name) =>
           name === `${code}_LABEL` ||
           name === `${code}_DESC` ||
-          (variable.required === true && name === `${code}_TTL`),
+          ((flags & VAR_FLAG_REQUIRED) !== 0 && name === `${code}_TTL`),
       );
-      if (labelAttribute) variable.labelAttribute = labelAttribute;
 
       // YEAR labels itself. SAHIE publishes each category label as a standalone column.
-      if (isEstimateSeries(dataset) && code === 'YEAR') variable.labelAttribute = code;
+      if (isEstimateSeries(dataset) && code === 'YEAR') labelAttribute = code;
       if (dataset === 'timeseries/healthins/sahie' && code.endsWith('CAT')) {
         const description = `${code.slice(0, -3)}_DESC`;
-        if (Object.hasOwn(rawVars, description)) variable.labelAttribute = description;
+        if (Object.hasOwn(rawVars, description)) labelAttribute = description;
       }
 
       // Every ACS dataset lists an estimate's annotation column beside it, from acs/acs1 2005 on; a
       // column it does not list is a 400 when requested, so only a listed one is recorded.
       const annotationAttribute = `${code}A`;
       if (isAcsDataset(dataset) && code.endsWith('E') && attributes.includes(annotationAttribute)) {
-        variable.annotationAttribute = annotationAttribute;
+        flags |= VAR_FLAG_HAS_ANNOTATION;
       }
 
       /**
@@ -2339,7 +2652,7 @@ export class VariableCacheService {
         code === 'NAICS2002' &&
         Object.hasOwn(rawVars, 'NAICS_TTL')
       ) {
-        variable.labelAttribute = 'NAICS_TTL';
+        labelAttribute = 'NAICS_TTL';
       }
 
       // A measure's flag column is named in `attributes` on current vintages and published as a
@@ -2351,7 +2664,7 @@ export class VariableCacheService {
         (entry.predicateType === 'int' || entry.predicateType === 'float') &&
         (attributes.includes(flagAttribute) || Object.hasOwn(rawVars, flagAttribute))
       ) {
-        variable.flagAttribute = flagAttribute;
+        flags |= VAR_FLAG_HAS_FLAG;
       }
 
       // Infer E↔M sibling codes by suffix pattern: ACS variables.json omits M-suffix (MOE)
@@ -2363,61 +2676,68 @@ export class VariableCacheService {
       if (inferMargins && entry.group !== 'N/A') {
         if (code.endsWith('M')) {
           const estimateCode = `${code.slice(0, -1)}E`;
-          if (rawVars[estimateCode]) {
-            variable.estimateCode = estimateCode;
-            variable.attributeOf = estimateCode;
-            variable.attributeType = 'MARGIN_OF_ERROR';
-          }
+          if (rawVars[estimateCode]) flags |= VAR_FLAG_EXPLICIT_MOE;
         } else if (code.endsWith('E')) {
           const moeCode = `${code.slice(0, -1)}M`;
           if (
             attributes.length === 0 ||
             attributes.includes(moeCode) ||
             Object.hasOwn(rawVars, moeCode)
-          )
-            variable.moeCode = moeCode;
+          ) {
+            flags |= VAR_FLAG_HAS_MOE;
+          }
         }
       }
 
-      variables.set(code, variable);
+      const stored: StoredVariable = { flags, label: entry.label ?? '' };
+      if (ptFlags === 0) stored.predicateType = predicateType;
+      if (entry.concept && !isSharedAcrossTables(entry.group)) {
+        stored.conceptId = poolIndex(concepts, conceptIds, entry.concept);
+      }
+      if (entry.group) stored.groupId = poolIndex(groups, groupIds, entry.group);
+      if (labelAttribute !== undefined) stored.labelAttribute = labelAttribute;
+      if (entry.values?.item) stored.values = entry.values.item;
+
+      variables.set(code, stored);
+      const upper = code.toUpperCase();
+      if (upper !== code) spellings.set(upper, code);
     }
 
-    // Synthesize the M entries variables.json leaves out, as the Census publishes each one in its
-    // own per-variable record, so a lookup or search of an M code needs no further request.
-    for (const [code, variable] of variables) {
-      if (variable.moeCode && !variables.has(variable.moeCode)) {
-        variables.set(variable.moeCode, {
-          code: variable.moeCode,
-          label: marginOfErrorLabel(variable.label),
-          ...(variable.concept !== undefined && { concept: variable.concept }),
-          ...(variable.group && { group: variable.group }),
-          // A margin is an integer unless its estimate is fractional: the year medians are typed
-          // `string`, but their published margins are `int`.
-          predicateType: variable.predicateType === 'float' ? 'float' : 'int',
-          estimateCode: code,
-          attributeOf: code,
-          attributeType: 'MARGIN_OF_ERROR',
-        });
+    // Mark estimates whose M sibling is absent from variables.json for on-demand synthesis.
+    let synthesizedCount = 0;
+    for (const [code, stored] of variables) {
+      if ((stored.flags & VAR_FLAG_HAS_MOE) === 0) continue;
+      const moeCode = `${code.slice(0, -1)}M`;
+      if (!variables.has(moeCode)) {
+        stored.flags |= VAR_FLAG_SYNTH_MOE;
+        synthesizedCount++;
+        const upper = moeCode.toUpperCase();
+        if (upper !== moeCode) spellings.set(upper, moeCode);
       }
     }
 
-    const spellings = new Map<string, string>();
-    for (const name of [...variables.keys(), ...attributeNames]) {
+    for (const name of attributeNames) {
       const upper = name.toUpperCase();
       if (upper !== name) spellings.set(upper, name);
     }
 
     const fresh: CacheEntry = {
       variables,
+      concepts,
+      groups,
       attributeLists,
       attributeNames,
       attributes: new Map(),
-      conceptless: ![...variables.values()].some((variable) => variable.concept?.trim()),
+      conceptless: !concepts.some((concept) => concept.trim()),
       supportsUcgid: Object.hasOwn(rawVars, 'ucgid'),
       spellings,
     };
     this.cache.set(cacheKey, fresh);
-    ctx.log.info('Variable cache populated', { dataset, year, variableCount: variables.size });
+    ctx.log.info('Variable cache populated', {
+      dataset,
+      year,
+      variableCount: variables.size + synthesizedCount,
+    });
     return fresh;
   }
 }

@@ -36,10 +36,36 @@ export function isSharedAcrossTables(group: string | undefined): boolean {
   return group?.includes(',') ?? false;
 }
 
+/** The one table a `group` string names, or undefined for shared and table-less columns. */
+export function tableOfGroup(group: string | undefined): string | undefined {
+  return group && group !== 'N/A' && !isSharedAcrossTables(group) ? group : undefined;
+}
+
 /** The one table a variable belongs to, or undefined for shared and table-less columns. */
 export function tableOf(variable: CensusVariable): string | undefined {
-  const { group } = variable;
-  return group && group !== 'N/A' && !isSharedAcrossTables(group) ? group : undefined;
+  return tableOfGroup(variable.group);
+}
+
+/**
+ * Compact dictionary view backed by pooled strings and on-demand synthesized margins of error, so
+ * `rankVariables` scores each raw variable once and materializes only the returned result page.
+ */
+export interface CompactVariableSource {
+  /** Visit each raw variable without allocating a `CensusVariable`. */
+  forEachRaw(
+    visit: (
+      code: string,
+      label: string,
+      concept: string | undefined,
+      group: string | undefined,
+      estimateCode: string | undefined,
+      hasSynthesizedMoe: boolean,
+    ) => void,
+  ): void;
+  /** Label of a raw variable by code, for an explicit margin referencing its estimate. */
+  labelOf(code: string): string | undefined;
+  /** Materialize one `CensusVariable` (raw or synthesized margin) for the returned page. */
+  materialize(code: string): CensusVariable | undefined;
 }
 
 /**
@@ -97,8 +123,7 @@ export function looksLikeCode(token: string): boolean {
   return /^\p{L}[\p{L}\p{N}_]*$/u.test(token) && /[\d_]/.test(token);
 }
 
-const byCode = (a: CensusVariable, b: CensusVariable) =>
-  a.code < b.code ? -1 : a.code > b.code ? 1 : 0;
+const byCodeString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
  * Words ending in s that are not the plural of the word without it: "Means of Transportation" is
@@ -206,6 +231,7 @@ const Placement = {
 } as const;
 
 interface Candidate {
+  code: string;
   conceptLength: number;
   depth: number;
   /** Matched query words the variable holds only in another form than the one typed. */
@@ -213,7 +239,6 @@ interface Candidate {
   /** In a Puerto Rico–only table or a `B99` allocation table (see `rankVariables`). */
   narrowTable: boolean;
   placement: (typeof Placement)[keyof typeof Placement];
-  variable: CensusVariable;
 }
 
 /**
@@ -260,7 +285,7 @@ interface Candidate {
  * since `…E` sorts before `…M`.
  */
 export function rankVariables(
-  variables: ReadonlyMap<string, CensusVariable>,
+  variables: ReadonlyMap<string, CensusVariable> | CompactVariableSource,
   query: string,
   limit: number,
   code?: string,
@@ -282,11 +307,25 @@ export function rankVariables(
     return { variables: [], totalMatches: 0, codeMatches: 0, matchedTermCount: 0, termCount: 0 };
   }
 
+  const source: CompactVariableSource =
+    'forEachRaw' in variables
+      ? variables
+      : {
+          forEachRaw(visit) {
+            for (const v of variables.values()) {
+              visit(v.code, v.label, v.concept, v.group, v.estimateCode, false);
+            }
+          },
+          labelOf: (c) => variables.get(c)?.label,
+          materialize: (c) => variables.get(c),
+        };
+
   const phrase = padded(queryWords);
   const bare = queryWords.join(' ');
   const typedQuery = { phrase: padded(typed), bare: typed.join(' ') };
   let best = 0;
   let tier: Candidate[] = [];
+  const asCode: string[] = [];
 
   // A table's concept repeats on every one of its variables (acs/acs5 carries ~1,200 distinct
   // concepts across ~57,000 entries), so each distinct string is tokenized once per search.
@@ -300,11 +339,19 @@ export function rankVariables(
     return value;
   };
 
-  for (const variable of variables.values()) {
-    const estimate = variable.estimateCode ? variables.get(variable.estimateCode) : undefined;
-    const labelText = estimate?.label ?? variable.label;
+  source.forEachRaw((varCode, varLabel, varConcept, varGroup, estimateCode, hasSynthesizedMoe) => {
+    const table = tableOfGroup(varGroup);
+    if (code !== undefined) {
+      if (varCode === code || table === code) asCode.push(varCode);
+      if (hasSynthesizedMoe) {
+        const moeCode = `${varCode.slice(0, -1)}M`;
+        if (moeCode === code || table === code) asCode.push(moeCode);
+      }
+    }
+
+    const labelText = (estimateCode ? source.labelOf(estimateCode) : undefined) ?? varLabel;
     const labelTokens = normalize(labelText);
-    const conceptTokens = variable.concept === undefined ? NO_TOKENS : normalize(variable.concept);
+    const conceptTokens = varConcept === undefined ? NO_TOKENS : normalize(varConcept);
     const label = labelTokens.folded;
     const concept = conceptTokens.folded;
 
@@ -319,7 +366,7 @@ export function rankVariables(
       );
       if (!held) foldedOnly++;
     }
-    if (count === 0 || count < best) continue;
+    if (count === 0 || count < best) return;
     if (count > best) {
       best = count;
       tier = [];
@@ -347,16 +394,17 @@ export function rankVariables(
               ? Placement.Concept
               : Placement.TermsOnly;
 
-    const table = tableOf(variable);
-    tier.push({
-      variable,
+    const candidate: Candidate = {
+      code: varCode,
       foldedOnly,
       placement,
       depth: segments.length,
       narrowTable: table !== undefined && (isPuertoRicoTable(table) || table.startsWith('B99')),
-      conceptLength: variable.concept?.length ?? 0,
-    });
-  }
+      conceptLength: varConcept?.length ?? 0,
+    };
+    tier.push(candidate);
+    if (hasSynthesizedMoe) tier.push({ ...candidate, code: `${varCode.slice(0, -1)}M` });
+  });
 
   tier.sort(
     (a, b) =>
@@ -365,25 +413,28 @@ export function rankVariables(
       a.depth - b.depth ||
       Number(a.narrowTable) - Number(b.narrowTable) ||
       a.conceptLength - b.conceptLength ||
-      byCode(a.variable, b.variable),
+      byCodeString(a.code, b.code),
   );
 
-  const asCode =
-    code === undefined
-      ? []
-      : [...variables.values()].filter((v) => v.code === code || tableOf(v) === code).sort(byCode);
-  const heldAsTyped = new Set(tier.filter((c) => c.foldedOnly === 0).map((c) => c.variable));
+  asCode.sort(byCodeString);
+  const heldAsTyped = new Set(tier.filter((c) => c.foldedOnly === 0).map((c) => c.code));
   const codeTier =
     code !== undefined &&
     (looksLikeCode(code) ||
       tier.length === 0 ||
-      (codeToken(query) === code && asCode.some((v) => !heldAsTyped.has(v))))
+      (codeToken(query) === code && asCode.some((c) => !heldAsTyped.has(c))))
       ? asCode
       : [];
 
+  const materializePage = (codes: string[]) =>
+    codes.slice(offset, offset + limit).flatMap((c) => {
+      const variable = source.materialize(c);
+      return variable ? [variable] : [];
+    });
+
   if (codeTier.length === 0) {
     return {
-      variables: tier.slice(offset, offset + limit).map((c) => c.variable),
+      variables: materializePage(tier.map((c) => c.code)),
       totalMatches: tier.length,
       codeMatches: 0,
       matchedTermCount: best,
@@ -394,12 +445,10 @@ export function rankVariables(
   const inCodeTier = new Set(codeTier);
   const ranked = [
     ...codeTier,
-    ...(best === terms.length
-      ? tier.map((c) => c.variable).filter((variable) => !inCodeTier.has(variable))
-      : []),
+    ...(best === terms.length ? tier.map((c) => c.code).filter((c) => !inCodeTier.has(c)) : []),
   ];
   return {
-    variables: ranked.slice(offset, offset + limit),
+    variables: materializePage(ranked),
     totalMatches: ranked.length,
     codeMatches: codeTier.length,
     matchedTermCount: terms.length,

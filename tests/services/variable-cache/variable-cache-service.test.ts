@@ -12,7 +12,7 @@ import {
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusCallContext } from '@/services/census-api/census-request.js';
-import type { CensusVariable } from '@/services/variable-cache/types.js';
+import type { CensusVariable, RawVariablesJson } from '@/services/variable-cache/types.js';
 import {
   annotationColumnsFor,
   CONCEPT_VINTAGES,
@@ -7231,5 +7231,553 @@ describe('shareColumnsFor (#148)', () => {
       'B28002_001E',
       'B28002_001M',
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #198 — compact API cache entries and local file-dataset isolation
+// ---------------------------------------------------------------------------------------------
+
+describe('VariableCacheService — compact dictionary invariants (characterization, #198)', () => {
+  const mixedDictionary = {
+    variables: {
+      B19013_001E: {
+        label: 'Estimate!!Median household income in the past 12 months',
+        concept: 'Median Household Income in the Past 12 Months',
+        predicateType: 'int',
+        group: 'B19013',
+        attributes: 'B19013_001EA,B19013_001M,B19013_001MA',
+      },
+      B25035_001E: {
+        label: 'Estimate!!Median year structure built',
+        concept: 'Median Year Structure Built',
+        predicateType: 'string',
+        group: 'B25035',
+        attributes: 'B25035_001EA,B25035_001M,B25035_001MA',
+      },
+      B99191_001E: {
+        label: 'Estimate!!Total:',
+        concept: 'Allocation of Individuals Income',
+        predicateType: 'int',
+        group: 'B99191',
+        attributes: 'B99191_001EA',
+      },
+      B01003_001E: {
+        label: 'Estimate!!Total',
+        concept: 'Total Population',
+        predicateType: 'int',
+        group: 'B01003',
+        attributes: 'B01003_001EA,B01003_001M,B01003_001MA',
+      },
+      // Explicit M entry published alongside standard attributes must keep its own metadata once.
+      B01003_001M: {
+        label: 'Margin of Error!!Total (published)',
+        concept: 'Total Population',
+        predicateType: 'float',
+        group: 'B01003',
+      },
+      // Non-standard attribute order must survive resolveGroup verbatim.
+      B01001_001E: {
+        label: 'Estimate!!Total:',
+        concept: 'Sex by Age',
+        predicateType: 'int',
+        group: 'B01001',
+        attributes: 'B01001_001M,B01001_001EA',
+      },
+      // Non-standard predicateType round-trips verbatim.
+      CUSTOM_DT: {
+        label: 'Custom timestamp',
+        predicateType: 'datetime',
+        group: 'N/A',
+      },
+      GEO_ID: {
+        label: 'Geography',
+        predicateType: 'string',
+        group: 'B19013,B25035,B99191,B01003,B01001',
+        attributes: 'NAME',
+      },
+    },
+  };
+
+  const notHeld = () =>
+    new Response(TOMCAT_404, { status: 404, headers: { 'content-type': 'text/html' } });
+
+  it('preserves explicit M entries without duplicating them in lookup, search, paging, or resolveGroup', async () => {
+    serve({
+      '/data/2024/acs/acs5/variables.json': mixedDictionary,
+      '/data/2024/acs/acs5/groups.json': { groups: [] },
+    });
+    const ctx = createMockContext();
+
+    const { variables: found } = await service.getVariablesByCode(
+      ['B01003_001E', 'B01003_001M', 'CUSTOM_DT'],
+      'acs/acs5',
+      2024,
+      ctx,
+    );
+    expect(found[0]).toMatchObject({
+      code: 'B01003_001E',
+      annotationAttribute: 'B01003_001EA',
+      moeCode: 'B01003_001M',
+    });
+    expect(found[1]).toEqual({
+      code: 'B01003_001M',
+      label: 'Margin of Error!!Total (published)',
+      concept: 'Total Population',
+      group: 'B01003',
+      predicateType: 'float',
+      estimateCode: 'B01003_001E',
+      attributeOf: 'B01003_001E',
+      attributeType: 'MARGIN_OF_ERROR',
+    });
+    expect(found[2]).toMatchObject({ code: 'CUSTOM_DT', predicateType: 'datetime' });
+
+    const tableSearch = await service.searchVariables(
+      { query: 'B01003', dataset: 'acs/acs5', year: 2024, limit: 10 },
+      ctx,
+    );
+    expect(tableSearch.variables.map((v) => v.code)).toEqual(['B01003_001E', 'B01003_001M']);
+    expect(tableSearch.totalMatches).toBe(2);
+    expect(tableSearch.codeMatches).toBe(2);
+
+    const exactM = await service.searchVariables(
+      { query: 'B01003_001M', dataset: 'acs/acs5', year: 2024, limit: 10 },
+      ctx,
+    );
+    expect(exactM.variables.map((v) => v.code)).toEqual(['B01003_001M']);
+    expect(exactM.totalMatches).toBe(1);
+    expect(exactM.codeMatches).toBe(1);
+
+    const keyword = await service.searchVariables(
+      { query: 'total population', dataset: 'acs/acs5', year: 2024, limit: 10 },
+      ctx,
+    );
+    expect(keyword.variables.map((v) => v.code)).toEqual(['B01003_001E', 'B01003_001M']);
+    expect(keyword.totalMatches).toBe(2);
+
+    const group = await service.resolveGroup('B01003', 'acs/acs5', 2024, ctx);
+    expect(group.columns).toEqual([
+      'B01003_001E',
+      'B01003_001EA',
+      'B01003_001M',
+      'B01003_001MA',
+      'GEO_ID',
+      'NAME',
+    ]);
+  });
+
+  it('matches a synthesized M code alone, pages table results cleanly past the end, and keeps string estimate margins typed int', async () => {
+    serve({ '/data/2024/acs/acs5/variables.json': mixedDictionary });
+    const ctx = createMockContext();
+
+    const exactSynthM = await service.searchVariables(
+      { query: 'b19013_001m', dataset: 'acs/acs5', year: 2024, limit: 10 },
+      ctx,
+    );
+    expect(exactSynthM.variables.map((v) => v.code)).toEqual(['B19013_001M']);
+    expect(exactSynthM.totalMatches).toBe(1);
+    expect(exactSynthM.codeMatches).toBe(1);
+
+    const page0 = await service.searchVariables(
+      { query: 'B19013', dataset: 'acs/acs5', year: 2024, limit: 1, offset: 0 },
+      ctx,
+    );
+    const page1 = await service.searchVariables(
+      { query: 'B19013', dataset: 'acs/acs5', year: 2024, limit: 1, offset: 1 },
+      ctx,
+    );
+    const pastEnd = await service.searchVariables(
+      { query: 'B19013', dataset: 'acs/acs5', year: 2024, limit: 1, offset: 5 },
+      ctx,
+    );
+    expect(page0.variables.map((v) => v.code)).toEqual(['B19013_001E']);
+    expect(page1.variables.map((v) => v.code)).toEqual(['B19013_001M']);
+    expect(pastEnd.variables).toEqual([]);
+    expect([page0.totalMatches, page1.totalMatches, pastEnd.totalMatches]).toEqual([2, 2, 2]);
+    expect([page0.codeMatches, page1.codeMatches, pastEnd.codeMatches]).toEqual([2, 2, 2]);
+
+    const yearBuilt = await service.lookupVariables(
+      ['B25035_001E', 'B25035_001M'],
+      'acs/acs5',
+      2024,
+      ctx,
+    );
+    expect(yearBuilt.get('B25035_001E')?.predicateType).toBe('string');
+    expect(yearBuilt.get('B25035_001M')).toMatchObject({
+      code: 'B25035_001M',
+      label: 'Margin of Error!!Median year structure built',
+      predicateType: 'int',
+      estimateCode: 'B25035_001E',
+      attributeOf: 'B25035_001E',
+      attributeType: 'MARGIN_OF_ERROR',
+    });
+  });
+
+  it('recognizes standard EA/MA attributes, rejects unlisted M/MA on EA-only tables, and preserves non-standard attribute order', async () => {
+    serve({
+      '/data/2024/acs/acs5/variables.json': mixedDictionary,
+      '/data/2024/acs/acs5/variables/B19013_001MA.json': {
+        name: 'B19013_001MA',
+        label: 'Annotation of Margin of Error!!Median household income',
+        concept: 'Median Household Income in the Past 12 Months',
+        group: 'B19013',
+        predicateType: 'string',
+        'attribute of': 'B19013_001M',
+        'attribute type': 'Annotation',
+      },
+      '/data/2024/acs/acs5/groups.json': {
+        groups: [{ name: 'B19013', 'universe ': 'Households' }],
+      },
+      '/data/2024/acs/acs1/variables/B99191_001M.json': notHeld(),
+      '/data/2024/acs/acs1/variables/B99191_001MA.json': notHeld(),
+    });
+    const ctx = createMockContext();
+
+    await expect(
+      service.searchVariables(
+        { query: 'B19013_001EA', dataset: 'acs/acs5', year: 2024, limit: 10 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({
+      variables: [],
+      codeMiss: { kind: 'attribute', code: 'B19013_001EA' },
+    });
+    await expect(
+      service.searchVariables(
+        { query: 'B19013_001MA', dataset: 'acs/acs5', year: 2024, limit: 10 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({
+      variables: [],
+      codeMiss: { kind: 'attribute', code: 'B19013_001MA' },
+    });
+    await expect(
+      service.searchVariables(
+        { query: 'B99191_001EA', dataset: 'acs/acs5', year: 2024, limit: 10 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({
+      variables: [],
+      codeMiss: { kind: 'attribute', code: 'B99191_001EA' },
+    });
+    await expect(
+      service.searchVariables(
+        { query: 'B99191_001M', dataset: 'acs/acs5', year: 2024, limit: 10 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({
+      variables: [],
+      codeMiss: { kind: 'absent', code: 'B99191_001M' },
+    });
+    await expect(
+      service.searchVariables(
+        { query: 'B99191_001MA', dataset: 'acs/acs5', year: 2024, limit: 10 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({
+      variables: [],
+      codeMiss: { kind: 'absent', code: 'B99191_001MA' },
+    });
+
+    const { variables: attrVars } = await service.getVariablesByCode(
+      ['b19013_001ma'],
+      'acs/acs5',
+      2024,
+      ctx,
+    );
+    expect(attrVars[0]).toMatchObject({
+      code: 'B19013_001MA',
+      attributeOf: 'B19013_001M',
+      attributeType: 'ANNOTATION',
+      universe: 'Households',
+    });
+
+    const nonStandardOrder = await service.resolveGroup('B01001', 'acs/acs5', 2024, ctx);
+    expect(nonStandardOrder.columns).toEqual([
+      'B01001_001E',
+      'B01001_001M',
+      'B01001_001EA',
+      'GEO_ID',
+      'NAME',
+    ]);
+  });
+
+  it('serves all three local file datasets without upstream requests', async () => {
+    const ctx = createMockContext();
+
+    for (const year of [1980, 2001, 2024, 2026]) {
+      const found = await service.lookupVariables(['UNITS', 'VALUE_1'], 'bps', year, ctx);
+      expect([...found.keys()]).toEqual(['UNITS', 'VALUE_1']);
+      expect(await service.supportsUcgid('bps', year, ctx)).toBe(false);
+    }
+    for (const year of [2010, 2020, 2025]) {
+      const search = await service.searchVariables(
+        { query: 'population', dataset: 'pep/subcounty', year, limit: 5 },
+        ctx,
+      );
+      expect(search.totalMatches).toBeGreaterThan(0);
+    }
+    for (const year of [2025, 2026]) {
+      const search = await service.searchVariables(
+        { query: 'births', dataset: 'pep/components', year, limit: 5 },
+        ctx,
+      );
+      expect(search.totalMatches).toBeGreaterThan(0);
+    }
+    await expect(service.resolveGroup('B01001', 'bps', 2024, ctx)).rejects.toMatchObject({
+      data: { reason: 'variable_not_found' },
+    });
+    await expect(
+      service.checkPredicates({ dataset: 'bps', year: 2024, supplied: ['UNITS'] }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'predicate_not_supported' } });
+    expect(requestedUrls).toEqual([]);
+  });
+});
+
+describe('VariableCacheService — #198 regression tests', () => {
+  /**
+   * Build an ACS-scale variables.json payload matching acs/acs1 2025 proportions (~37k raw
+   * variables across ~1,250 concepts/groups, ~98.7% standard [EA,M,MA] estimates, ~1.3% [EA]-only
+   * allocation lines, plus shared GEO_ID -> NAME).
+   */
+  function buildLargeAcsDictionary(rawCount: number, tableCount: number): RawVariablesJson {
+    const variables: RawVariablesJson['variables'] = {};
+    const groupNames: string[] = [];
+    for (let t = 0; t < tableCount; t++) {
+      const prefix = t < 20 ? 'B99' : 'B01';
+      groupNames.push(`${prefix}${String(t).padStart(3, '0')}`);
+    }
+    const perTable = Math.ceil((rawCount - 1) / tableCount);
+    let created = 0;
+    for (let t = 0; t < tableCount && created < rawCount - 1; t++) {
+      const group = groupNames[t] as string;
+      const concept = `Median Household Income and Demographic Distribution by Characteristic Group ${String(t).padStart(4, '0')} (in 2025 Inflation-Adjusted Dollars)`;
+      const isAllocation = t < 20;
+      for (let line = 1; line <= perTable && created < rawCount - 1; line++) {
+        const stem = `${group}_${String(line).padStart(3, '0')}`;
+        const code = `${stem}E`;
+        variables[code] = {
+          label: `Estimate!!Total:!!Category ${t % 30}:!!Subcategory ${line} population and housing estimate`,
+          concept,
+          predicateType: 'int',
+          group,
+          attributes: isAllocation ? `${stem}EA` : `${stem}EA,${stem}M,${stem}MA`,
+        };
+        created++;
+      }
+    }
+    variables.GEO_ID = {
+      label: 'Geography',
+      predicateType: 'string',
+      group: groupNames.join(','),
+      attributes: 'NAME',
+    };
+    return { variables };
+  }
+
+  it('never evicts downloaded API dictionaries when querying all bps, pep/subcounty, and pep/components years', async () => {
+    const ctx = createMockContext();
+
+    // Fill all 24 slots of the downloaded-dictionary LRU (acs/acs5 2024 + 23 nonemp years).
+    await service.supportsUcgid('acs/acs5', 2024, ctx);
+    const nonempYears = (DATASET_AVAILABLE_YEARS.nonemp ?? []).slice(0, 23);
+    for (const year of nonempYears) {
+      await service.supportsUcgid('nonemp', year, ctx);
+    }
+    expect(requestedUrls).toHaveLength(24);
+
+    // Touch every local file-dataset year (47 bps + 3 pep/subcounty + 2 pep/components = 52 queries).
+    for (const year of DATASET_AVAILABLE_YEARS.bps ?? []) {
+      await service.lookupVariables(['UNITS'], 'bps', year, ctx);
+    }
+    for (const year of DATASET_AVAILABLE_YEARS['pep/subcounty'] ?? []) {
+      await service.lookupVariables(['POPESTIMATE2020'], 'pep/subcounty', year, ctx);
+    }
+    for (const year of DATASET_AVAILABLE_YEARS['pep/components'] ?? []) {
+      await service.lookupVariables(['BIRTHS2025'], 'pep/components', year, ctx);
+    }
+
+    // Re-read the oldest entry (acs/acs5 2024) and all 23 nonemp entries: zero refetches.
+    await service.supportsUcgid('acs/acs5', 2024, ctx);
+    for (const year of nonempYears) {
+      await service.supportsUcgid('nonemp', year, ctx);
+    }
+    expect(requestedUrls).toHaveLength(24);
+  });
+
+  it('retains a full 20-vintage acs/acs1-scale history under the 512 MiB cap without refetching on repeat', async () => {
+    const payload = buildLargeAcsDictionary(37_000, 1_250);
+    const serialized = JSON.stringify(payload);
+    const fetchesByUrl = new Map<string, number>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        const key = String(url);
+        fetchesByUrl.set(key, (fetchesByUrl.get(key) ?? 0) + 1);
+        requestedUrls.push(key);
+        return Promise.resolve(
+          new Response(serialized, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }),
+    );
+
+    const ctx = createMockContext();
+    const years = DATASET_AVAILABLE_YEARS['acs/acs1'] ?? [];
+    expect(years).toHaveLength(20);
+
+    // Call 1: loads all 20 vintages.
+    for (const year of years) {
+      const found = await service.lookupVariables(
+        ['B01020_001E', 'B01020_001M', 'B99000_001E', 'B99000_001M'],
+        'acs/acs1',
+        year,
+        ctx,
+      );
+      expect([...found.keys()]).toEqual(['B01020_001E', 'B01020_001M', 'B99000_001E']);
+    }
+    expect(requestedUrls).toHaveLength(20);
+
+    // Call 2: repeating every vintage hits cache with 0 upstream requests.
+    for (const year of years) {
+      await service.lookupVariables(['B01020_001E', 'B01020_001M'], 'acs/acs1', year, ctx);
+    }
+    expect(requestedUrls).toHaveLength(20);
+    expect([...fetchesByUrl.values()].every((count) => count === 1)).toBe(true);
+  }, 30_000);
+
+  it('never picks a synthesized M entry as a raw int publication probe', async () => {
+    queue({
+      variables: {
+        B25035_001E: {
+          label: 'Estimate!!Median year structure built',
+          concept: 'Median Year Structure Built',
+          predicateType: 'string',
+          group: 'B25035',
+          attributes: 'B25035_001EA,B25035_001M,B25035_001MA',
+        },
+      },
+    });
+
+    const probes = await service.findPublicationProbes('acs/acs5', 2024, createMockContext());
+    expect(probes).toEqual([]);
+  });
+
+  it('preserves older [M, MA, EA] attribute order, PR twinColumns with mixed/explicit margins, and synthesized M in checkPredicates', async () => {
+    serve({
+      '/data/2010/acs/acs5/subject/variables.json': {
+        variables: {
+          S0804_C04_068E: {
+            label: 'Estimate!!Total!!Means of transportation',
+            concept: 'Means of Transportation to Work',
+            predicateType: 'int',
+            group: 'S0804',
+            attributes: 'S0804_C04_068M,S0804_C04_068MA,S0804_C04_068EA',
+          },
+          GEO_ID: {
+            label: 'Geography',
+            predicateType: 'string',
+            group: 'S0804',
+            attributes: 'NAME',
+          },
+        },
+      },
+      '/data/2024/acs/acs5/variables.json': {
+        variables: {
+          B07201PR_022E: {
+            label: 'Estimate!!Total:!!Abroad 1 year ago',
+            concept: 'Mobility in Puerto Rico',
+            predicateType: 'int',
+            group: 'B07201PR',
+            attributes: 'B07201PR_022EA,B07201PR_022M,B07201PR_022MA',
+          },
+          B07201_001E: {
+            label: 'Estimate!!Total:',
+            concept: 'Mobility in the United States',
+            predicateType: 'int',
+            group: 'B07201',
+            attributes: 'B07201_001EA,B07201_001M,B07201_001MA',
+          },
+          B07201_002E: {
+            label: 'Estimate!!Total:!!Explicit M line',
+            concept: 'Mobility in the United States',
+            predicateType: 'int',
+            group: 'B07201',
+            attributes: 'B07201_002EA,B07201_002M,B07201_002MA',
+          },
+          B07201_002M: {
+            label: 'Margin of Error!!Total:!!Explicit M line',
+            concept: 'Mobility in the United States',
+            predicateType: 'int',
+            group: 'B07201',
+          },
+          B07201_003E: {
+            label: 'Estimate!!Total:!!No-margin line',
+            concept: 'Mobility in the United States',
+            predicateType: 'int',
+            group: 'B07201',
+            attributes: 'B07201_003EA',
+          },
+          GEO_ID: {
+            label: 'Geography',
+            predicateType: 'string',
+            group: 'B07201,B07201PR',
+            attributes: 'NAME',
+          },
+        },
+      },
+    });
+    const ctx = createMockContext();
+
+    // Older [M, MA, EA] attribute order stays verbatim in resolveGroup and resolves EA/MA attributes.
+    const olderGroup = await service.resolveGroup('S0804', 'acs/acs5/subject', 2010, ctx);
+    expect(olderGroup.columns).toEqual([
+      'GEO_ID',
+      'NAME',
+      'S0804_C04_068E',
+      'S0804_C04_068M',
+      'S0804_C04_068MA',
+      'S0804_C04_068EA',
+    ]);
+    await expect(
+      service.searchVariables(
+        { query: 'S0804_C04_068EA', dataset: 'acs/acs5/subject', year: 2010, limit: 5 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({ codeMiss: { kind: 'attribute', code: 'S0804_C04_068EA' } });
+    await expect(
+      service.searchVariables(
+        { query: 'S0804_C04_068MA', dataset: 'acs/acs5/subject', year: 2010, limit: 5 },
+        ctx,
+      ),
+    ).resolves.toMatchObject({ codeMiss: { kind: 'attribute', code: 'S0804_C04_068MA' } });
+
+    // twinColumns counts B07201_001E + synth M (2) + B07201_002E + explicit M (2) + B07201_003E (1) = 5 (excludes GEO_ID).
+    const pr = await service.describePuertoRicoCoverage(
+      {
+        dataset: 'acs/acs5',
+        year: 2024,
+        level: 'state',
+        rows: [
+          {
+            geographyName: 'Washington',
+            geographyFips: '53',
+            geographyGeoid: '53',
+            variables: { B07201PR_022E: { estimate: null, suppressed: false } },
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(pr).toContain('query "B07201", dataset "acs/acs5", year 2024, limit 5.');
+
+    // checkPredicates recognizes synthesized M (B07201_001M) and flags unlisted B07201_003M.
+    const check = await service.checkPredicates(
+      { dataset: 'acs/acs5', year: 2024, supplied: ['B07201_001M', 'B07201_003M'] },
+      ctx,
+    );
+    expect(check.unknown).toEqual(['B07201_003M']);
   });
 });

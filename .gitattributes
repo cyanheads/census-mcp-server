@@ -11,6 +11,9 @@
 *.mcpb binary
 *.sqlite binary
 
+# Census files as published, whose mixed line endings the parser is tested on
+tests/fixtures/eits/*.csv -text linguist-generated
+
 # Machine-generated files - collapse in PR diffs, exclude from language stats
 bun.lock linguist-generated
 CHANGELOG.md linguist-generated

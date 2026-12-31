@@ -27,6 +27,36 @@ export function invalidFile() {
   );
 }
 
+/** An indicator download that arrived empty, cut short or damaged, which the next one can fix. */
+export function incompleteDownload(cause?: unknown) {
+  return serviceUnavailable(
+    'The Census Bureau indicator file could not be unpacked.',
+    {
+      reason: 'upstream_error',
+      retryable: true,
+      recovery: {
+        hint: 'The Census Bureau download came back empty or incomplete. Retry the request.',
+      },
+    },
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+/** An indicator file this server can no longer read. Each program has one file, with no vintage to fall back on. */
+export function changedLayout(cause?: unknown) {
+  return serviceUnavailable(
+    'The Census Bureau indicator file does not match the layout this server reads.',
+    {
+      reason: 'upstream_error',
+      retryable: false,
+      recovery: {
+        hint: "The file at www.census.gov/econ_datasets/ has changed layout. Retrying won't help.",
+      },
+    },
+    cause === undefined ? undefined : { cause },
+  );
+}
+
 /** A missing field is a layout error. An empty field is still a published cell. */
 export function fieldAt(row: string[], at: number): string {
   const value = row[at];

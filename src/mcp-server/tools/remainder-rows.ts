@@ -3,12 +3,14 @@
  * parent, standing for the part of that parent outside every geography at the level. Both data
  * tools count them in the notice, and census_compare_geographies ranks them after every other row,
  * in GEOID order. A remainder row is one of two kinds. A placeholder stands for no geography of
- * the level and is worded that way. A residual row holds the people (or, on ecnbasic, the
- * establishments) of that part, which count toward the parent, and is never called a placeholder.
+ * the level and is worded that way. A residual row holds the people of that part (on ecnbasic the
+ * establishments, on abscs and absnesd the firms, on timeseries/qwi/sa the jobs), which count toward
+ * the parent, and is never called a placeholder.
  * @module mcp-server/tools/remainder-rows
  */
 
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import { CBSA } from '@/services/census-files/permits.js';
 import { UNDEFINED_SUBDIVISION } from '@/services/geography/geography-service.js';
 
 type Row = Pick<CensusDataRow, 'geographyFips' | 'geographyName'>;
@@ -33,7 +35,7 @@ type RemainderLevel = Rule & {
   noun?: string;
   /** The one dataset whose rows at the level follow the rule, where others publish the level. */
   dataset?: string;
-} & ({ kind: 'placeholder' } | { kind: 'residual'; members: 'people' | 'establishments' });
+} & ({ kind: 'placeholder' } | { kind: 'residual'; members: 'people' | 'establishments' | 'jobs' });
 
 const OR = new Intl.ListFormat('en', { type: 'disjunction' });
 
@@ -59,9 +61,12 @@ const named = (name: string): Rule => {
   };
 };
 
+/** The datasets of county balances that count firms, where ecnbasic counts establishments. */
+const FIRM_DATASETS: ReadonlySet<string> = new Set(['abscs', 'absnesd']);
+
 /**
- * An ecnbasic county balance: its place code (the last five digits) is 98 and the county's code.
- * The notice quotes the first one found as the example.
+ * A business dataset's county balance: its place code (the last five digits) is 98 and the county's
+ * code. The notice quotes the first one found as the example.
  */
 const countyBalance = (matches: (fips: string) => boolean): Rule => ({
   matches: (row) => matches(row.geographyFips),
@@ -98,10 +103,12 @@ const TRIBAL_SUBDIVISION: RemainderLevel = {
  * codes are real chapters and districts). A voting district's "Voting Districts not defined"
  * row has no code of its own — ZZZZZZ or 000000 on 2020, ZZZZZZ or none on 2010, 999999 on 2000 —
  * and dec/pl 2020 also gives 000000 to seven real precincts and 999999 to "LAKE ERIE", so the
- * name identifies it. An ecnbasic county balance ("Balance of Harris County, Texas", or the county
- * itself where it holds no economic place) is place code 98 plus its county's code: the 2022
- * economic place 20198201 also carries that county as its prefix, and the 2017 and 2012 place
- * 98201 carries no county. No ACS or decennial place code begins with 98.
+ * name identifies it. A business dataset's county balance ("Balance of Harris County, Texas", or the
+ * county itself where it holds no economic place) is place code 98 plus its county's code: the 2022
+ * economic place 20198201 also carries that county as its prefix, and the 2017 and 2012 ecnbasic
+ * place and 2017 abscs economic place 98201 carry no county. No ACS or decennial place code begins
+ * with 98. The workforce series lists metro areas within a state and gives the jobs outside them the
+ * code 99999.
  */
 const REMAINDERS = new Map<string, RemainderLevel>([
   [
@@ -146,7 +153,11 @@ const REMAINDERS = new Map<string, RemainderLevel>([
       kind: 'residual',
       members: 'establishments',
       parent: 'county',
-      ...countyBalance((fips) => fips.length === 8 && fips.slice(3) === `98${fips.slice(0, 3)}`),
+      ...countyBalance((fips) =>
+        fips.length === 5
+          ? fips.startsWith('98')
+          : fips.length === 8 && fips.slice(3) === `98${fips.slice(0, 3)}`,
+      ),
     },
   ],
   [
@@ -157,6 +168,17 @@ const REMAINDERS = new Map<string, RemainderLevel>([
       parent: 'county',
       dataset: 'ecnbasic',
       ...countyBalance((fips) => fips.length === 5 && fips.startsWith('98')),
+    },
+  ],
+  [
+    CBSA,
+    {
+      kind: 'residual',
+      members: 'jobs',
+      parent: 'state',
+      noun: 'metropolitan or micropolitan area',
+      dataset: 'timeseries/qwi/sa',
+      ...coded('99999'),
     },
   ],
 ]);
@@ -205,7 +227,7 @@ function countRemainders(
   const role =
     entry.kind === 'placeholder'
       ? ` rather than for a ${noun}`
-      : `, whose ${entry.members} count toward the ${entry.parent}`;
+      : `, whose ${FIRM_DATASETS.has(scope.dataset) ? 'firms' : entry.members} count toward the ${entry.parent}`;
   return { count, one, all, text: `${share} ${entry.identify(first, found)}, ${part}${role}` };
 }
 

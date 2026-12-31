@@ -244,17 +244,18 @@ type CensusFlagEffect = 'withholds' | 'annotates' | 'ranges';
 /**
  * What each business-dataset flag symbol means, and what it does to the value beside it.
  *
- * `cbp`, `ecnbasic`, and `nonemp` publish a `_F` column beside each measure. A withheld cell holds
- * `0` in the measure — the CBP record layouts say "Employment or payroll field set to zero" — and
- * the symbol is the only thing that tells it apart from a real zero. Meanings are from the 2022
+ * The business datasets publish a `_F` column beside each measure. A withheld cell holds `0` in the
+ * measure — the CBP record layouts say "Employment or payroll field set to zero" — and the symbol is
+ * the only thing that tells it apart from a real zero. `abscs` 2024 and `absnesd` 2022 on write null
+ * in place of the `0`, and no vintage of theirs mixes the two. Meanings are from the 2022
  * Economic Census data dictionary, the County Business Patterns record layouts and methodology,
  * and the Nonemployer Statistics methodology. The symbols are case-sensitive: `j` is an employment
  * range, `J` is high noise.
  *
  * Withholding symbols: `D`, `S`, `N`, `Q`, `X`, `*`, the employment ranges `a`–`m`, and the receipt
  * ranges. Range symbols: the data-quality bands `0`–`9` and the noise bands `G`, `H`, `J`, `^`,
- * which the API carries only on the range columns, always beside a `0`. The rest (`r`, `s`, `A`,
- * `Z`, `-`) annotate a figure that was published.
+ * which the API carries only on the range columns, always beside a `0` or a null. The rest (`r`,
+ * `s`, `A`, `Z`, `-`) annotate a figure that was published.
  */
 export const CENSUS_FLAGS: ReadonlyMap<string, { meaning: string; effect: CensusFlagEffect }> =
   new Map([

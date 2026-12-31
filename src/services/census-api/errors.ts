@@ -11,6 +11,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { defaultIsTransient } from '@cyanheads/mcp-ts-core/utils';
+import { readGeographyLevel } from '@/services/census-api/geography-level.js';
 import { CBSA } from '@/services/census-files/permits.js';
 import { releaseCoverage } from '@/services/census-files/population.js';
 
@@ -57,12 +58,14 @@ export function levelNotSupportedMessage(
     return `Geography level "${level}" does not exist in ${dataset}. Available levels: ${listed}.`;
   }
   const head = `Geography level "${level}" does not exist in ${dataset}${year === undefined ? '' : ` (${year})`}.`;
+  // The vintage does not publish the level, so an alias or plural of it reaches here as typed.
+  const namesOneOf = (levels: string[]) => levels.includes(readGeographyLevel(level, levels).level);
   const otherRelease = year === 2026 ? ['county', CBSA] : ['us', 'region'];
-  if (dataset === 'pep/components' && year !== undefined && otherRelease.includes(level))
+  if (dataset === 'pep/components' && year !== undefined && namesOneOf(otherRelease))
     return `${head} Use year ${year === 2026 ? 2025 : 2026} or omit year to select the latest release for this level. Available levels in ${year}: ${availableLevels.join(', ')}.`;
-  if (dataset === 'pep/subcounty' && year === 2025 && (level === 'county' || level === 'state'))
+  if (dataset === 'pep/subcounty' && year === 2025 && namesOneOf(['county', 'state']))
     return `${head} Use year 2010 or 2020 for intercensal estimates, or pep/components for recent estimates.`;
-  if (dataset === 'bps' && year !== undefined && year < 1990 && level === 'county')
+  if (dataset === 'bps' && year !== undefined && year < 1990 && namesOneOf(['county']))
     return `${head} County permit files start in 1990; use year 1990 or later, or omit year for the latest year. Available levels in ${year}: ${availableLevels.join(', ')}.`;
   return availableLevels.length <= LEVELS_NAMED_LIMIT
     ? `${head} Available levels: ${availableLevels.join(', ')}.`
@@ -124,9 +127,17 @@ function upstreamMessage(body: unknown): string | undefined {
 export const FIRST_UNKNOWN_ONLY =
   'The Census API names only the first unknown code in a request, so check the others before retrying.';
 
+/** The next step for a code a data request found unknown when no other dataset is known to hold it. */
+export const FIND_CODES_HINT =
+  'Call census_search_variables to find valid codes for this dataset and year, or census_get_variable to confirm one.';
+
 /** The next step for a data-endpoint failure that a later call can get past. */
-const RETRY_LATER_HINT =
+export const RETRY_LATER_HINT =
   'Retry the request; if it persists, the Census API is temporarily unavailable for this dataset and year.';
+
+/** The same step for a file that comes from another server. */
+export const FILE_RETRY_HINT =
+  'Retry the request; if it persists, the file server is temporarily unavailable.';
 
 /**
  * The next step for a data query that spent its deadline. Each attempt is capped, response body
@@ -167,6 +178,7 @@ export function censusDeadlineError(
     year: number;
     variables?: readonly string[];
     group?: { readonly id: string };
+    fileServer?: string;
   },
 ): unknown {
   if (!(error instanceof McpError) || error.data?.reason !== 'retry_deadline_exceeded')
@@ -178,7 +190,7 @@ export function censusDeadlineError(
   };
   return new McpError(
     JsonRpcErrorCode.ServiceUnavailable,
-    `The Census API did not finish answering for ${scope.dataset} (${scope.year}) within ${deadlineMs / 1000} s, across ${retryAttempts} attempt${retryAttempts === 1 ? '' : 's'}.`,
+    `${scope.fileServer ?? 'The Census API'} did not finish answering for ${scope.dataset} (${scope.year}) within ${deadlineMs / 1000} s, across ${retryAttempts} attempt${retryAttempts === 1 ? '' : 's'}.`,
     {
       reason: 'upstream_error',
       retryable: true,
@@ -188,11 +200,13 @@ export function censusDeadlineError(
       elapsedMs,
       retryAttempts,
       recovery: {
-        hint: scope.group
-          ? GROUP_DEADLINE_HINT
-          : scope.variables
-            ? DATA_DEADLINE_HINT
-            : RETRY_LATER_HINT,
+        hint: scope.fileServer
+          ? FILE_RETRY_HINT
+          : scope.group
+            ? GROUP_DEADLINE_HINT
+            : scope.variables
+              ? DATA_DEADLINE_HINT
+              : RETRY_LATER_HINT,
       },
     },
     { cause: error },
@@ -204,6 +218,9 @@ export function censusDeadlineError(
  * `error: unknown predicate variable: 'FOO'` — a filter key, not a column — does not match.
  */
 const UNKNOWN_VARIABLE = /^error: unknown variable '([^']+)'$/;
+
+/** The Census API's refusal of a breakdown it sizes above its limit, whatever the geography holds. */
+const CELL_LIMIT = /exceed cell limit/;
 
 /**
  * Translate a thrown Census API fetch failure.
@@ -280,9 +297,7 @@ export function censusHttpError(
         year: scope.year,
         status,
         upstreamMessage: upstream,
-        recovery: {
-          hint: `Call census_search_variables to find valid codes for this dataset and year, or census_get_variable to confirm one. ${FIRST_UNKNOWN_ONLY}`,
-        },
+        recovery: { hint: `${FIND_CODES_HINT} ${FIRST_UNKNOWN_ONLY}` },
       },
     );
   }
@@ -306,7 +321,9 @@ export function censusHttpError(
       recovery: {
         hint: retryable
           ? RETRY_LATER_HINT
-          : 'Change the query — the Census API rejected it rather than failing transiently, so retrying it unchanged returns the same status.',
+          : upstream && CELL_LIMIT.test(upstream)
+            ? 'Name the categories you need in predicates instead of asking for every one, or query fewer geographies.'
+            : 'Change the query — the Census API rejected it rather than failing transiently, so retrying it unchanged returns the same status.',
       },
     },
   );

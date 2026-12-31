@@ -696,6 +696,287 @@ it('names an unmatched county filter on wildcard and unfiltered permit office ca
   }
 });
 
+/**
+ * Rows of the published annual files, one per territory the file carries beside a Washington row.
+ * The 2024 and 2025 place and county files carry no territory at all.
+ */
+const PERMIT_FILES: Record<string, string> = {
+  'we2002a.txt': `Survey\nDate,Code,ID,Code,Code,CMSA,Code,City,Code,Code,Code,Months Rep,,Name,${triples}
+2002,43,001000,001,    ,9999,9999, ,00940      ,4,9,12,,Puerto Rico,14293,14293,754791000,69,138,3627000,38,140,4131000,338,5209,280402000,14293,14293,754791000,69,138,3627000,38,140,4131000,338,5209,280402000
+2002,53,475000,033,1140,7602,7600,1,981045070  ,4,9,12,,Seattle,886,886,140943159,0,0,0,4,13,1884031,70,2871,248514089,886,886,140943159,0,0,0,4,13,1884031,70,2871,248514089`,
+  'we2003a.txt': `Survey\nDate,Code,ID,Code,Code,CSA,Code,City,Code,Code,Code,Months Rep,,Name,${triples}
+2003,53,475000,033,1140,500,42660,1,981045070  ,4,9,12,,Seattle,${estimates}`,
+  'we2012a.txt': `${officeHeader}
+2012,53,475000,033,1140,63000 ,00000 ,563374 ,500,42660, ,1,981244019  ,4,9,12,Seattle,${estimates}`,
+  'we2022a.txt': `${officeHeader}
+2022,53,475000,033,1140,63000 ,00000 ,733919 ,500,42660, ,1,981244019  ,4,9,12,Seattle,${estimates}
+2022,78,001000,010,    ,  ,  , ,999,99999, , ,00840      ,4,9,0,St. Croix,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0`,
+  'we2024a.txt': `${officeHeader}
+2024,53,475000,033,1140,63000 ,00000 ,769714 ,500,42660, ,1,981244019  ,4,9,12,Seattle,405,405,125340190,315,630,169853481,100,322,70809117,82,4538,807867694,405,405,125340190,315,630,169853481,100,322,70809117,82,4538,807867694`,
+  'we2025a.txt': `${officeHeader}
+2025,53,475000,033,1140,63000 ,00000 ,780995 ,500,42660, ,1,981244019  ,4,9,12,Seattle,${estimates}`,
+  'co2000a.txt': `${countyHeader}
+2000,43,001,4,9,Puerto Rico                   ,12840,12840,618361000,62,124,2755000,27,99,2324000,383,5426,298976000,12840,12840,618361000,62,124,2755000,27,99,2324000,383,5426,298976000
+2000,53,033,4,9,King County                   ,4483,4483,874743480,104,208,21574380,131,474,42407365,233,6561,439654846,4482,4482,874360483,104,208,21574380,131,474,42407365,233,6561,439654846`,
+  'co2024a.txt': `${countyHeader}
+2024,53,033,4,9,King County                   ,2352,2352,1152070953,377,754,215111353,105,339,76126816,133,7119,1266817038,2030,2030,1031229171,377,754,215111353,105,339,76126816,121,6970,1248840937`,
+  'co2025a.txt': `${countyHeader}\n2025,53,033,4,9,King County,${estimates}`,
+  'st2025a.txt': `Survey,FIPS,Region,Division,State\nDate,State,Code,Code,Name,${triples}
+202599,53,4,9,Washington,${estimates}
+202599,60,0,0,American Samoa,3,3,0,46,92,0,57,190,0,8,41,0,3,3,0,46,92,0,57,190,0,8,41,0
+202599,72,0,0,Puerto Rico,3089,3089,457033,25,50,3018,10,33,2742,11,235,70155,3089,3089,457033,25,50,3018,10,33,2742,11,235,70155
+202599,78,0,0,Virgin Islands,32,32,10146,9,18,5237,3,9,2927,1,6,951,6,6,376,6,12,3613,0,0,0,1,6,951`,
+};
+const OTHER_REGION = (year: string) =>
+  `${officeHeader}\n${year},01,042000,073,2505,07000,00000,1,2,3,,,35203,3,6,12,Birmingham,${estimates}`;
+
+const servePermitFiles = () =>
+  vi.stubGlobal('fetch', async (input: string) => {
+    const file = String(input).split('/').at(-1) ?? '';
+    const [, region, year] = file.match(/^(ne|mw|so)(\d{4})a\.txt$/) ?? [];
+    const body =
+      region && year
+        ? OTHER_REGION(year).replace(',01,', `,${{ ne: '36', mw: '17', so: '01' }[region]},`)
+        : PERMIT_FILES[file];
+    return body ? new Response(body) : new Response('', { status: 404 });
+  });
+
+const stateTotal = (year: number, label: string, rows: string) =>
+  `bps (${year}) publishes a state total but no ${rows} rows for ${label}: use geography_level "state".`;
+const PR = 'Puerto Rico (state 72)';
+const VI = 'the United States Virgin Islands (state 78)';
+const AS = 'American Samoa (state 60)';
+
+type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
+const recoveryOf = (result: ToolResult) =>
+  (result.structuredContent as { error?: { data?: { recovery?: { hint?: string } } } }).error?.data
+    ?.recovery?.hint;
+const noticeOf = (result: ToolResult) =>
+  (result.structuredContent as { notice?: string }).notice ?? '';
+
+it.each([
+  [2024, '72', PR],
+  [2024, '78', VI],
+  [2025, '60', AS],
+] as const)(
+  'points a %i permit query below state %s at the state total (#199)',
+  async (year, state, label) => {
+    servePermitFiles();
+    const base = { dataset: 'bps', year, variables: ['UNITS'] };
+    const place = { ...base, geography_level: 'place' };
+    const county = { ...base, geography_level: 'county' };
+    for (const [result, rows] of [
+      [runToolContract(censusQueryData, { ...place, geography_fips: '*', parent_fips: state })],
+      [
+        runToolContract(censusQueryData, {
+          ...place,
+          geography_fips: '*',
+          parent_fips: state,
+          county_fips: '127',
+        }),
+      ],
+      [runToolContract(censusQueryData, { ...place, geography_fips: `${state}76770` })],
+      [runToolContract(censusQueryData, { ...place, geography_fips: `${state}001000` })],
+      [runToolContract(censusCompareGeographies, { ...place, within: state })],
+      [
+        runToolContract(censusCompareGeographies, {
+          ...place,
+          within: state,
+          within_county: '127',
+        }),
+      ],
+      [
+        runToolContract(censusCompareGeographies, {
+          ...place,
+          within: state,
+          geographies: [`${state}76770`],
+        }),
+      ],
+      [runToolContract(censusCompareGeographies, { ...place, geographies: [`${state}76770`] })],
+      [
+        runToolContract(censusQueryData, { ...county, geography_fips: '*', parent_fips: state }),
+        'county',
+      ],
+      [
+        runToolContract(censusQueryData, { ...county, geography_fips: '127', parent_fips: state }),
+        'county',
+      ],
+      [runToolContract(censusQueryData, { ...county, geography_fips: `${state}127` }), 'county'],
+      [runToolContract(censusCompareGeographies, { ...county, within: state }), 'county'],
+      [
+        runToolContract(censusCompareGeographies, { ...county, geographies: [`${state}127`] }),
+        'county',
+      ],
+    ] as const) {
+      const output = await result;
+      const hint = stateTotal(year, label, rows ?? 'permit office');
+      expect(output.structuredContent).toMatchObject({ error: { data: { reason: 'no_data' } } });
+      expect(recoveryOf(output)).toBe(hint);
+      expect(JSON.stringify(output.content)).toContain(JSON.stringify(hint).slice(1, -1));
+    }
+  },
+);
+
+it('explains an uncovered territory code beside a covered one in the notice (#199)', async () => {
+  servePermitFiles();
+  const base = { dataset: 'bps', year: 2024, variables: ['UNITS'] };
+  for (const [output, geoid, lead, hint] of [
+    [
+      await runToolContract(censusQueryData, {
+        ...base,
+        geography_level: 'county',
+        geography_fips: '53033,72127',
+      }),
+      '53033',
+      'No row came back for 1 of the 2 geography_fips codes: 72127.',
+      stateTotal(2024, PR, 'county'),
+    ],
+    [
+      await runToolContract(censusQueryData, {
+        ...base,
+        geography_level: 'county',
+        parent_fips: '53',
+        geography_fips: '033,72127',
+      }),
+      '53033',
+      'No row came back for 1 of the 2 geography_fips codes: 72127.',
+      stateTotal(2024, PR, 'county'),
+    ],
+    [
+      await runToolContract(censusQueryData, {
+        ...base,
+        geography_level: 'place',
+        geography_fips: '5363000,7276770',
+      }),
+      '53475000',
+      'No row came back for 1 of the 2 geography_fips codes: 7276770.',
+      stateTotal(2024, PR, 'permit office'),
+    ],
+    [
+      await runToolContract(censusCompareGeographies, {
+        ...base,
+        geography_level: 'county',
+        geographies: ['53033', '72127'],
+      }),
+      '53033',
+      'No county matched 1 of the requested geographies: "72127".',
+      stateTotal(2024, PR, 'county'),
+    ],
+    [
+      await runToolContract(censusCompareGeographies, {
+        ...base,
+        geography_level: 'place',
+        geographies: ['53475000', '7276770', '78001000'],
+      }),
+      '53475000',
+      'No place matched 2 of the requested geographies: "7276770", "78001000".',
+      stateTotal(2024, `${PR} and ${VI}`, 'permit office'),
+    ],
+  ] as const) {
+    expect(output.structuredContent).toMatchObject({
+      totalCount: 1,
+      rows: [{ geography_geoid: geoid }],
+    });
+    expect(noticeOf(output)).toBe(`${lead} ${hint}`);
+    expect(JSON.stringify(output.content)).toContain(JSON.stringify(hint).slice(1, -1));
+  }
+});
+
+it('keeps the office advice for a listed code the territory table does not explain (#199)', async () => {
+  servePermitFiles();
+  const base = { dataset: 'bps', year: 2024, variables: ['UNITS'], geography_level: 'place' };
+  const query = await runToolContract(censusQueryData, {
+    ...base,
+    geography_fips: '5363000,7276770,5399999',
+  });
+  expect(noticeOf(query)).toBe(
+    `No row came back for 2 of the 3 geography_fips codes: 7276770, 5399999. ${stateTotal(2024, PR, 'permit office')} For 5399999: A published place FIPS, such as one from census_resolve_geography, selects all matching offices. Use the two-digit state plus six-digit survey ID for one office. List offices with census_query_data at geography_level "place" and geography_fips "*" without parents in the same year and dataset, then copy geography_geoid. Any state filter must match its first two digits.`,
+  );
+  const compare = await runToolContract(censusCompareGeographies, {
+    ...base,
+    geographies: ['53475000', '7276770', '5399999'],
+  });
+  expect(noticeOf(compare)).toContain(
+    `"7276770", "5399999". ${stateTotal(2024, PR, 'permit office')} A published place FIPS`,
+  );
+  // An invalid state alone keeps the advice as it was, with no territory named.
+  for (const output of [
+    await runToolContract(censusQueryData, { ...base, geography_fips: '*', parent_fips: '99' }),
+    await runToolContract(censusCompareGeographies, { ...base, within: '99' }),
+  ]) {
+    expect(recoveryOf(output)).toMatch(/^A published place FIPS/);
+    expect(JSON.stringify(output.content)).not.toContain('state total');
+  }
+});
+
+it('names the datasets that publish a territory where the year has no state total either (#199)', async () => {
+  servePermitFiles();
+  const base = { dataset: 'bps', year: 2012, variables: ['UNITS'], geography_level: 'place' };
+  for (const output of [
+    await runToolContract(censusQueryData, { ...base, geography_fips: '*', parent_fips: '72' }),
+    await runToolContract(censusCompareGeographies, { ...base, within: 'PR' }),
+  ]) {
+    expect(recoveryOf(output)).toMatch(
+      /^bps \(2012\) publishes no values for Puerto Rico \(state 72\): every dataset here but /,
+    );
+    expect(JSON.stringify(output.content)).toContain('publishes values for it.');
+  }
+});
+
+it('returns the territory rows the permit files do carry (#199)', async () => {
+  servePermitFiles();
+  const rows = async (input: Record<string, unknown>) =>
+    (
+      (
+        await runToolContract(censusQueryData, {
+          dataset: 'bps',
+          variables: ['UNITS'],
+          geography_fips: '*',
+          ...input,
+        })
+      ).structuredContent as {
+        rows: { geography_geoid: string; variables: { UNITS: { estimate: number } } }[];
+      }
+    ).rows.map((row) => [row.geography_geoid, row.variables.UNITS.estimate]);
+  expect(await rows({ year: 2002, geography_level: 'place', parent_fips: '72' })).toEqual([
+    ['72001000', 19780],
+  ]);
+  expect(await rows({ year: 2022, geography_level: 'place', parent_fips: '78' })).toEqual([
+    ['78001000', 0],
+  ]);
+  expect(await rows({ year: 2000, geography_level: 'county', parent_fips: '72' })).toEqual([
+    ['72001', 18489],
+  ]);
+  expect(await rows({ year: 2025, geography_level: 'state', geography_fips: '60,72,78' })).toEqual([
+    ['60', 326],
+    ['72', 3407],
+    ['78', 65],
+  ]);
+});
+
+it('gives the state-total explanation once for the years of a list it covers (#199)', async () => {
+  servePermitFiles();
+  const output = await runToolContract(censusQueryData, {
+    dataset: 'bps',
+    years: [2002, 2003, 2024],
+    variables: ['UNITS'],
+    geography_level: 'place',
+    geography_fips: '*',
+    parent_fips: '72',
+  });
+  expect(output.structuredContent).toMatchObject({
+    totalCount: 1,
+    rows: [{ year: 2002, geography_geoid: '72001000' }],
+  });
+  const notice = noticeOf(output);
+  expect(notice).toContain(
+    `For 2003, 2024: bps publishes a state total but no permit office rows for ${PR}: use geography_level "state".`,
+  );
+  expect(notice.split('state total')).toHaveLength(2);
+  expect(notice).not.toContain('survey ID');
+  expect(JSON.stringify(output.content)).toContain('but no permit office rows');
+});
+
 it('notes county permit files start in 1990 for pre-1990 bps county calls (196-A)', async () => {
   const request = vi.fn();
   vi.stubGlobal('fetch', request);
@@ -1149,4 +1430,35 @@ it('keeps a shared download alive past the first caller’s remaining budget', a
   } finally {
     vi.useRealTimers();
   }
+});
+it.each([
+  ['census_query_data', censusQueryData, { geography_fips: '*' }],
+  ['census_compare_geographies', censusCompareGeographies, {}],
+] as const)('words the code limit of a file as its own in %s', async (_, tool, scope) => {
+  const request = vi.fn();
+  vi.stubGlobal('fetch', request);
+  const found = await runToolContract(censusSearchVariables, {
+    dataset: 'pep/components',
+    year: 2025,
+    query: 'population',
+    limit: 50,
+  });
+  const { variables } = found.structuredContent as { variables: { variable_code: string }[] };
+  const codes = variables.map((variable) => variable.variable_code);
+  expect(codes).toHaveLength(50);
+  const result = await runToolContract(tool, {
+    dataset: 'pep/components',
+    year: 2025,
+    geography_level: 'state',
+    variables: codes,
+    ...scope,
+  });
+  const message = '50 variable codes requested, but one pep/components call carries at most 49.';
+  expect(result.structuredContent).toMatchObject({
+    error: { message, data: { reason: 'too_many_variables', maxVariables: 49 } },
+  });
+  const text = JSON.stringify(result.content);
+  expect(text).toContain(message);
+  expect(text).not.toContain('Census API accepts');
+  expect(request).not.toHaveBeenCalled();
 });

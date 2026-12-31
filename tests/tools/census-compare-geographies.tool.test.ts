@@ -425,6 +425,8 @@ beforeEach(async () => {
   vi.mocked(getCensusApiService).mockReturnValue({
     queryData: mockQueryData,
     checkGeography: mockCheckGeography,
+    // No geography metadata, so a level is read as typed.
+    fetchGeographyLevels: vi.fn(async () => []),
   } as never);
 
   // Default: the level and its parents are valid for the dataset.
@@ -441,6 +443,8 @@ beforeEach(async () => {
     resolveSpellings: mockResolveSpellings,
     // Default: no requested code is a Puerto Rico table code reading a bare null.
     describePuertoRicoCoverage: vi.fn(async () => ''),
+    // Default: the dataset publishes no industry column.
+    findIndustryColumn: vi.fn(async () => undefined),
   } as never);
 
   // Default: the dataset spells every code in uppercase, as every non-comparison-profile one does.
@@ -628,6 +632,40 @@ describe('censusCompareGeographies', () => {
     });
   });
 
+  it('matches a respelled name, and quotes each entry it lists on both surfaces', async () => {
+    const [first, second, third] = nationwideCounties();
+    mockQueryData.mockResolvedValue([
+      { ...first, geographyName: 'St. Anthony city, Minnesota' },
+      { ...second, geographyName: 'St. Anthony city, Minnesota' },
+      { ...third, geographyName: "Prince George's County, Maryland" },
+    ]);
+
+    const result = await runToolContract(censusCompareGeographies, {
+      variables: ['B19013_001E'],
+      geography_level: 'county',
+      geographies: [
+        'Saint Anthony city, MN',
+        'St Anthony city, Minn.',
+        'Prince George’s County, Md.',
+        'La Salle Parish, LA',
+        'De Kalb County, GA',
+      ],
+    });
+
+    const { notice, totalCount } = result.structuredContent as {
+      notice: string;
+      totalCount: number;
+    };
+    expect(totalCount).toBe(3);
+    expect(notice).toContain(
+      '"Saint Anthony city, MN", "St Anthony city, Minn." matched more than one county. Use full GEOIDs',
+    );
+    expect(notice).toContain(
+      'No county matched 2 of the requested geographies: "La Salle Parish, LA", "De Kalb County, GA". ',
+    );
+    expect(readNotice(result)).toBe(notice);
+  });
+
   it('takes literal codes before a colliding name and exact names before postal expansion', async () => {
     const [first, second, third] = nationwideCounties();
     mockQueryData.mockResolvedValue([
@@ -739,7 +777,7 @@ describe('censusCompareGeographies', () => {
 
     expect(result.rows).toHaveLength(1);
     // Only the entry that matched nothing is named — the matched one is not.
-    expect(getEnrichment(ctx).notice).toContain('1 of the requested geographies: 99999');
+    expect(getEnrichment(ctx).notice).toContain('1 of the requested geographies: "99999"');
   });
 
   it('notices a bare level code that matched a geography in more than one state', async () => {
@@ -770,7 +808,7 @@ describe('censusCompareGeographies', () => {
     // The rows are real counties, so nothing is unmatched — the ambiguity is the finding.
     expect(result.rows).toHaveLength(2);
     expect(getEnrichment(ctx).notice).toContain(
-      '033 matched more than one county because a bare level code carries no parent. Use within to scope the comparison, or pass full GEOIDs (e.g. "53033") to name exactly the geographies you want.',
+      '"033" matched more than one county because a bare level code carries no parent. Use within to scope the comparison, or pass full GEOIDs (e.g. "53033") to name exactly the geographies you want.',
     );
   });
 
@@ -806,7 +844,7 @@ describe('censusCompareGeographies', () => {
 
     // Both parents the comparison takes are already set, so no scope input narrows it further.
     expect(getEnrichment(ctx).notice).toContain(
-      '1 matched more than one block group because a bare level code carries no parent. Pass full GEOIDs (e.g. "53033") to name exactly the geographies you want.',
+      '"1" matched more than one block group because a bare level code carries no parent. Pass full GEOIDs (e.g. "53033") to name exactly the geographies you want.',
     );
   });
 
@@ -842,7 +880,7 @@ describe('censusCompareGeographies', () => {
     expect(result.rows).toHaveLength(2);
     // within names the state, so the parent left open is the county.
     expect(getEnrichment(ctx).notice).toContain(
-      '007100 matched more than one tract because a bare level code carries no parent. Use within_county to scope the comparison, or pass full GEOIDs (e.g. "53033") to name exactly the geographies you want.',
+      '"007100" matched more than one tract because a bare level code carries no parent. Use within_county to scope the comparison, or pass full GEOIDs (e.g. "53033") to name exactly the geographies you want.',
     );
   });
 
@@ -2744,7 +2782,7 @@ describe('censusCompareGeographies — declared contract text', () => {
 
   it('describes the boundary guidance an unmatched geographies entry can carry', () => {
     expect(censusCompareGeographies.enrichment?.notice.description).toContain(
-      'for a tract or block group entry on a vintage before 2020 or a Connecticut county in the other county scheme, which boundaries that vintage publishes',
+      'for a tract or block group entry on a vintage before 2020 or a Connecticut or Guam county in the other county scheme, which boundaries that vintage publishes',
     );
   });
 

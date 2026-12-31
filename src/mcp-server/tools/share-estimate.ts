@@ -155,6 +155,18 @@ export function describeUnsharedRows(parts: ShareParts, gaps: ReadonlySet<ShareG
   return `No row carries a share of ${parts.numerator} ÷ ${parts.denominator} — on every row ${OR.format(held)} — so the rows are not ranked: rank follows the order the Census returned them. Set sort_by and denominator to codes that hold numbers in this scope to rank on their share.`;
 }
 
+/**
+ * The notice for a code divided by itself, which a caller reaches for to get one category's share of
+ * the total (women-owned firms of all firms). `filtered` says the call sent a predicate, which
+ * scopes both parts and so cannot tell them apart.
+ */
+export function describeSelfShare(code: string, filtered: boolean): string {
+  const lead = `sort_by and denominator are both ${code}, so every share is 100 and the shares rank nothing.`;
+  return filtered
+    ? `${lead} A predicate applies to both, so one comparison cannot divide a category by the total: census_query_data with that dimension set to "*" returns the category and the total as rows to divide.`
+    : lead;
+}
+
 /** The notice for a denominator whose detailed table counts "Not computed" lines under it. */
 export function describeNotComputed(denominator: string, lines: readonly string[]): string {
   const one = lines.length === 1;

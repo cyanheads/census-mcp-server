@@ -128,6 +128,8 @@ describe('residual rows (#122, #123)', () => {
     ['economic place', '20198201', 'Balance of Harris County, Texas', 'ecnbasic'],
     ['economic place', '30198301', 'Loving County, Texas', 'ecnbasic'],
     ['place', '98005', 'Balance of Cheshire County, New Hampshire', 'ecnbasic'],
+    ['economic place', '00198001', 'Balance of Anderson County, Texas', 'abscs'],
+    ['economic place', '98005', 'Balance of Litchfield County, Connecticut', 'abscs'],
   ])('reads %s "%s" (%s) on %s as a residual row', (level, code, name, dataset) => {
     expect(isRemainderRow(at(level, dataset), fips(code, name))).toBe(true);
   });
@@ -237,6 +239,15 @@ describe('residual rows (#122, #123)', () => {
     );
   });
 
+  it('counts the jobs outside every metro area of a state on QWI alone', () => {
+    const level = 'metropolitan statistical area/micropolitan statistical area';
+    const rows = [fips('35380', 'New Orleans-Metairie, LA'), fips('99999')];
+    expect(describeRemainderRows(at(level, 'timeseries/qwi/sa'), rows)).toBe(
+      '1 of the 2 rows is a residual row coded geography_fips "99999", standing for the part of a state outside every metropolitan or micropolitan area, whose jobs count toward the state.',
+    );
+    expect(describeRemainderRows(at(level, 'cbp'), rows)).toBeUndefined();
+  });
+
   it('gives an ecnbasic county balance by the first one found, counting establishments', () => {
     const rows = [
       fips('00035000', 'Houston city, Texas'),
@@ -246,6 +257,17 @@ describe('residual rows (#122, #123)', () => {
 
     expect(describeRemainderRows(at('economic place', 'ecnbasic'), rows)).toBe(
       '2 of the 3 rows are residual rows coded with a place part of "98" plus the county code (geography_fips "20198201" is county 201\'s), standing for the part of a county outside every economic place, whose establishments count toward the county.',
+    );
+  });
+
+  it.each([
+    ['abscs', '00198001', 'Balance of Anderson County, Texas', '001'],
+    ['absnesd', '00198001', 'Balance of Anderson County, Texas', '001'],
+    ['abscs', '98005', 'Balance of Litchfield County, Connecticut', '005'],
+  ])('counts firms in an %s county balance coded %s (#211)', (dataset, code, name, county) => {
+    const rows = [fips('63000', 'Seattle city, Washington'), fips(code, name)];
+    expect(describeRemainderRows(at('economic place', dataset), rows)).toBe(
+      `1 of the 2 rows is a residual row coded with a place part of "98" plus the county code (geography_fips "${code}" is county ${county}'s), standing for the part of a county outside every economic place, whose firms count toward the county.`,
     );
   });
 });

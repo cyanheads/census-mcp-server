@@ -636,6 +636,24 @@ describe('GeographyService.resolveGeography — place-then-county fallback', () 
     expect(hint).toContain('Add the state abbreviation');
   });
 
+  it.each([
+    ['Northeast', '1'],
+    ['Midwest Region', '2'],
+    ['south region', '3'],
+    ['West Region', '4'],
+  ])('no_match gives the code of the Census region "%s"', async (name, code) => {
+    queue(...Array.from({ length: 8 }, () => ({ features: [] })));
+
+    await expect(resolve(name)).rejects.toMatchObject({
+      data: {
+        reason: 'no_match',
+        recovery: {
+          hint: `Census regions have no name lookup. Query this one at geography_level "region" with geography_fips "${code}". census_list_geographies shows whether a dataset publishes regions.`,
+        },
+      },
+    });
+  });
+
   /**
    * A name searched at the state level is itself the state, so a state abbreviation added after a
    * comma only scopes the same search to a state again — the hint has to name a step that changes
@@ -799,7 +817,7 @@ describe('GeographyService.resolveGeography — no_match routes to the levels wi
     });
 
     it.each([
-      ['Nowhere County, WA', ['county']],
+      ['Nowhere County, WA', ['county', 'place']],
       ['Census Tract 9999, WA', ['tract']],
       ['Nowhere Borough, AK', ['county', 'place']],
     ])(
@@ -2914,12 +2932,12 @@ describe('GeographyService.resolveGeography — AP Stylebook state abbreviations
       expect(wholeNameClauses()[0]).toBe("UPPER(NAME) LIKE '%KALB ILL%'");
     });
 
-    it('keeps the ambiguous_name rows that hold the name inside a word give when the whole name finds nothing', async () => {
+    it('lists the rows that hold the name inside a word when the whole name finds nothing', async () => {
       const err = await resolve('Lee Wash.').catch((e: unknown) => e);
 
       expect(err).toMatchObject({
         data: {
-          reason: 'ambiguous_name',
+          reason: 'no_match',
           candidates: [
             expect.objectContaining({ name: 'Kinlee CDP' }),
             expect.objectContaining({ name: 'Marlee CDP' }),
@@ -4235,7 +4253,7 @@ describe('GeographyService.resolveGeography — an ʻokina or apostrophe typed o
     it('never reads every row back for a name its marks are all of', async () => {
       const err = await resolve('ʻ, HI').catch((e: unknown) => e);
 
-      expect(err).toMatchObject({ data: { reason: 'ambiguous_name' } });
+      expect(err).toMatchObject({ data: { reason: 'no_match' } });
       const { candidates } = (err as { data: { candidates: Array<{ name: string }> } }).data;
       expect(candidates.map((c) => c.name).sort()).toEqual(['Hawaiʻi County', 'Kauaʻi County']);
     });
@@ -4322,9 +4340,12 @@ describe('GeographyService.resolveGeography — an ʻokina or apostrophe typed o
       await expect(resolve('Princes County, MD')).rejects.toMatchObject({
         data: { reason: 'no_match' },
       });
+      // The county level, then the place level, whose two layers each get the same request.
       expect(whereClauses()).toEqual([
         "UPPER(NAME) LIKE '%PRINCES COUNTY%' AND STATE='24'",
         wildcardWhere(['PR__CES_C___TY'], " AND STATE='24'"),
+        ...Array(2).fill("UPPER(NAME) LIKE '%PRINCES COUNTY%' AND STATE='24'"),
+        ...Array(2).fill(wildcardWhere(['PR__CES_C___TY'], " AND STATE='24'")),
       ]);
     });
   });
@@ -4508,17 +4529,25 @@ describe('GeographyService.resolveGeography — a name matches where it starts a
     });
 
     it.each([
-      ['Kalb, IL', '17', '19161', 'DeKalb city', ['KALB', 'K_LB'] as const],
-      ['Minnville, OR', '41', '45000', 'McMinnville city', ['MINNVILLE', 'M___V_LLE'] as const],
+      ['Kalb, IL', '17', '19161', 'DeKalb city', 'Kalb', ['KALB', 'K_LB'] as const],
+      [
+        'Minnville, OR',
+        '41',
+        '45000',
+        'McMinnville city',
+        'Minnville',
+        ['MINNVILLE', 'M___V_LLE'] as const,
+      ],
     ])(
       'answers %j, which matches only inside a word and which no respelling finds, as before',
-      async (name, stateFips, placeFips, rowName, [typed, wildcard]) => {
+      async (name, stateFips, placeFips, rowName, partialName, [typed, wildcard]) => {
         await expect(resolve(name)).resolves.toEqual({
           name: rowName,
           geographyType: 'place',
           stateFips,
           placeFips,
           fipsSummary: placeFips,
+          partialName,
         });
         // The name as typed at the place and county levels, then the wildcard retry at both.
         expect(whereClauses()).toEqual([
@@ -4612,6 +4641,476 @@ describe('GeographyService.resolveGeography — a name matches where it starts a
       expect(text).toContain(`## Resolved: ${rowName}`);
       expect(text).toContain(`\`${fipsSummary}\``);
     });
+  });
+});
+
+/** Rows as TIGERweb's place, county, and subdivision layers publish them, captured on 2026-12-31. */
+describe('GeographyService.resolveGeography — how much of a word a name matches', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const SUBDIVISIONS = 'Places_CouSub_ConCity_SubMCD/MapServer/1';
+  const COUNTIES = 'State_County/MapServer/1';
+  const STATES = 'State_County/MapServer/0';
+  const METROS = 'CBSA/MapServer/3';
+  const METRO = 'metropolitan statistical area/micropolitan statistical area';
+  const AUGUSTA = 'Augusta-Richmond County consolidated government (balance)';
+
+  const place = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+  const county = (BASENAME: string, STATE: string, COUNTY: string) => ({
+    NAME: `${BASENAME} County`,
+    BASENAME,
+    STATE,
+    COUNTY,
+  });
+  const township = (BASENAME: string, STATE: string, COUNTY: string, COUSUB: string) => ({
+    NAME: `${BASENAME} township`,
+    BASENAME,
+    STATE,
+    COUNTY,
+    COUSUB,
+    FUNCSTAT: 'A',
+  });
+
+  beforeEach(() => {
+    table(
+      INCORPORATED,
+      place('Onycha town', 'Onycha', '01', '57024'),
+      place('Bokchito town', 'Bokchito', '40', '07350'),
+      place('Nolanville city', 'Nolanville', '48', '51708'),
+      place('Cedar Rapids city', 'Cedar Rapids', '19', '12000'),
+      place('Manorhaven village', 'Manorhaven', '36', '45106'),
+      place('Muncy borough', 'Muncy', '42', '52264'),
+      place('McMinnville city', 'McMinnville', '41', '45000'),
+      place('McMinnville city', 'McMinnville', '47', '45100'),
+      place('Winston-Salem city', 'Winston-Salem', '37', '75000'),
+      place('West Hollywood city', 'West Hollywood', '06', '84410'),
+      place('The Dalles city', 'The Dalles', '41', '72950'),
+      place('Macon-Bibb County', 'Macon-Bibb County', '13', '49008'),
+      place(AUGUSTA, AUGUSTA, '13', '04204'),
+      place('County Line town', 'County Line', '01', '17968'),
+      place('Parish village', 'Parish', '36', '56341'),
+    );
+    table(CDPS, place('Wellston CDP', 'Wellston', '26', '85300'));
+    table(
+      COUNTIES,
+      county('Tuscola', '26', '157'),
+      county('Gila', '04', '007'),
+      county('Osceola', '12', '097'),
+      county('McLennan', '48', '309'),
+      county('Trigg', '21', '221'),
+      county("O'Brien", '19', '141'),
+      county('Macon', '13', '193'),
+    );
+    table(
+      SUBDIVISIONS,
+      township('Stonycreek', '42', '111', '74440'),
+      township('Stonycreek', '42', '021', '74432'),
+      township('Wells', '26', '041', '85240'),
+    );
+    table(
+      STATES,
+      { NAME: 'Pennsylvania', BASENAME: 'Pennsylvania', STATE: '42', STUSAB: 'PA' },
+      { NAME: 'Ohio', BASENAME: 'Ohio', STATE: '39', STUSAB: 'OH' },
+    );
+    table(METROS, {
+      NAME: 'Tyler, TX Metro Area',
+      BASENAME: 'Tyler, TX',
+      GEOID: '46340',
+      CBSA: '46340',
+    });
+    table('CBSA/MapServer/4');
+  });
+
+  const call = (name: string, geography_type?: GeographyType) =>
+    runToolContract(censusResolveGeography, { name, ...(geography_type && { geography_type }) });
+  const partly = (typed: string, rowName: string) =>
+    `"${typed}" matches only part of the name ${rowName}. Confirm this is the place you meant.`;
+
+  describe('letters inside a longer word', () => {
+    it.each([
+      ['NYC', undefined, ['Onycha town'], '"Onycha town, AL"', 'No place or county matched "NYC"'],
+      ['NYC', 'place', ['Onycha town'], '"Onycha town, AL"', 'No place matched "NYC"'],
+      [
+        'NYC',
+        'county subdivision',
+        ['Stonycreek township', 'Stonycreek township'],
+        '"Stonycreek township, PA" (county 111), "Stonycreek township, PA" (county 021)',
+        'No county subdivision matched "NYC"',
+      ],
+      [
+        'OKC',
+        undefined,
+        ['Bokchito town'],
+        '"Bokchito town, OK"',
+        'No place or county matched "OKC"',
+      ],
+      // A state narrows the rows, and leaves the letters no more a name than they were.
+      [
+        'OKC, OK',
+        undefined,
+        ['Bokchito town'],
+        '"Bokchito town, OK"',
+        'No place or county named "OKC" exists in OK',
+      ],
+      [
+        'OKC Okla.',
+        undefined,
+        ['Bokchito town'],
+        '"Bokchito town, OK"',
+        'No place or county named "OKC" exists in OK',
+      ],
+      [
+        'LA County',
+        undefined,
+        ['Tuscola County', 'Gila County', 'Osceola County'],
+        '"Tuscola County, MI", "Gila County, AZ", "Osceola County, FL"',
+        'No county matched "LA County"',
+      ],
+    ] as const)(
+      'answers %j at %s with no_match and the names that contain them',
+      async (name, level, held, listed, message) => {
+        const err = (await resolve(name, level).catch((e: unknown) => e)) as {
+          code: number;
+          data: { candidates: { name: string }[]; reason: string; recovery: { hint: string } };
+          message: string;
+        };
+
+        expect(err.data?.reason).toBe('no_match');
+        expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+        expect(err.message).toBe(`${message}: these letters appear only inside longer words.`);
+        expect(err.data.candidates.map((candidate) => candidate.name)).toEqual(held);
+        // The full name comes first: a state alone sends "OKC" to "OKC, OK", the same miss.
+        expect(err.data.recovery.hint).toContain(
+          `Spell the name out in full first. Names that contain these letters: ${listed}. `,
+        );
+        expect(err.data.recovery.hint.startsWith('Spell the name out in full')).toBe(true);
+      },
+    );
+
+    it('carries the listed names on both surfaces of the tool', async () => {
+      const result = await call('NYC');
+
+      expect(result.isError).toBe(true);
+      expect(result.content.map((c) => ('text' in c ? c.text : '')).join('\n')).toContain(
+        'Names that contain these letters: "Onycha town, AL".',
+      );
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'no_match',
+            candidates: [{ name: 'Onycha town', fipsSummary: '57024', stateAbbr: 'AL' }],
+          },
+        },
+      });
+    });
+
+    it('sends the requests it did, and no place request for "LA County"', async () => {
+      await expect(resolve('NYC')).rejects.toMatchObject({ data: { reason: 'no_match' } });
+      expect(requestedUrls).toHaveLength(6);
+      requestedUrls = [];
+      await expect(resolve('LA County')).rejects.toMatchObject({
+        data: { reason: 'no_match', attemptedTypes: ['county'] },
+      });
+      expect(requestedUrls).toHaveLength(2);
+    });
+
+    it.each([
+      ['Lennan County', undefined, 'McLennan County'],
+      ['anorhaven village', undefined, 'Manorhaven village'],
+      ['anorhaven', undefined, 'Manorhaven village'],
+      ['rigg County', undefined, 'Trigg County'],
+      ['ennsylvania', 'state', 'Pennsylvania'],
+      // Under five letters, only the whole name without its first letter reads as one cut short.
+      ['uncy', undefined, 'Muncy borough'],
+      ['hio', 'state', 'Ohio'],
+      ['yler', METRO, 'Tyler, TX Metro Area'],
+    ] as const)(
+      'still answers %j at %s, which reads as a name cut short, with a notice',
+      async (name, level, rowName) => {
+        const result = await call(name, level);
+
+        expect(result.structuredContent).toMatchObject({
+          name: rowName,
+          notice: partly(name, rowName),
+        });
+        expect(readNotice(result)).toBe(partly(name, rowName));
+      },
+    );
+
+    it('keeps "Minnville" ambiguous_name among the names whose joined prefix it leaves out', async () => {
+      await expect(resolve('Minnville')).rejects.toMatchObject({
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [
+            expect.objectContaining({ name: 'McMinnville city', stateAbbr: 'OR' }),
+            expect.objectContaining({ name: 'McMinnville city', stateAbbr: 'TN' }),
+          ],
+        },
+      });
+    });
+  });
+
+  describe('a one-row answer', () => {
+    it.each([
+      ['NOLA', 'NOLA', 'Nolanville city'],
+      ['NOLA, TX', 'NOLA', 'Nolanville city'],
+      ['uncy, PA', 'uncy', 'Muncy borough'],
+      ['haven village, NY', 'haven village', 'Manorhaven village'],
+      // Whole words, but not the name's first: Hollywood is part of Los Angeles.
+      ['Hollywood, CA', 'Hollywood', 'West Hollywood city'],
+      ['hollywood city, CA', 'hollywood city', 'West Hollywood city'],
+      ['Cedar Rapid, IA', 'Cedar Rapid', 'Cedar Rapids city'],
+      ['Minnville, OR', 'Minnville', 'McMinnville city'],
+      ['Minnville Ore.', 'Minnville', 'McMinnville city'],
+    ])('for %j says which part of the name matched', async (name, typed, rowName) => {
+      const result = await call(name);
+
+      expect(result.structuredContent).toMatchObject({
+        name: rowName,
+        notice: partly(typed, rowName),
+      });
+      expect(readNotice(result)).toBe(partly(typed, rowName));
+    });
+
+    it.each([
+      ['Winston, NC', 'Winston-Salem city'],
+      ['Salem, NC', 'Winston-Salem city'],
+      ['West Hollywood, CA', 'West Hollywood city'],
+      ['Dalles, OR', 'The Dalles city'],
+      ['Brien County, IA', "O'Brien County"],
+      ['Macon County, GA', 'Macon County'],
+    ])('for %j, whose words match whole, carries no notice', async (name, rowName) => {
+      const result = await call(name);
+
+      expect(result.structuredContent).toMatchObject({ name: rowName });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('puts the part-of-a-word notice ahead of the same-named subdivision', async () => {
+      const result = await call('Wells, MI', 'place');
+
+      expect(result.structuredContent).toMatchObject({
+        name: 'Wellston CDP',
+        notice: `${partly('Wells', 'Wellston CDP')} Wells township (county 041, county subdivision 85240) shares this name and has its own government: resolve it with geography_type "county subdivision".`,
+      });
+    });
+  });
+
+  describe('a name starting with a number, at a level set', () => {
+    beforeEach(() => {
+      table(SUBDIVISIONS, {
+        NAME: '15025 UT',
+        BASENAME: '15025',
+        STATE: '27',
+        COUNTY: '031',
+        COUSUB: '00097',
+        FUNCSTAT: 'S',
+      });
+    });
+
+    it.each(['5025 ut', '5025 UT, MN'])(
+      'sends %j, the end of another number, on to the geocoder as any other miss',
+      async (name) => {
+        await resolve(name, 'county subdivision').catch(() => undefined);
+
+        expect(requestedUrls.at(-1)).toContain('geocoding.geo.census.gov');
+      },
+    );
+  });
+
+  describe('a name holding "County" or "Parish" that no county has', () => {
+    it.each([
+      ['Macon-Bibb County, GA', '49008', 4],
+      ['Macon-Bibb County', '49008', 4],
+      ['Macon Bibb County, GA', '49008', 6],
+      ['Parish, NY', '56341', 4],
+      ['Augusta-Richmond County consolidated government (balance), GA', '04204', 4],
+      ['County Line, AL', '17968', 4],
+    ])('resolves %j to the place of that name', async (name, placeFips, requests) => {
+      await expect(resolve(name)).resolves.toMatchObject({ geographyType: 'place', placeFips });
+      expect(requestedUrls).toHaveLength(requests);
+    });
+
+    it('asks no place level for a name a county has', async () => {
+      await expect(resolve('Macon County, GA')).resolves.toMatchObject({ countyFips: '193' });
+      expect(requestedUrls).toHaveLength(1);
+    });
+
+    it.each([
+      ['Macon-Bibb County, GA', 'county', undefined, ['county'], 2],
+      ['Macon-Bibb County, GA', undefined, '021', ['county'], 2],
+    ] as const)(
+      'keeps %j at %s in county %s off the place level',
+      async (name, level, countyFips, attemptedTypes, requests) => {
+        await expect(resolve(name, level, countyFips)).rejects.toMatchObject({
+          data: { reason: 'no_match', attemptedTypes },
+        });
+        expect(requestedUrls).toHaveLength(requests);
+      },
+    );
+
+    it('names both levels when neither has it', async () => {
+      await expect(resolve('LA County, CA')).rejects.toMatchObject({
+        message: 'No county or place named "LA County" exists in CA.',
+        data: { reason: 'no_match', attemptedTypes: ['county', 'place'] },
+      });
+      await expect(resolve('Nowhere County Fairgrounds, GA')).rejects.toMatchObject({
+        data: { reason: 'no_match', attemptedTypes: ['county', 'place'] },
+      });
+    });
+  });
+});
+
+/** Rows as TIGERweb's place and county layers publish them, captured on 2026-12-31. */
+describe('GeographyService.resolveGeography — the places a county shares its name with', () => {
+  const INCORPORATED = 'Places_CouSub_ConCity_SubMCD/MapServer/4';
+  const CDPS = 'Places_CouSub_ConCity_SubMCD/MapServer/5';
+  const SUBDIVISIONS = 'Places_CouSub_ConCity_SubMCD/MapServer/1';
+  const COUNTIES = 'State_County/MapServer/1';
+
+  const row = (NAME: string, BASENAME: string, STATE: string, PLACE: string) => ({
+    NAME,
+    BASENAME,
+    STATE,
+    PLACE,
+  });
+  const county = (BASENAME: string, STATE: string, COUNTY: string) => ({
+    NAME: `${BASENAME} County`,
+    BASENAME,
+    STATE,
+    COUNTY,
+  });
+  const AUGUSTA = 'Augusta-Richmond County consolidated government (balance)';
+  const LOUISVILLE = 'Louisville/Jefferson County metro government (balance)';
+
+  beforeEach(() => {
+    table(
+      INCORPORATED,
+      row('Macon-Bibb County', 'Macon-Bibb County', '13', '49008'),
+      row('San Buenaventura (Ventura) city', 'San Buenaventura (Ventura)', '06', '65042'),
+      row(AUGUSTA, AUGUSTA, '13', '04204'),
+      row('Richmond Hill city', 'Richmond Hill', '13', '65044'),
+      row(LOUISVILLE, LOUISVILLE, '21', '48006'),
+      row('Lexington-Fayette urban county', 'Lexington-Fayette', '21', '46027'),
+      row(
+        'Lynchburg, Moore County metropolitan government',
+        'Lynchburg, Moore County',
+        '47',
+        '44382',
+      ),
+      row('Mentor-on-the-Lake city', 'Mentor-on-the-Lake', '39', '49098'),
+    );
+    table(
+      CDPS,
+      row('Evans CDP', 'Evans', '13', '28044'),
+      row('North Ventura Avenue CDP', 'North Ventura Avenue', '06', '52390'),
+      row('Urban Honolulu CDP', 'Urban Honolulu', '15', '71550'),
+      row('East Honolulu CDP', 'East Honolulu', '15', '06290'),
+      row('Clinton CDP', 'Clinton', '42', '14296'),
+      row('Clinton CDP', 'Clinton', '42', '14312'),
+      row('Doña Ana CDP', 'Doña Ana', '35', '21110'),
+      row('Merrick CDP', 'Merrick', '36', '46668'),
+      row('Dixie CDP', 'Dixie', '53', '17985'),
+      row('Dixie CDP', 'Dixie', '54', '21772'),
+      row('Candler-McAfee CDP', 'Candler-McAfee', '13', '12834'),
+    );
+    table(
+      COUNTIES,
+      county('Macon', '13', '193'),
+      county('Evans', '13', '109'),
+      county('Ventura', '06', '111'),
+      county('Honolulu', '15', '003'),
+      county('Richmond', '13', '245'),
+      county('Jefferson', '21', '111'),
+      county('Fayette', '21', '067'),
+      county('Moore', '47', '127'),
+      county('Clinton', '42', '035'),
+      county('Doña Ana', '35', '013'),
+      county('Merrick', '31', '121'),
+      county('Dixie', '12', '029'),
+      county('Lake', '39', '085'),
+      county('Candler', '13', '043'),
+      county('Queens', '36', '081'),
+    );
+    table(SUBDIVISIONS, {
+      NAME: 'Clinton township',
+      BASENAME: 'Clinton',
+      STATE: '42',
+      COUNTY: '081',
+      COUSUB: '14336',
+      FUNCSTAT: 'A',
+    });
+  });
+
+  const one = (name: string, code: string, state: string) =>
+    `${name} (place ${code}) also goes by this name. Use ${code} as geography_fips and ${state} as parent_fips at geography_level "place".`;
+
+  it.each([
+    ['Macon, GA', '193', one('Macon-Bibb County', '49008', '13'), 3],
+    ['Evans, GA', '109', one('Evans CDP', '28044', '13'), 3],
+    ['Ventura, CA', '111', one('San Buenaventura (Ventura) city', '65042', '06'), 3],
+    ['Honolulu, HI', '003', one('Urban Honolulu CDP', '71550', '15'), 3],
+    ['Richmond, GA', '245', one(AUGUSTA, '04204', '13'), 3],
+    ['Jefferson, KY', '111', one(LOUISVILLE, '48006', '21'), 3],
+    ['Fayette, KY', '067', one('Lexington-Fayette urban county', '46027', '21'), 3],
+    ['Moore, TN', '127', one('Lynchburg, Moore County metropolitan government', '44382', '47'), 3],
+    // Found by the accent respelling, whose rows are read back the same way.
+    ['Dona Ana, NM', '013', one('Doña Ana CDP', '21110', '35'), 6],
+    [
+      'Merrick',
+      '121',
+      'Merrick CDP, NY (place 46668, state 36) also goes by this name. Use 46668 as geography_fips and 36 as parent_fips at geography_level "place".',
+      3,
+    ],
+    [
+      'Dixie',
+      '029',
+      'Dixie CDP, WA (place 17985, state 53) and Dixie CDP, WV (place 21772, state 54) also go by this name. Use one of these place codes as geography_fips, with its state as parent_fips, at geography_level "place".',
+      3,
+    ],
+  ])(
+    'keeps %j on county %s and names the place on both surfaces, with no further request',
+    async (name, countyFips, notice, requests) => {
+      const result = await runToolContract(censusResolveGeography, { name });
+
+      expect(result.structuredContent).toMatchObject({
+        geography_type: 'county',
+        county_fips: countyFips,
+        notice,
+      });
+      expect(readNotice(result)).toBe(notice);
+      expect(requestedUrls).toHaveLength(requests);
+    },
+  );
+
+  it('names every place of the name after the same-named subdivision', async () => {
+    const result = await runToolContract(censusResolveGeography, { name: 'Clinton, PA' });
+
+    expect(result.structuredContent).toMatchObject({
+      county_fips: '035',
+      notice:
+        'Clinton township (county 081, county subdivision 14336) shares this name and has its own government: resolve it with geography_type "county subdivision". Clinton CDP (place 14296) and Clinton CDP (place 14312) also go by this name. Use one of these place codes as geography_fips and 42 as parent_fips at geography_level "place".',
+    });
+  });
+
+  it.each([
+    // One side of an ordinary hyphenated name is no name of the place.
+    ['Lake, OH', undefined, undefined],
+    ['Candler, GA', undefined, undefined],
+    ['Queens, NY', undefined, undefined],
+    ['Macon County, GA', undefined, undefined],
+    ['Macon, GA', 'county', undefined],
+    ['Macon, GA', undefined, '193'],
+  ] as const)('names no place for %j at %s in county %s', async (name, level, countyFips) => {
+    const result = await resolve(name, level, countyFips);
+
+    expect(result.geographyType).toBe('county');
+    expect(result).not.toHaveProperty('sameNamePlaces');
   });
 });
 
@@ -6975,6 +7474,7 @@ describe('GeographyService.resolveGeography — county subdivisions', () => {
             { name: 'Plymouth town', countyFips: '023', countySubdivisionFips: '54310' },
           ],
         },
+        sameNamePlaces: [{ name: 'Plymouth CDP', placeFips: '54275' }],
       });
       // One request past the county answer: the check for an active subdivision of that name.
       expect(requestedLayers()).toEqual([
@@ -7282,7 +7782,9 @@ describe('GeographyService.resolveGeography — Connecticut counties before 2022
     async (name) => {
       const err = await resolve(name).catch((e: unknown) => e);
 
-      expect(err).toMatchObject({ data: { reason: 'no_match', attemptedTypes: ['county'] } });
+      expect(err).toMatchObject({
+        data: { reason: 'no_match', attemptedTypes: ['county', 'place'] },
+      });
       expect(requestedUrls.length).toBeGreaterThan(0);
     },
   );
@@ -7695,7 +8197,7 @@ describe('census_resolve_geography over the real GeographyService — subdivisio
     const result = await runToolContract(censusResolveGeography, { name: 'Fairfield County, CT' });
 
     const notice =
-      "Fairfield County (county 001) is one of Connecticut's eight counties before 2022: vintages through 2021, the 2020 Census included, publish it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place. Two datasets differ: bps publishes it through 2022, and timeseries/bds uses planning regions in every year.";
+      "Fairfield County (county 001) is one of Connecticut's eight counties before 2022: vintages through 2021, the 2020 Census included, publish it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place. Three datasets differ: bps publishes it through 2022, and timeseries/bds and timeseries/qwi/sa use planning regions in every year.";
     expect(result.structuredContent).toEqual({
       name: 'Fairfield County',
       geography_type: 'county',
@@ -8185,10 +8687,14 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
     const respellingRequests = (respelling = RESPELLING) =>
       requestedUrls.filter((url) => isRespelling(url, respelling)).length;
 
-    it('keeps a completed mid-word search free of warnings', async () => {
+    it('says how much of the name a completed mid-word search matched, not that it was incomplete', async () => {
       const result = await runToolContract(censusResolveGeography, { name: 'Kalb, IL' });
-      expect(result.structuredContent).toMatchObject({ name: 'DeKalb city', place_fips: '19161' });
-      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(result.structuredContent).toMatchObject({
+        name: 'DeKalb city',
+        place_fips: '19161',
+        notice:
+          '"Kalb" matches only part of the name DeKalb city. Confirm this is the place you meant.',
+      });
       expect(respellingRequests()).toBeGreaterThan(0);
     });
 
@@ -8255,6 +8761,40 @@ describe('GeographyService — an upstream that fails every attempt is resolutio
       failRespelling('403');
       expect(await settle(resolve('Kalb Ill.'))).toEqual({
         value: { ...DEKALB, respellingUnavailable: 'refused' },
+      });
+    });
+
+    // A search that finished would end both in no_match, which one that failed cannot claim.
+    it('leaves a name with no state its answer when a respelling fails, not a no_match', async () => {
+      table(INCORPORATED, { NAME: 'Onycha town', BASENAME: 'Onycha', STATE: '01', PLACE: '57024' });
+      table(
+        COUNTIES,
+        { NAME: 'Tuscola County', BASENAME: 'Tuscola', STATE: '26', COUNTY: '157' },
+        { NAME: 'Osceola County', BASENAME: 'Osceola', STATE: '12', COUNTY: '097' },
+      );
+
+      failRespelling('403', '%_YC%');
+      expect(await settle(resolve('NYC'))).toEqual({
+        value: {
+          name: 'Onycha town',
+          geographyType: 'place',
+          stateFips: '01',
+          placeFips: '57024',
+          fipsSummary: '57024',
+          respellingUnavailable: 'refused',
+        },
+      });
+
+      failRespelling('403', '%L__C___TY%');
+      expect(await settle(resolve('LA County'))).toMatchObject({
+        error: { data: { reason: 'ambiguous_name' } },
+      });
+    });
+
+    it('fails a name ending in "County" when its respelling at the county level does', async () => {
+      failRespelling('403', '%M_C___B_BB_C___TY%');
+      expect(await settle(resolve('Macon-Bibb County, GA'))).toMatchObject({
+        error: { data: { reason: 'resolution_unavailable' } },
       });
     });
 

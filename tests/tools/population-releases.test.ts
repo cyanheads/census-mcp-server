@@ -547,16 +547,6 @@ it('keeps each recovery once when several releases fail', async () => {
   const single = await runToolContract(censusQueryData, { ...missing, years: [2010] });
   expect(hintOf(single)).not.toContain('2010');
 
-  const mixed = await runToolContract(censusQueryData, {
-    dataset: 'components',
-    geography_level: 'state',
-    geography_fips: '53',
-    years: [2025, 2026],
-    variables: ['CTYNAME', 'NPOPCHG2026'],
-  });
-  expect(hintOf(mixed)).toContain('Use year: 2025, or NAME in this release, for CTYNAME');
-  expect(hintOf(mixed)).toContain('Use year: 2026 for NPOPCHG2026');
-
   vi.mocked(fetch).mockResolvedValueOnce(new Response(componentFile(2026, [washington])));
   const partial = await runToolContract(censusQueryData, {
     ...state,
@@ -567,6 +557,88 @@ it('keeps each recovery once when several releases fail', async () => {
     notice: expect.stringMatching(/POPESTIMATE2026.*Use year: 2026 for POPESTIMATE2026/),
   });
   expect(JSON.stringify(partial.content)).toContain('Use year: 2026');
+});
+
+/** Seattle in the three subcounty releases, each file under its published header. */
+const seattleFiles: Record<string, string> = {
+  'sub-est00int.csv':
+    'SUMLEV,STATE,COUNTY,PLACE,COUSUB,NAME,STNAME,ESTIMATESBASE2000,POPESTIMATE2000,POPESTIMATE2001,POPESTIMATE2002,POPESTIMATE2003,POPESTIMATE2004,POPESTIMATE2005,POPESTIMATE2006,POPESTIMATE2007,POPESTIMATE2008,POPESTIMATE2009,CENSUS2010POP,POPESTIMATE2010\n162,53,000,63000,00000,Seattle city,Washington,563374,,,,,,573336,,,,,608660,610728',
+  'sub-est2020int.csv':
+    'SUMLEV,STATE,COUNTY,PLACE,COUSUB,CONCIT,PRIMGEO_FLAG,FUNCSTAT,NAME,STNAME,ESTIMATESBASE2010,POPESTIMATE2010,POPESTIMATE2011,POPESTIMATE2012,POPESTIMATE2013,POPESTIMATE2014,POPESTIMATE2015,POPESTIMATE2016,POPESTIMATE2017,POPESTIMATE2018,POPESTIMATE2019,CENSUS2020POP\n162,53,000,63000,00000,00000,0,A,Seattle city,Washington,,609927,,,,,672929,,,,,',
+  'sub-est2025.csv':
+    'SUMLEV,STATE,COUNTY,PLACE,COUSUB,CONCIT,PRIMGEO_FLAG,FUNCSTAT,NAME,STNAME,ESTIMATESBASE2020,POPESTIMATE2020,POPESTIMATE2021,POPESTIMATE2022,POPESTIMATE2023,POPESTIMATE2024,POPESTIMATE2025\n162,53,000,63000,00000,00000,0,A,Seattle city,Washington,,,,,,773205,',
+};
+const seattle = {
+  dataset: 'pep/subcounty',
+  geography_level: 'place',
+  geography_fips: '5363000',
+  years: [2010, 2020, 2025],
+};
+
+it('returns from each release the columns it publishes (#201)', async () => {
+  vi.mocked(fetch).mockImplementation(
+    async (url) => new Response(seattleFiles[String(url).split('/').at(-1) ?? '']),
+  );
+  const result = await runToolContract(censusQueryData, {
+    ...seattle,
+    variables: ['POPESTIMATE2005', 'POPESTIMATE2015', 'POPESTIMATE2024'],
+  });
+  const { rows, notice } = result.structuredContent as {
+    rows: Array<{ year: number; variables: object }>;
+    notice: string;
+  };
+  expect(rows.map(({ year, variables }) => [year, variables])).toEqual([
+    [2010, { POPESTIMATE2005: { estimate: 573336, suppressed: false } }],
+    [2020, { POPESTIMATE2015: { estimate: 672929, suppressed: false } }],
+    [2025, { POPESTIMATE2024: { estimate: 773205, suppressed: false } }],
+  ]);
+  expect(notice).toBe(
+    "Not published in every year, so left out of those years' rows: POPESTIMATE2005 (2020, 2025); POPESTIMATE2015 (2010, 2025); POPESTIMATE2024 (2010, 2020). An omitted code has no figure for that year, which is not zero.",
+  );
+  const rendered = result.content.map((block) => (block as { text: string }).text).join('\n');
+  expect(rendered).toContain('- **POPESTIMATE2005:** 573,336');
+  expect(rendered.match(/- \*\*POPESTIMATE2005:\*\* [\d,]+/g)).toHaveLength(1);
+  // A missing column is known before the download, so each release is one file and one request.
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('names a column no requested release has, with its next step (#201)', async () => {
+  vi.mocked(fetch).mockImplementation(
+    async (url) => new Response(seattleFiles[String(url).split('/').at(-1) ?? '']),
+  );
+  const nowhere = await runToolContract(censusQueryData, {
+    ...seattle,
+    variables: ['POPESTIMATE1999', 'NAME'],
+    years: [2010, 2020],
+  });
+  expect(nowhere.structuredContent).toMatchObject({
+    totalCount: 2,
+    notice: expect.stringMatching(
+      /POPESTIMATE1999 \(2010, 2020\)\..* For 2010, 2020: Use census_search_variables with this dataset and year to find published column names\.$/,
+    ),
+  });
+  // The one release that has the column was not requested, so naming it is a real step.
+  const elsewhere = await runToolContract(censusQueryData, {
+    ...seattle,
+    variables: ['POPESTIMATE2005', 'NAME'],
+    years: [2020, 2025],
+  });
+  expect(elsewhere.structuredContent).toMatchObject({
+    totalCount: 2,
+    notice: expect.stringMatching(/For 2020, 2025: Use year: 2010 for POPESTIMATE2005\.$/),
+  });
+  expect(JSON.stringify(elsewhere.content)).toContain('Use year: 2010 for POPESTIMATE2005');
+  // The next step is worked out for the level the plural was read as (#206).
+  const plural = await runToolContract(censusQueryData, {
+    ...seattle,
+    geography_level: 'places',
+    variables: ['POPESTIMATE2005', 'NAME'],
+    years: [2020, 2025],
+  });
+  expect(plural.structuredContent).toMatchObject({
+    totalCount: 2,
+    notice: expect.stringMatching(/For 2020, 2025: Use year: 2010 for POPESTIMATE2005\./),
+  });
 });
 
 it('keeps explicit pep/components years and sibling file datasets scoped per release', async () => {
@@ -707,6 +779,55 @@ it('keeps explicit pep/components years and sibling file datasets scoped per rel
     },
   });
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['counties', 'county', 2025],
+  ['msa', cbsa, 2025],
+  ['nation', 'us', 2026],
+  ['regions', 'region', 2026],
+  ['states', 'state', 2026],
+])(
+  'picks the newest pep/components release for %j as for its published name (#206)',
+  async (geography_level, level, release) => {
+    // An unknown column fails before the file is read, naming the level and release picked.
+    for (const definition of [censusQueryData, censusCompareGeographies]) {
+      const result = await runToolContract(
+        definition as typeof censusQueryData,
+        {
+          dataset: 'pep/components',
+          geography_level,
+          variables: ['NOT_A_COLUMN'],
+          ...(definition === censusQueryData && { geography_fips: '*' }),
+        } as never,
+      );
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: `Unknown variables at ${level} in pep/components (${release}): NOT_A_COLUMN.`,
+          data: { reason: 'variable_not_found', year: release },
+        },
+      });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it('points counties in the 2026 pep/components release at 2025, as county is (#206)', async () => {
+  const result = await runToolContract(censusQueryData, {
+    dataset: 'pep/components',
+    year: 2026,
+    geography_level: 'counties',
+    geography_fips: '*',
+    parent_fips: '53',
+    variables: ['POPESTIMATE2025'],
+  });
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      message:
+        'Geography level "counties" does not exist in pep/components (2026). Use year 2025 or omit year to select the latest release for this level. Available levels in 2026: us, region, state.',
+      data: { reason: 'geography_not_supported', year: 2026 },
+    },
+  });
 });
 
 it.each(['place', 'tract', 'county subdivision'])(

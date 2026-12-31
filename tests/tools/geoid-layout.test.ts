@@ -41,8 +41,10 @@ describe('splitGeoid — the levels a GEOID is read at', () => {
       'state legislative district (upper chamber)',
       'state legislative district (lower chamber)',
       'economic place',
+      'workforce investment area',
       'congressional district',
       'county subdivision',
+      'estate',
       'tract',
       'block group',
       'block',
@@ -55,8 +57,10 @@ describe('splitGeoid — the levels a GEOID is read at', () => {
     ['school district (unified)', '5303840', { state: '53' }, '03840'],
     ['school district administrative area', '5000007', { state: '50' }, '00007'],
     ['economic place', '5300003180', { state: '53' }, '00003180'],
+    ['workforce investment area', '22220025', { state: '22' }, '220025'],
     ['congressional district', '5309', { state: '53' }, '09'],
     ['county subdivision', '0900133620', { state: '09', county: '001' }, '33620'],
+    ['estate', '7801000800', { state: '78', county: '010' }, '00800'],
     ['tract', '53033007101', { state: '53', county: '033' }, '007101'],
     ['block group', '530330071011', { state: '53', county: '033', tract: '007101' }, '1'],
     ['block', '530330071011000', { state: '53', county: '033', tract: '007101' }, '1000'],
@@ -653,10 +657,50 @@ describe('dec/pl 2000 lists a tract whose code ends in 00 by its first 4 digits 
   });
 });
 
+describe('abscs 2017 lists an economic place by its place code alone (#211)', () => {
+  const ABSCS_2017: Vintage = { dataset: 'abscs', year: 2017 };
+  const ABSCS_2022: Vintage = { dataset: 'abscs', year: 2022 };
+
+  it('reads the GEOID its rows return, and the county-prefixed one only on later vintages', () => {
+    const level = 'economic place';
+    expect(splitGeoid(level, '5363000', ABSCS_2017)).toEqual({
+      parents: { state: '53' },
+      code: '63000',
+    });
+    expect(splitGeoid(level, '5303363000', ABSCS_2017)).toBeUndefined();
+    expect(splitGeoid(level, '5303363000', ABSCS_2022)).toEqual({
+      parents: { state: '53' },
+      code: '03363000',
+    });
+    expect(splitGeoid(level, '5363000', ABSCS_2022)).toBeUndefined();
+  });
+
+  it('fills in the state and sends the place code', () => {
+    const reading = readGeoids('Economic Place', '5363000', NO_SCOPE, ABSCS_2017);
+    expect(reading.geographyFips).toBe('63000');
+    expect(reading.scope.state).toBe('53');
+  });
+
+  it('builds no ucgid list from GEOIDs that lack the county the ucgid carries', () => {
+    const list = (fips: string, vintage: Vintage) =>
+      synthesizeUcgidList(
+        'economic place',
+        'E60',
+        readGeoids('economic place', fips, NO_SCOPE, vintage),
+        vintage,
+      );
+    expect(list('5363000,0937000', ABSCS_2017)).toBeUndefined();
+    expect(list('5303363000,4105159000', ABSCS_2022)).toBe(
+      'E600000US5303363000,E600000US4105159000',
+    );
+  });
+});
+
 describe('fixedUcgidDisplay & synthesizeUcgidList (#162)', () => {
   it.each([
     ['county', '050'],
     ['county subdivision', '060'],
+    ['estate', '06V'],
     ['block', '100'],
     ['tract', '140'],
     ['block group', '150'],

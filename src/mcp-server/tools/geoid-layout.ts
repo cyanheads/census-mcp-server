@@ -93,18 +93,26 @@ const LAYOUTS: ReadonlyMap<string, GeoidLayout> = new Map([
   ['state legislative district (upper chamber)', layoutOf(['state'], 3, LEGISLATIVE_DISTRICT)],
   ['state legislative district (lower chamber)', layoutOf(['state'], 3, LEGISLATIVE_DISTRICT)],
   ['economic place', layoutOf(['state'], 8)],
+  ['workforce investment area', layoutOf(['state'], 6)],
   ['congressional district', layoutOf(['state'], 2, CONGRESSIONAL_DISTRICT)],
   ['county subdivision', layoutOf(['state', 'county'], 5)],
+  ['estate', layoutOf(['state', 'county'], 5)],
   ['tract', TRACT],
   ['block group', layoutOf(['state', 'county', 'tract'], 1)],
   ['block', layoutOf(['state', 'county', 'tract'], 4)],
 ]);
 
+/**
+ * An economic place on `abscs` 2017, listed by its 5-digit place code alone (Seattle is `63000`).
+ * Every other vintage that publishes the level puts the 3-digit county ahead of it (`03363000`).
+ */
+const PLACE_CODED_ECONOMIC_PLACE = layoutOf(['state'], 5);
+
 /** Every level a GEOID is read at, in table order — the list a tool description names. */
 export const GEOID_LEVELS: readonly string[] = [...LAYOUTS.keys()];
 
 /**
- * The 10 levels in `LAYOUTS` whose Census `ucgid` uses a fixed `0000` variant
+ * The 11 levels in `LAYOUTS` whose Census `ucgid` uses a fixed `0000` variant
  * (`<display>0000US<geoid>`), mapped to the exact `geoLevelDisplay` from `geography.json` that
  * confirms it. Matching `geoLevelDisplay` excludes `ecnbasic` 2012/2017 `place`, which publishes
  * `E60` with an embedded county code (`E600000US<state><county><place>`) rather than `160`.
@@ -118,6 +126,7 @@ export const GEOID_LEVELS: readonly string[] = [...LAYOUTS.keys()];
 const FIXED_UCGID_DISPLAYS: ReadonlyMap<string, string> = new Map([
   ['county', '050'],
   ['county subdivision', '060'],
+  ['estate', '06V'],
   ['block', '100'],
   ['tract', '140'],
   ['block group', '150'],
@@ -136,9 +145,15 @@ export function fixedUcgidDisplay(level: string): string | undefined {
   return FIXED_UCGID_DISPLAYS.get(level.trim().toLowerCase());
 }
 
-/** The GEOID layout of a level, matched the way the Census API matches level names. */
-export function geoidLayout(level: string): GeoidLayout | undefined {
-  return LAYOUTS.get(level.trim().toLowerCase());
+/**
+ * The GEOID layout of a level, matched the way the Census API matches level names, as `vintage`
+ * lists it. Without one, the layout every other vintage shares, whose parents are the same.
+ */
+export function geoidLayout(level: string, vintage?: Vintage): GeoidLayout | undefined {
+  const name = level.trim().toLowerCase();
+  return name === 'economic place' && vintage?.dataset === 'abscs' && vintage.year === 2017
+    ? PLACE_CODED_ECONOMIC_PLACE
+    : LAYOUTS.get(name);
 }
 
 /** Where a level's GEOID carries a tract: as the level's own code, as a parent, or nowhere. */
@@ -179,7 +194,7 @@ export function splitGeoid(
   member: string,
   vintage: Vintage,
 ): GeoidParts | undefined {
-  const layout = geoidLayout(level);
+  const layout = geoidLayout(level, vintage);
   if (!layout) return;
   const tract = tractPartOf(layout);
   const short = member.length === shortGeoidWidth(level, vintage);
@@ -317,7 +332,7 @@ export function readGeoids(
   // would send an empty code.
   const blankDropped = nonBlank.length < geographyFips.split(',').length;
   const written = [...new Set(nonBlank)];
-  const layout = geoidLayout(level);
+  const layout = geoidLayout(level, vintage);
   const geoids = written.map((member) => splitGeoid(level, member, vintage));
   const scope: Record<SuppliedParent, string | undefined> = { ...given };
   if (scope.tract?.length === 4) scope.tract = `${scope.tract}00`;
@@ -382,7 +397,9 @@ export function readGeoids(
  * Build a comma-separated `ucgid` list (`<display>0000US<canonicalGeoid>,...`) when `reading`
  * consists solely of conflict-free full GEOIDs of `level` and `display` matches the level's fixed
  * `0000`-variant summary level. Returns undefined if `level` has no fixed `0000` variant, `display`
- * does not match it, or any member is not a conflict-free full GEOID of `level`.
+ * does not match it, the vintage lists the level by a shorter code than its `ucgid` carries
+ * (`E600000US5303363000` for abscs 2017's `5363000`), or any member is not a conflict-free full GEOID
+ * of `level`.
  */
 export function synthesizeUcgidList(
   level: string,
@@ -391,6 +408,7 @@ export function synthesizeUcgidList(
   vintage: Vintage,
 ): string | undefined {
   if (fixedUcgidDisplay(level) !== display) return;
+  if (geoidLayout(level, vintage) === PLACE_CODED_ECONOMIC_PLACE) return;
   if (reading.members.length === 0) return;
   const geoids: string[] = [];
   for (const member of reading.members) {

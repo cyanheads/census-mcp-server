@@ -17,7 +17,73 @@ const call = (overrides: Partial<Call>): Call => ({
   level: 'tract',
   namesTract: true,
   connecticutCounties: [],
+  guamCounties: [],
   ...overrides,
+});
+
+/** Read from the county rows of each vintage under state 66 (2026-12-31). */
+describe('describeBoundaryChange — Guam as one county or 19', () => {
+  const guam = (dataset: string, year: number, codes: string[], overrides: Partial<Call> = {}) =>
+    describeBoundaryChange(
+      call({
+        dataset,
+        year,
+        level: 'county',
+        namesTract: false,
+        guamCounties: codes,
+        ...overrides,
+      }),
+    );
+  const compare = { tool: 'census_compare_geographies' } as const;
+
+  it.each([
+    ['cbp', 2012],
+    ['cbp', 2023],
+    ['geoinfo', 2022],
+  ])('names the municipalities %s %i lists for county 010', (dataset, year) => {
+    const lead = `${dataset} (${year}) publishes Guam by municipality (county codes 020–190), not as the single county 010.`;
+    expect(guam(dataset, year, ['010'])).toEqual({
+      text: `${lead} geography_fips "*" at the county level with parent_fips "66" lists them, and geography_level "state" returns Guam as a whole.`,
+      literals: ['*', '66'],
+    });
+    expect(guam(dataset, year, ['010'], compare)).toEqual({
+      text: `${lead} Omitting geographies at the county level with within "66" lists them, and geography_level "state" returns Guam as a whole.`,
+      literals: ['66'],
+    });
+  });
+
+  it.each([
+    ['geoinfo', 2020],
+    ['dec/dpgu', 2020],
+    ['dec/dhcgu', 2020],
+  ])('names county 010 on %s %i for a municipality', (dataset, year) => {
+    const lead = `${dataset} (${year}) publishes Guam as the single county 010, not by municipality (county codes 020–190).`;
+    expect(guam(dataset, year, ['070'])).toEqual({
+      text: `${lead} Use geography_fips "010" with parent_fips "66".`,
+      literals: ['010', '66'],
+    });
+    expect(guam(dataset, year, ['070'], { level: 'tract' })?.text).toBe(
+      `${lead} Use county_fips "010" with parent_fips "66".`,
+    );
+    expect(guam(dataset, year, ['070'], compare)).toEqual({
+      text: `${lead} Use "66010" in geographies.`,
+      literals: ['66010'],
+    });
+    expect(guam(dataset, year, ['070'], { ...compare, level: 'tract' })?.text).toBe(
+      `${lead} Use within_county "010" with within "66".`,
+    );
+  });
+
+  it.each([
+    ['cbp', 2023, '070', 'a municipality it lists'],
+    ['cbp', 2023, '999', 'a code of neither scheme'],
+    ['geoinfo', 2020, '010', 'the county it lists'],
+    ['geoinfo', 2020, '10', 'a code of the wrong width'],
+    ['geoinfo', 2025, '010', 'a vintage with no county row for Guam'],
+    ['acs/acs5', 2024, '010', 'a dataset with no row for Guam'],
+  ])('says nothing on %s %i for %s, %s', (dataset, year, code) => {
+    expect(guam(dataset, year, [code])).toBeUndefined();
+  });
 });
 
 describe('describeBoundaryChange — the tracts a vintage is drawn on', () => {
@@ -83,6 +149,14 @@ describe('describeBoundaryChange — the tracts a vintage is drawn on', () => {
 describe("describeBoundaryChange — Connecticut's two county schemes", () => {
   it.each([1978, 2015, 2023])('BDS uses planning regions even for %i', (year) => {
     const base = { dataset: 'timeseries/bds', level: 'county', namesTract: false, year };
+    expect(describeBoundaryChange(call({ ...base, connecticutCounties: ['001'] }))?.text).toContain(
+      'publishes the nine planning regions',
+    );
+    expect(describeBoundaryChange(call({ ...base, connecticutCounties: ['110'] }))).toBeUndefined();
+  });
+
+  it.each([1996, 2015, 2025])('QWI uses planning regions even for %i', (year) => {
+    const base = { dataset: 'timeseries/qwi/sa', level: 'county', namesTract: false, year };
     expect(describeBoundaryChange(call({ ...base, connecticutCounties: ['001'] }))?.text).toContain(
       'publishes the nine planning regions',
     );

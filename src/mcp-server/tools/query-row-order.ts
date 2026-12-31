@@ -6,21 +6,24 @@ import type { CensusDataRow } from '@/services/census-api/types.js';
 
 /**
  * Sort the complete result before slicing. The API can return the same geography's categories in
- * different orders across requests, so ties need the full record key even on a one-row page.
+ * different orders across requests, so ties need the full record key even on a one-row page. The
+ * notice calls the rows of one geography and year `kind`.
  */
 export function pageOrder(
   rows: CensusDataRow[],
   sortBy: string | undefined,
   direction: 'asc' | 'desc',
   uncheckedFlags: readonly string[],
+  kind = 'Categories',
 ) {
   const unchecked = sortBy !== undefined && uncheckedFlags.includes(sortBy);
   const keyed = rows.map((row) => ({
     row,
     year: sortBy ? (row.record?.YEAR?.code ?? '') : '',
     value: sortBy && !unchecked ? (row.variables[sortBy]?.estimate ?? null) : null,
+    // A workforce row's quarter comes ahead of its categories, whose names would sort around it.
     codes: Object.keys(row.record ?? {})
-      .sort()
+      .sort((a, b) => (a === 'quarter' ? -1 : b === 'quarter' ? 1 : a < b ? -1 : a > b ? 1 : 0))
       .map((column) => row.record?.[column]?.code ?? ''),
   }));
   keyed.sort((a, b) => {
@@ -55,21 +58,21 @@ export function pageOrder(
   if (!multiple)
     return {
       ordered,
-      notice:
-        'Each geography has one row per year, so there are no categories to order. Use census_compare_geographies to rank geographies.',
+      notice: `Each geography has one row per year, so there are no ${kind.toLowerCase()} to order. Use census_compare_geographies to rank geographies.`,
     };
   if (unchecked)
     return {
       ordered,
-      notice: `Categories remain in code order because the column limit prevented checking the flag for ${sortBy}. Request fewer variables to sort safely.`,
+      notice: `${kind} remain in code order because the column limit prevented checking the flag for ${sortBy}. Request fewer variables to sort safely.`,
     };
   if (!numeric)
     return {
       ordered,
-      notice: `Categories remain in code order because ${sortBy} has no numeric estimates in the breakdowns.`,
+      notice: `${kind} remain in code order because ${sortBy} has no numeric estimates in the breakdowns.`,
     };
+  const quarters = new Set(rows.map((row) => row.record?.quarter?.code)).size;
   return {
     ordered,
-    notice: `Categories are ordered by ${sortBy} ${direction === 'asc' ? 'ascending' : 'descending'} within each geography and year, with ties in record code order and nonnumeric values last.`,
+    notice: `${kind} are ordered by ${sortBy} ${direction === 'asc' ? 'ascending' : 'descending'} within each geography and year, with ties in record code order and nonnumeric values last.${quarters > 1 ? ' The quarters are ordered together, so set one in predicates to compare categories within it.' : ''}`,
   };
 }

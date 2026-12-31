@@ -23,6 +23,27 @@ import {
   censusCallContext,
 } from '@/services/census-api/census-request.js';
 import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
+import {
+  AP_ABBREVIATIONS,
+  apKey,
+  apSegmentState,
+  fold,
+  foldAlike,
+  OKINA_OR_APOSTROPHE,
+  plainMarks,
+  SEPARATORS,
+  saintSpellings,
+  stripMarks,
+  undotted,
+} from './name-folding.js';
+import {
+  holdsWholeWords,
+  leavesOutLeadingWord,
+  readsCutShort,
+  startsWordOf,
+  withPrefixApart,
+} from './name-words.js';
+import { placeAliases } from './place-aliases.js';
 import type {
   AddressAreaField,
   GeocoderMatch,
@@ -31,6 +52,7 @@ import type {
   GeographyType,
   NamesakeCheck,
   ResolvedGeography,
+  SameNamePlace,
   TigerwebFeature,
   TigerwebResponse,
 } from './types.js';
@@ -306,6 +328,9 @@ const GOVERNMENT_SUBDIVISION_STATES = new Set([
 /** A trailing "Township" in an uppercased subdivision term — "CLINTON TOWNSHIP". */
 const TRAILING_TOWNSHIP = / TOWNSHIP$/;
 
+/** A name holding the word "County" or "Parish", in any case — "Macon-Bibb County", "County Line". */
+const COUNTY_WORD = /\b(?:county|parish)\b/i;
+
 /** The folded NAME of a Michigan charter township — "clinton charter township". */
 const CHARTER_TOWNSHIP = / charter township$/;
 
@@ -525,68 +550,11 @@ const CONNECTICUT_COUNTIES_BEFORE_2022 = new Map<string, { name: string; countyF
   ['windham', { name: 'Windham County', countyFips: '015' }],
 ]);
 
-/** An AP abbreviation as {@link AP_ABBREVIATIONS} keys it: lowercase, its periods and spaces dropped. */
-const apKey = (form: string) => form.toLowerCase().replace(/[. ]/g, '');
-
-/**
- * The AP Stylebook's abbreviation of each state it abbreviates, by {@link apKey}, to the state's
- * postal code. AP spells out Alaska, Hawaii, Idaho, Iowa, Maine, Ohio, Texas, and Utah, and
- * abbreviates no territory; its nine two-initial forms ("N.Y.", "S.C.") are postal codes written
- * with periods, which `undotted` reads, so they are not here. A `Map`, since the key is the
- * caller's text.
- */
-const AP_ABBREVIATIONS = new Map(
-  (
-    [
-      ['Ala.', 'AL'],
-      ['Ariz.', 'AZ'],
-      ['Ark.', 'AR'],
-      ['Calif.', 'CA'],
-      ['Colo.', 'CO'],
-      ['Conn.', 'CT'],
-      ['Del.', 'DE'],
-      ['Fla.', 'FL'],
-      ['Ga.', 'GA'],
-      ['Ill.', 'IL'],
-      ['Ind.', 'IN'],
-      ['Kan.', 'KS'],
-      ['Ky.', 'KY'],
-      ['La.', 'LA'],
-      ['Md.', 'MD'],
-      ['Mass.', 'MA'],
-      ['Mich.', 'MI'],
-      ['Minn.', 'MN'],
-      ['Miss.', 'MS'],
-      ['Mo.', 'MO'],
-      ['Mont.', 'MT'],
-      ['Neb.', 'NE'],
-      ['Nev.', 'NV'],
-      ['Okla.', 'OK'],
-      ['Ore.', 'OR'],
-      ['Pa.', 'PA'],
-      ['Tenn.', 'TN'],
-      ['Vt.', 'VT'],
-      ['Va.', 'VA'],
-      ['Wash.', 'WA'],
-      ['W.Va.', 'WV'],
-      ['Wis.', 'WI'],
-      ['Wyo.', 'WY'],
-    ] as const
-  ).map(([form, abbr]): [string, string] => [apKey(form), abbr]),
-);
-
-/** An AP abbreviation as a whole segment, with or without its periods — "Wash", "W. Va.", "W Va". */
-const AP_SEGMENT = /^(?:W\.? ?Va|[A-Za-z]+)\.?$/i;
-
-/**
- * The postal code of the state a whole segment after a comma abbreviates the AP Stylebook's way, in
- * any case, with or without its periods.
- */
-const apSegmentState = (segment: string) =>
-  AP_SEGMENT.test(segment) ? AP_ABBREVIATIONS.get(apKey(segment)) : undefined;
-
-/** Candidates listed in an `ambiguous_name` error. */
+/** Candidates listed in an `ambiguous_name` error, or in a `no_match` for letters inside words. */
 const MAX_CANDIDATES = 10;
+
+/** The levels whose names repeat within a state, so only the county tells two rows apart. */
+const COUNTY_SEPARATED: ReadonlySet<GeographyType> = new Set(['tract', COUNTY_SUBDIVISION]);
 
 /**
  * The states a CBSA or CSA name spans — `MO-KS` out of "Kansas City, MO-KS Metro Area".
@@ -695,9 +663,6 @@ const ACCENTED_BASE_LETTERS = new Set(['A', 'I', 'N', 'O', 'U']);
  */
 const WILDCARDED = new Set([...ACCENTED_BASE_LETTERS, ' ', '-', "'", 'ʻ']);
 
-/** The ʻokina and the apostrophe, which TIGERweb writes into some names and a caller can leave out. */
-const OKINA_OR_APOSTROPHE = /['ʻ]/g;
-
 /**
  * The characters TIGERweb writes into names that the accent retry's pattern does not stand in for,
  * every one on the layers the retry searches, measured on 2026-12-17: É and Č (U+00C9, U+010C),
@@ -796,8 +761,17 @@ interface LevelMatch {
   exact: boolean;
   features: LayerFeature[];
   geographyType: GeographyType;
+  /** Every row the query found for the term, before {@link LevelMatch.features} narrowed them. */
+  held?: LayerFeature[];
   /** The row is one of Connecticut's counties before 2022, from the fixed table. */
   legacyCounty?: true;
+  /**
+   * A `midWord` match whose letters read as no row's name: in none do they start at a capital inside
+   * a word ("Lennan County" in "McLennan County") or run on as that name cut short
+   * ({@link readsCutShort}). Once the search completes, such rows are no answer, with a state in the
+   * name or without: "NYC" is no Onycha town, nor "OKC, OK" Bokchito town.
+   */
+  lettersOnly?: true;
   /**
    * The term starts no word of any row's name and sits only inside one ("W Hartford" in "New
    * Hartford Center CDP", "Kalb" in "DeKalb city"), so no row is plainly the name asked for. Such a
@@ -806,6 +780,14 @@ interface LevelMatch {
   midWord: boolean;
   /** The name as the caller gave it. */
   name: string;
+  /**
+   * Every row's name holds more than the term reads as: the term sits inside a word ("Kalb" in
+   * "DeKalb city"), starts one and ends early ("Cedar Rapid" in "Cedar Rapids city"), or leaves out
+   * the name's first word ("Hollywood" in "West Hollywood city").
+   */
+  partOfName?: true;
+  /** The rows the chain's place level found under the same spelling before this county answered. */
+  placeRows?: LayerFeature[];
   /** The spelling the rows were found under. */
   term: SearchTerm;
 }
@@ -854,81 +836,6 @@ const coreKey = (codes: AddressCodes) =>
 /** The state list a CBSA or CSA `BASENAME` ends in — ", OR" off "Bend, OR". */
 const BASENAME_STATE_LIST = /,\s*[A-Z]{2}(?:-[A-Z]{2})*$/;
 
-const COMBINING_MARKS = /\p{M}+/gu;
-
-/**
- * Strip diacritics — "Doña Ana" becomes "Dona Ana". Marks already apart from their letters go
- * before the name is decomposed, which keeps the fold linear in the name's length.
- */
-const stripMarks = (value: string) =>
-  value.replace(COMBINING_MARKS, '').normalize('NFD').replace(COMBINING_MARKS, '');
-
-/** Lowercase and strip diacritics — "Doña Ana" and "dona ana" fold to the same string. */
-const fold = (value: string) => stripMarks(value).toLowerCase().trim();
-
-/** A run of spaces and hyphens, which the wildcard retry reads as one separator. */
-const SEPARATORS = /[ -]+/g;
-
-/**
- * Folded, with every ʻokina and apostrophe dropped and a run of spaces and hyphens read as one space
- * — the name as the wildcard retry matched it, so a row is read back the same way: "Kapaʻa",
- * "Kapa'a", and "Kapaa" read alike, as do "Prince Georges County" and "Prince George's County".
- */
-const foldAlike = (value: string) =>
-  fold(value).replace(OKINA_OR_APOSTROPHE, '').replace(SEPARATORS, ' ');
-
-/** A letter, a combining mark, or a digit — what a word of a geography name is made of. */
-const WORD_CHARACTER = /[\p{L}\p{M}\p{N}]/u;
-
-/** The "s" of a possessive "'s", read from the character after the apostrophe. */
-const POSSESSIVE_S = /^s(?![\p{L}\p{M}\p{N}])/iu;
-
-/**
- * Whether `term` starts a word of the row name `name`: it occurs at the name's start, or after a
- * character that is no letter, mark, or digit — "Hartford" in "West Hartford", "Salem" in
- * "Winston-Salem", "Fallon" in "O'Fallon" — though not after the apostrophe of a possessive "'s"
- * ("S Point" starts no word of "Morgan's Point"). "W Hartford" sits inside a word of "New Hartford
- * Center", and "Kalb" inside "DeKalb". Both strings are compared as given, so the caller reads them
- * the same way first: uppercased against a `LIKE` body, folded by `foldAlike` against the wildcard
- * retry's term. Its cost grows with the row name, not the caller's text: a term longer than the
- * name occurs nowhere in it.
- */
-const startsWordOf = (term: string, name: string): boolean => {
-  for (let at = name.indexOf(term); at !== -1; at = name.indexOf(term, at + 1)) {
-    if (at === 0) return true;
-    const before = name.charAt(at - 1);
-    if (WORD_CHARACTER.test(before)) continue;
-    if (before === "'" && POSSESSIVE_S.test(name.slice(at, at + 2))) continue;
-    return true;
-  }
-  return false;
-};
-
-/**
- * Format characters a pasted name can carry and no geography name has: zero-width spaces, soft
- * hyphens, byte-order and direction marks.
- */
-const INVISIBLE = /\p{Cf}+/gu;
-
-/** Double quotation marks of every kind, around or inside a name — no geography name has one. */
-const DOUBLE_QUOTES = /["“”„‟″«»‹›＂]+/g;
-
-/**
- * The marks written for an apostrophe — curly, reversed, low, modifier-letter, fullwidth, and the
- * typewriter grave and acute — which TIGERweb writes straight ("Prince George's County"). The ʻokina
- * of "Hawaiʻi County" is a letter, so it stays.
- */
-const APOSTROPHES = /[‘’‚‛ʼ＇`´]/g;
-
-/**
- * A run of whitespace of any kind — no-break and narrow no-break spaces, tabs, line breaks — or of
- * `%` and `_`, which a `LIKE` would read as wildcards and no geography name contains.
- */
-const SPACING = /[\s%_]+/g;
-
-/** A dash of any kind, or the minus sign — TIGERweb writes each as a hyphen ("Winston-Salem city"). */
-const DASH = /[\p{Pd}\u2212]/gu;
-
 /** A name holding no letter or digit names nothing. */
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
@@ -946,12 +853,6 @@ const COUNTRY_SEGMENT = new RegExp(`^${COUNTRY}$`, 'i');
  * follow it with ("98109 USA").
  */
 const ZIP_TAIL = new RegExp(String.raw`[ ,] ?\d{5}(?:-\d{4})?(?: ${COUNTRY})?$`, 'i');
-
-/**
- * Two letters written with periods at the end of a name — "D.C.", "D. C" — after a comma, a space,
- * or nothing.
- */
-const DOTTED_CODE = /(^|[ ,])([A-Za-z])\. ?([A-Za-z])\.?$/;
 
 /**
  * Whether the period before `end` closes an initialism — the last of "S.N.P.J." — and so belongs to
@@ -1014,21 +915,6 @@ const withoutCountry = (spelling: string) => {
   const comma = spelling.lastIndexOf(',');
   return comma >= 0 && COUNTRY_SEGMENT.test(spelling.slice(comma + 1).trim())
     ? spelling.slice(0, comma)
-    : spelling;
-};
-
-/**
- * The name with a state or territory postal code written with periods at its end written without
- * them — "Washington, D.C." is "Washington, DC", and "D.C." alone is "DC". Two letters that are no
- * postal code stay as written.
- */
-const undotted = (spelling: string) => {
-  const dotted = DOTTED_CODE.exec(spelling);
-  if (!dotted) return spelling;
-  const [, before = '', first = '', second = ''] = dotted;
-  const code = `${first}${second}`.toUpperCase();
-  return STATE_ABBR_TO_FIPS[currentPostalCode(code)]
-    ? `${spelling.slice(0, dotted.index)}${before}${code}`
     : spelling;
 };
 
@@ -1233,6 +1119,15 @@ const everyUnnamedLevelRoute = (stateFips: string | undefined) => {
   return `Congressional, state legislative, and school districts, urban areas, and American Indian, Alaska Native, and Hawaiian home land areas have no name lookup: census_query_data lists each one's name and code with variables GEO_ID, geography_fips "*", and limit ${LISTING_LIMIT}, paged with offset until the name appears, at geography_level ${quotedLevels(levelsOf(true))} with ${parentClause(stateFips)}, or ${quotedLevels(levelsOf(false))} with no parent_fips.`;
 };
 
+/** A Census region by name, which no layer searched here holds. Its code is the same everywhere. */
+const CENSUS_REGION = /^(northeast|midwest|south|west)(?: region)?$/i;
+const REGION_FIPS: ReadonlyMap<string, string> = new Map([
+  ['northeast', '1'],
+  ['midwest', '2'],
+  ['south', '3'],
+  ['west', '4'],
+]);
+
 /**
  * A congressional district written as its state's postal code and number, or `AL` for an at-large
  * seat — "WA-07", "wa-7", "WA - 07", "AK-AL". Anchored at both ends, with every quantifier
@@ -1294,27 +1189,6 @@ const unnamedLevelHint = (
 };
 
 /**
- * The name respelled with each Saint token in TIGERweb's abbreviated form ("Saint Louis" →
- * "St. Louis", "Ste Genevieve" → "Ste. Genevieve"), then in the spelled-out form ("St. Jo" →
- * "Saint Jo") — only the spellings that differ from the name as given.
- */
-const saintSpellings = (name: string): string[] => {
-  const abbreviated = name
-    .replace(/\b(?:Sainte|Ste\.?)(?=\s)/gi, 'Ste.')
-    .replace(/\b(?:Saint|St\.?)(?=\s)/gi, 'St.');
-  const spelledOut = name
-    .replace(/\b(?:Sainte|Ste\.?)(?=\s)/gi, 'Sainte')
-    .replace(/\b(?:Saint|St\.?)(?=\s)/gi, 'Saint');
-  const seen = new Set([name.toUpperCase()]);
-  return [abbreviated, spelledOut].filter((spelling) => {
-    const key = spelling.toUpperCase();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-};
-
-/**
  * The uppercased name with every character of `WILDCARDED` sent as `_`: each letter that carries an
  * accent somewhere, each run of spaces and hyphens ("Winston - Salem" is Winston-Salem), and each
  * apostrophe and ʻokina.
@@ -1343,9 +1217,11 @@ export class GeographyService {
    * level beats a respelling on an earlier one; only when no level has a row the name starts a word
    * of are the respellings tried ({@link GeographyService.retryTerms}), rows that hold it only inside
    * a word answer only once they find none either ({@link GeographyService.outlastMidWord}), and
-   * only an exhausted chain is a `no_match`. A state read only from an AP abbreviation a period
-   * marks, with no comma ("Lee Mont."), stands only when its lookup ends in a row the name starts a
-   * word of; otherwise the name is read again whole ({@link GeographyService.resolveUnmarked}).
+   * only an exhausted chain is a `no_match` — or a finished one whose rows merely contain the name's
+   * letters ("NYC" in Onycha town). A state read only from an AP abbreviation a
+   * period marks, with no comma ("Lee Mont."), stands only when its lookup ends in a row the name
+   * starts a word of; otherwise the name is read again whole
+   * ({@link GeographyService.resolveUnmarked}).
    *
    * A `countyFips` restricts that chain to the levels whose layers carry `COUNTY`, so the
    * scope is either applied or reported — never carried past a layer that cannot express it.
@@ -1423,13 +1299,15 @@ export class GeographyService {
   /**
    * Match a name through the stages of a lookup by name. With `unmarked`, the name read again whole
    * takes the place of an outcome that is a `no_match` or only rows that hold the name inside a word
-   * ({@link GeographyService.resolveUnmarked}).
+   * ({@link GeographyService.resolveUnmarked}). `missed` holds the levels already searched for the
+   * name with no row, which a `no_match` names beside `types`.
    */
   private async resolveByName(
     spelling: string,
     types: GeographyType[],
     lookup: NameLookup,
     unmarked?: UnmarkedReading,
+    missed: GeographyType[] = [],
   ): Promise<ResolvedGeography> {
     const { split } = lookup;
     const layerSearch: LayerSearch = {};
@@ -1452,28 +1330,53 @@ export class GeographyService {
         ),
       () => this.resolveWholeSubdivision(spelling, search),
     ];
+    const searched = [...missed, ...types];
     for (const [at, stage] of stages.entries()) {
       const match = await stage();
       if (!match) continue;
-      return match.midWord
-        ? this.outlastMidWord(match, stages.slice(at + 1), types, lookup, layerSearch, unmarked)
-        : this.answer(match, types, lookup);
+      if (!match.midWord) return this.answer(match, searched, lookup);
+      return this.outlastMidWord(match, {
+        later: stages.slice(at + 1),
+        layerSearch,
+        lookup,
+        spelling,
+        types: searched,
+        ...(unmarked && { unmarked }),
+      });
     }
     if (layerSearch.unavailable) throw layerSearch.unavailable;
-    const noMatch = this.noMatch(
-      lookup.name,
-      spelling,
-      split,
-      types,
-      lookup.requestedType === undefined,
-      lookup.countyFips,
-    );
+    if (this.readsAsPlaceNext(types, lookup)) {
+      return this.resolveByName(spelling, ['place'], lookup, unmarked, searched);
+    }
+    const noMatch = this.noMatch(spelling, searched, lookup);
     if (unmarked) {
       return unmarked(() => {
         throw noMatch;
       });
     }
     throw noMatch;
+  }
+
+  /**
+   * Whether a name no county matched is looked up as a place next: an auto-detected name holding
+   * "County" or "Parish", which a merged city-county government's own name does ("Macon-Bibb County,
+   * GA", "Augusta-Richmond County consolidated government (balance)"), as do a few places' ("Parish,
+   * NY", "County Line, AL"). An ordinary county name ends its lookup at the county level, so only a
+   * miss there costs the further requests, and a name that shows a level with no name lookup ("Pima
+   * County School District") is no place either.
+   */
+  private readsAsPlaceNext(
+    types: GeographyType[],
+    { countyFips, requestedType, split }: NameLookup,
+  ): boolean {
+    return (
+      requestedType === undefined &&
+      !countyFips &&
+      types.length === 1 &&
+      types[0] === 'county' &&
+      COUNTY_WORD.test(split.placeName) &&
+      !unnamedLevelShown(split.placeName)
+    );
   }
 
   /**
@@ -1519,7 +1422,9 @@ export class GeographyService {
    * Answer a name whose rows all hold it only inside a word from the stages after the one that found
    * them, when one finds a row the name starts a word of — "W Hartford, CT" sits inside "New
    * Hartford Center CDP" as typed, and spelled out is West Hartford town. Only when none does are
-   * those rows the answer: "Kalb, IL" is DeKalb city.
+   * those rows the answer, and only when the name reads as one of theirs: "Kalb, IL" is DeKalb city
+   * and "Lennan County" McLennan County, while initials that sit in a longer word ("NYC" in Onycha
+   * town, "OKC, OK" in Bokchito town) are a `no_match` that lists them.
    *
    * Their answer is settled first, with any request it takes (an economic place's county test, the
    * namesake check) made before the later stages spend any of the upstream budget. A later stage's
@@ -1530,11 +1435,21 @@ export class GeographyService {
    */
   private async outlastMidWord(
     midWord: LevelMatch,
-    later: MatchStage[],
-    types: GeographyType[],
-    lookup: NameLookup,
-    layerSearch: LayerSearch,
-    unmarked?: UnmarkedReading,
+    {
+      later,
+      layerSearch,
+      lookup,
+      spelling,
+      types,
+      unmarked,
+    }: {
+      later: MatchStage[];
+      layerSearch: LayerSearch;
+      lookup: NameLookup;
+      spelling: string;
+      types: GeographyType[];
+      unmarked?: UnmarkedReading;
+    },
   ): Promise<ResolvedGeography> {
     const { ctx } = lookup;
     const settled = await this.answer(midWord, types, lookup).then(
@@ -1555,7 +1470,8 @@ export class GeographyService {
     } catch (err) {
       if (ctx.signal.aborted || !upstreamUnavailable(err)) throw err;
       const fallback = () => {
-        const result = settled();
+        // An unfinished search says more about the match than how much of its name was typed.
+        const { partialName: _, ...result } = settled();
         result.respellingUnavailable = respellingFailure(err);
         ctx.log.warning('A respelling failed, leaving a match only inside a word', {
           name: lookup.name,
@@ -1565,7 +1481,12 @@ export class GeographyService {
       };
       return unmarked ? unmarked(fallback) : fallback();
     }
-    return unmarked ? unmarked(settled) : settled();
+    const outcome = midWord.lettersOnly
+      ? (): never => {
+          throw this.noMatch(spelling, types, lookup, midWord);
+        }
+      : settled;
+    return unmarked ? unmarked(outcome) : outcome();
   }
 
   /**
@@ -1580,15 +1501,8 @@ export class GeographyService {
    * linear in the name's length.
    */
   private lookupSpelling(name: string): string {
-    const plain = name
-      .replace(INVISIBLE, '')
-      .replace(DOUBLE_QUOTES, '')
-      .replace(APOSTROPHES, "'")
-      .replace(SPACING, ' ')
-      .replace(DASH, '-')
-      .trim();
     const countryless = withoutTrailingPunctuation(
-      withoutCountry(withoutTrailingPunctuation(plain)),
+      withoutCountry(withoutTrailingPunctuation(plainMarks(name))),
     );
     return undotted(withoutTrailingPunctuation(this.withoutZipCode(countryless)));
   }
@@ -1665,7 +1579,7 @@ export class GeographyService {
         (await this.resolvePrimary(spelling, requestedType, search)) ??
         (await this.resolveWholeSubdivision(spelling, search));
       if (!match && layerSearch.unavailable) throw layerSearch.unavailable;
-      return match;
+      return match?.lettersOnly ? null : match;
     };
 
     if (countyFips) {
@@ -1715,11 +1629,34 @@ export class GeographyService {
     lookup: NameLookup,
   ): Promise<ResolvedGeography> {
     const result = await this.settle(match, lookup.ctx);
+    if (match.partOfName) result.partialName = lookup.split.placeName;
     if (this.checksNamesakes(match, result, types, lookup)) {
       const namesakes = await this.namesakeSubdivisions(match.term, lookup);
       if (namesakes) result.namesakes = namesakes;
     }
+    const [place, ...others] = this.sameNamePlaces(match, lookup);
+    if (place) result.sameNamePlaces = [place, ...others];
     return result;
+  }
+
+  /**
+   * The places a county answer shares its name with, out of the rows the place level already
+   * returned for it ({@link LevelMatch.placeRows}): "Evans, GA" is Evans County, and Evans CDP goes
+   * by the name too. A row's names ({@link placeAliases}) are read the way the lookup matched it.
+   */
+  private sameNamePlaces(
+    { placeRows = [], term }: LevelMatch,
+    { split }: NameLookup,
+  ): SameNamePlace[] {
+    const read = term.wildcarded ? foldAlike : fold;
+    const asked = read(term.exactTerm);
+    return placeRows.flatMap(({ attributes }) => {
+      if (!placeAliases(attributes).some((alias) => read(alias) === asked)) return [];
+      const placeFips = this.levelCode(attributes, 'PLACE', 5);
+      const stateFips = this.levelCode(attributes, 'STATE', 2);
+      if (!placeFips || !stateFips) return [];
+      return [{ name: attributes.NAME, placeFips, ...(!split.state && { stateFips }) }];
+    });
   }
 
   /**
@@ -1786,10 +1723,14 @@ export class GeographyService {
     levels: Array<() => Promise<LevelMatch | null>>,
   ): Promise<LevelMatch | undefined> {
     let fallback: LevelMatch | undefined;
+    let placeRows: LayerFeature[] | undefined;
     for (const level of levels) {
       const match = await level();
       if (!match) continue;
-      if (match.exact && !match.cdpOnly) return match;
+      if (match.geographyType === 'place') placeRows = match.held;
+      if (match.exact && !match.cdpOnly) {
+        return placeRows && match.geographyType === 'county' ? { ...match, placeRows } : match;
+      }
       if (!fallback || (fallback.midWord && !match.midWord) || (match.exact && !fallback.exact)) {
         fallback = match;
       }
@@ -2143,21 +2084,49 @@ export class GeographyService {
     if (features.length === 0) return null;
 
     const preferred = this.preferExactMatches(features, term, geographyType);
-    // A row named exactly the term starts with it. Any other row is read the way its request
-    // matched it — folded for a wildcard term, uppercased against each LIKE body otherwise.
-    const startsWord = (f: LayerFeature) => {
-      const rowName = String(f.attributes.NAME ?? '');
-      if (folded !== undefined) return startsWordOf(folded, foldAlike(rowName));
-      const upper = rowName.toUpperCase();
-      return likePatterns?.some((pattern) => startsWordOf(pattern, upper)) ?? true;
-    };
-    const wordStart = preferred.exact ? preferred.features : preferred.features.filter(startsWord);
+    // A row named exactly the term starts with it, and holds it whole. Any other row is read the way
+    // its request matched it — folded for a wildcard term, uppercased against each LIKE body
+    // otherwise — and a lookup by code has no term to read in its rows.
+    const read = folded === undefined ? (value: string) => value.toUpperCase() : foldAlike;
+    const terms = folded === undefined ? likePatterns : [folded];
+    const anyTerm = (test: (searched: string) => boolean) => terms?.some(test) ?? true;
+    const nameOf = (row: LayerFeature) => String(row.attributes.NAME ?? '');
+
+    const wordStart = preferred.exact
+      ? preferred.features
+      : preferred.features.filter((row) => anyTerm((t) => startsWordOf(t, read(nameOf(row)))));
     const midWord = wordStart.length === 0;
     const rows = midWord ? preferred.features : wordStart;
+    // A name made from a code ("Census Tract 71.01") leaves out no word that tells it apart.
+    const partOfName =
+      !preferred.exact &&
+      !rows.some((row) =>
+        anyTerm(
+          (t) =>
+            holdsWholeWords(t, read(nameOf(row))) &&
+            (spec.namedByCode !== undefined || !leavesOutLeadingWord(t, read(nameOf(row)))),
+        ),
+      );
+    const lettersOnly =
+      midWord &&
+      !rows.some((row) => {
+        const rowName = read(nameOf(row));
+        // TIGERweb matched a row it sent without its name, so how the name was typed is unknown.
+        if (!rowName) return true;
+        const prefixApart = read(withPrefixApart(nameOf(row)));
+        const ownName = read(
+          String(row.attributes.BASENAME ?? '').replace(BASENAME_STATE_LIST, ''),
+        );
+        const ownLength = rowName.startsWith(ownName) ? ownName.length : rowName.length;
+        return anyTerm((t) => startsWordOf(t, prefixApart) || readsCutShort(t, rowName, ownLength));
+      });
     return {
       exact: preferred.exact,
       features: rows,
+      held: features,
       midWord,
+      ...(lettersOnly && { lettersOnly }),
+      ...(partOfName && { partOfName }),
       cdpOnly: preferred.exact && rows.every((f) => f.layer === spec.cdpLayer),
       geographyType,
       name,
@@ -2549,13 +2518,14 @@ export class GeographyService {
   }
 
   /**
-   * Build the `ambiguous_name` error, giving each candidate enough to act on without a
-   * re-query: its own code, plus the state that separates same-named places — and for a tract or
-   * county subdivision, whose names repeat within a state, the county.
+   * The rows an error offers a caller, each with enough to act on without a re-query: its own code,
+   * plus the state that separates same-named places — and for a tract or county subdivision, whose
+   * names repeat within a state, the county. `listed` is the same rows as a hint names them, and
+   * `literals` the codes in it.
    */
-  private ambiguousName(name: string, geographyType: GeographyType, matches: TigerwebFeature[]) {
+  private listCandidates(geographyType: GeographyType, matches: TigerwebFeature[]) {
     const spec = TIGERWEB_LAYERS[geographyType];
-    const countySeparated = geographyType === 'tract' || geographyType === COUNTY_SUBDIVISION;
+    const countySeparated = COUNTY_SEPARATED.has(geographyType);
 
     const candidates = matches.slice(0, MAX_CANDIDATES).map((f) => {
       const stateFips = this.levelCode(f.attributes, 'STATE', 2);
@@ -2577,7 +2547,7 @@ export class GeographyService {
       };
     });
 
-    const candidateList = candidates
+    const names = candidates
       .map((c) => {
         const state = c.stateAbbr ? `, ${c.stateAbbr}` : '';
         const county = countySeparated && c.countyFips ? ` (county ${c.countyFips})` : '';
@@ -2585,7 +2555,19 @@ export class GeographyService {
       })
       .join(', ');
     const remaining = matches.length - candidates.length;
-    const more = remaining > 0 ? `, and ${remaining} more` : '';
+    return {
+      candidates,
+      listed: remaining > 0 ? `${names}, and ${remaining} more` : names,
+      literals: countySeparated
+        ? candidates.flatMap((c) => (c.countyFips ? [c.countyFips] : []))
+        : [],
+    };
+  }
+
+  /** Build the `ambiguous_name` error over the rows a name matched ({@link listCandidates}). */
+  private ambiguousName(name: string, geographyType: GeographyType, matches: TigerwebFeature[]) {
+    const { candidates, listed, literals } = this.listCandidates(geographyType, matches);
+    const countySeparated = COUNTY_SEPARATED.has(geographyType);
 
     // A tract or same-named subdivision is not re-queryable by name alone — the candidates carry
     // the same name and state, so the county FIPS is the input that separates them. Two
@@ -2604,13 +2586,9 @@ export class GeographyService {
       {
         reason: 'ambiguous_name',
         candidates,
-        recovery: { hint: `Re-query with one of: ${candidateList}${more}${next}.` },
+        recovery: { hint: `Re-query with one of: ${listed}${next}.` },
       },
-      {
-        literals: countySeparated
-          ? candidates.flatMap((c) => (c.countyFips ? [c.countyFips] : []))
-          : [],
-      },
+      { literals },
     );
   }
 
@@ -2618,49 +2596,59 @@ export class GeographyService {
    * Build the `no_match` error for a name no layer in the chain matched. The message states the
    * miss from the split name — the place and state apart, never a second state appended to a name
    * that already carries one — and the hint states only what to try next. `spelling` is the name
-   * as the lookups read it ({@link GeographyService.lookupSpelling}); `autoDetected` is true when
-   * the chain was, whose miss can be a level with no name lookup here ({@link unnamedLevelHint}).
+   * as the lookups read it ({@link GeographyService.lookupSpelling}). An auto-detected chain's miss
+   * can be a level with no name lookup here ({@link unnamedLevelHint}).
+   *
+   * `lettersIn` is the match whose rows hold the name only as letters inside a longer word. They are
+   * listed as `ambiguous_name` lists its candidates, after the one step that finds the geography
+   * meant: its full name, since the same letters with a state are the same miss.
    */
   private noMatch(
-    name: string,
     spelling: string,
-    split: SplitName,
     types: GeographyType[],
-    autoDetected: boolean,
-    countyFips?: string,
+    lookup: NameLookup,
+    lettersIn?: LevelMatch,
   ) {
-    const { message, hint, literals } = this.describeNoMatch(
+    const { countyFips, name } = lookup;
+    const { message, hint, literals } = this.describeNoMatch(spelling, types, lookup);
+    const data = {
+      reason: 'no_match',
       name,
-      spelling,
-      split,
-      types,
-      autoDetected,
-      countyFips,
-    );
+      attemptedTypes: types,
+      ...(countyFips && { countyFips }),
+    };
+    if (!lettersIn) {
+      return notFound(message, { ...data, recovery: { hint } }, literals && { literals });
+    }
+    const held = this.listCandidates(lettersIn.geographyType, lettersIn.features);
     return notFound(
-      message,
+      `${message.replace(/\.$/, '')}: these letters appear only inside longer words.`,
       {
-        reason: 'no_match',
-        name,
-        attemptedTypes: types,
-        ...(countyFips && { countyFips }),
-        recovery: { hint },
+        ...data,
+        candidates: held.candidates,
+        recovery: {
+          hint: `Spell the name out in full first. Names that contain these letters: ${held.listed}. ${hint}`,
+        },
       },
-      literals && { literals },
+      { literals: [...held.literals, ...(literals ?? [])] },
     );
   }
 
   private describeNoMatch(
-    name: string,
     spelling: string,
-    split: SplitName,
     types: GeographyType[],
-    autoDetected: boolean,
-    countyFips: string | undefined,
+    { countyFips, name, requestedType, split }: NameLookup,
   ): { message: string; hint: string; literals?: string[] } {
     const { placeName, unrecognizedSuffix } = split;
     const stateLabel = split.state?.label;
     const attempted = LEVEL_LIST.format(types);
+    const region = CENSUS_REGION.exec(spelling)?.[1]?.toLowerCase() ?? '';
+    const regionFips = REGION_FIPS.get(region);
+    if (regionFips)
+      return {
+        message: `No ${attempted} matched "${name}".`,
+        hint: `Census regions have no name lookup. Query this one at geography_level "region" with geography_fips "${regionFips}". census_list_geographies shows whether a dataset publishes regions.`,
+      };
     // The levels a caller could switch to — the ones just tried are the miss, not an option.
     const otherLevels = GEOGRAPHY_TYPES.filter((type) => !types.includes(type)).join(', ');
     const statisticalArea = types.every((type) => TIGERWEB_LAYERS[type].stateInName);
@@ -2782,7 +2770,7 @@ export class GeographyService {
     const steps = `${lead},${dropScope} set geography_type to search a different level (${otherLevels}), or pass a full street address.`;
     // A level the caller set is the level they meant; only a detected chain can have missed a
     // level it never searches.
-    if (!autoDetected) return { message, hint: steps };
+    if (requestedType) return { message, hint: steps };
     return {
       message,
       ...unnamedLevelHint(spelling, split.state?.fips, types[0] === 'place', steps),
@@ -3113,7 +3101,9 @@ export class GeographyService {
    * first and a county second, so "Seattle, WA" reaches the place layer while a name that
    * exists only as a county-equivalent still resolves. Keywords match whole words only —
    * "Marlborough" and "Parishville" are places — and "borough" tries the county layer before
-   * the place layer, since it names an Alaska county-equivalent and a PA/NJ place alike.
+   * the place layer, since it names an Alaska county-equivalent and a PA/NJ place alike. A name with
+   * "County" or "Parish" asks the county layer alone, and the place layer only after a miss there
+   * ({@link GeographyService.readsAsPlaceNext}).
    * A spelled-out state name must match
    * the whole input — a substring test would read "West Virginia University" as a state.
    *
@@ -3134,7 +3124,7 @@ export class GeographyService {
 
     if (ZIP_CODE.test(trimmed)) return [ZCTA];
     if (statePostalCode(trimmed)) return ['state'];
-    if (/\b(?:county|parish)\b/.test(lower)) return ['county'];
+    if (COUNTY_WORD.test(trimmed)) return ['county'];
     if (/\bborough\b/.test(lower)) return ['county', 'place'];
     if (/\btract\b/.test(lower)) return ['tract'];
     return GOVERNMENT_SUBDIVISION_STATES.has(state?.abbr ?? '')

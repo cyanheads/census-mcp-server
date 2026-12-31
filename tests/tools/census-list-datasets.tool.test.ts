@@ -34,6 +34,8 @@ describe('censusListDatasets', () => {
     ['cbp', 2023, 'NAICS2017'],
     ['ecnbasic', 2022, 'NAICS2022'],
     ['nonemp', 2024, 'NAICS2022'],
+    ['abscs', 2024, 'NAICS2022'],
+    ['absnesd', 2024, 'NAICS2022'],
     ['timeseries/bds', 2023, 'NAICS'],
   ])(
     'catalogs %s with its latest year and required industry predicate',
@@ -52,7 +54,7 @@ describe('censusListDatasets', () => {
    * #101: the business datasets publish manufacturing, retail trade, and transportation and
    * warehousing only as ranges, so a two-digit code inside one returns no row.
    */
-  it.each(['cbp', 'ecnbasic', 'nonemp', 'timeseries/bds'])(
+  it.each(['cbp', 'ecnbasic', 'nonemp', 'abscs', 'absnesd', 'timeseries/bds'])(
     'tells a caller %s publishes three NAICS sectors only as ranges',
     async (id) => {
       const ctx = createMockContext();
@@ -74,6 +76,8 @@ describe('censusListDatasets', () => {
     ['cbp', ['congressional district', 'zip code']],
     ['ecnbasic', ['region', 'metropolitan division']],
     ['nonemp', []],
+    ['abscs', ['congressional district', 'metropolitan division']],
+    ['absnesd', ['metropolitan division']],
   ] as const)(
     'tells a caller which %s geography levels census_resolve_geography cannot reach',
     async (id, unreachable) => {
@@ -108,6 +112,28 @@ describe('censusListDatasets', () => {
     expect(description).toContain('geography_level: "state"');
     expect(description).toContain('record.NAICS2002');
     expect(description).toContain('{"NAICS2002": "00"}');
+  });
+
+  it('says what the owner datasets hold, where counties are published, and what _S is (#211)', async () => {
+    const employers = await descriptionOf('abscs');
+    const all = await descriptionOf('absnesd');
+    expect(employers).toContain('County is in 2017 and 2022–2024');
+    expect(all).toContain('County starts in 2021');
+    for (const description of [employers, all]) {
+      expect(description).toContain('{"SEX": "002"}');
+      expect(description).toContain(
+        'Covers the 50 states and DC, not Puerto Rico or any other territory.',
+      );
+      expect(description).toContain('relative standard error in percent, not a margin of error');
+    }
+    const result = await censusListDatasets.handler(
+      censusListDatasets.input.parse({ filter: 'women-owned business' }),
+      createMockContext(),
+    );
+    expect(result.datasets.map((d) => [d.dataset_id, d.available_years])).toEqual([
+      ['abscs', [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]],
+      ['absnesd', [2018, 2019, 2020, 2021, 2022, 2023, 2024]],
+    ]);
   });
 
   it('names economic place among the ecnbasic levels a name resolves to', async () => {
@@ -310,6 +336,7 @@ describe('censusListDatasets', () => {
           'pep/charv',
           'pep/subcounty',
           'pep/components',
+          'eits/marts',
           'timeseries/poverty/saipe',
           'timeseries/poverty/saipe/schdist',
           'timeseries/healthins/sahie',
@@ -327,6 +354,35 @@ describe('censusListDatasets', () => {
           'acs/acs1/cprofile',
           'acs/acs1/spp',
           'dec/dp',
+          'dec/dpgu',
+          'dec/dpvi',
+          'dec/dpas',
+          'dec/dpmp',
+        ],
+      ],
+      // the area as a caller names it, and the whole program (#210)
+      ['Guam', ['dec/dpgu', 'dec/dhcgu']],
+      ['Virgin Islands', ['dec/dpvi', 'dec/dhcvi']],
+      ['American Samoa', ['dec/dpas', 'dec/dhcas']],
+      ['Northern Mariana Islands', ['dec/dpmp', 'dec/dhcmp']],
+      ['St. Croix', ['dec/dpvi', 'dec/dhcvi']],
+      ['Saipan', ['dec/dpmp', 'dec/dhcmp']],
+      // the program behind the workforce indicators, and what callers call its measures (#212)
+      ['LEHD', ['timeseries/qwi/sa']],
+      ['hiring', ['timeseries/qwi/sa']],
+      ['job turnover', ['timeseries/qwi/sa']],
+      ['startups', ['eits/bfs']],
+      [
+        'Island Areas',
+        [
+          'dec/dpgu',
+          'dec/dhcgu',
+          'dec/dpvi',
+          'dec/dhcvi',
+          'dec/dpas',
+          'dec/dhcas',
+          'dec/dpmp',
+          'dec/dhcmp',
         ],
       ],
       // every word, in any order, across name and description
@@ -340,9 +396,9 @@ describe('censusListDatasets', () => {
 
     it.each([
       // a prefix and a code still match as typed
-      ['estimat', 15],
+      ['estimat', 16],
       ['acs1', 5],
-      ['dec/', 9],
+      ['dec/', 17],
     ])('"%s" still matches as typed (%i datasets)', async (filter, count) => {
       expect(await idsOnBothSurfaces(filter)).toHaveLength(count);
     });
@@ -429,6 +485,28 @@ describe('censusListDatasets', () => {
     const text = (censusListDatasets.format!(result)[0] as { text: string }).text;
     expect(text).toContain('**ID:** `dec/ddhcb`');
     expect(text).toContain(entry?.description as string);
+  });
+
+  it('sends a caller to the Island Areas file itself for codes, on both surfaces (#210)', async () => {
+    const result = await runToolContract(censusListDatasets, { filter: 'Island Areas' });
+    const { datasets } = result.structuredContent as {
+      datasets: { dataset_id: string; description: string; available_years: number[] }[];
+    };
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+    expect(datasets).toHaveLength(8);
+    for (const { dataset_id: id, description, available_years: years } of datasets) {
+      expect(years).toEqual([2020]);
+      expect(description).toContain('Look codes up in this dataset');
+      if (id.startsWith('dec/dhc'))
+        expect(description).toContain('Population is not published at the block');
+      expect(text).toContain(description);
+    }
+  });
+
+  it('says bps carries Puerto Rico as one row for the island, not Adjuntas (#199)', async () => {
+    const description = await descriptionOf('bps');
+    expect(description).toContain('row covers all of Puerto Rico');
+    expect(description).toContain('county code 001 there is not Adjuntas');
   });
 
   it('says on dec/ddhca that the sex-by-age tables split the groups (#68)', async () => {

@@ -632,9 +632,9 @@ describe('ACS missing-geography coverage on both client surfaces', () => {
 
 describe('a territory the vintage does not publish, on both client surfaces (#118)', () => {
   const ISLAND_AREA_WHERE =
-    'of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.';
+    'of the datasets here, only dec/dpgu (2020 population and housing profile), dec/dhcgu (2020 population and housing tables), cbp, and geoinfo 2020 and 2022 (land and water area) publish values for it.';
   const PUERTO_RICO_WHERE =
-    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components 2025, bps 2012-2013, 2017, 2020, 2026 (building permits), ecnbasic, nonemp, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, timeseries/healthins/sahie, and timeseries/bds publishes values for it.';
+    'every dataset here but acs/acs1/spp, pep/subcounty, pep/components 2025, bps 2012-2013, 2017, 2020, 2026 (building permits), eits/resconst, eits/ressales, eits/marts, eits/hv, ecnbasic, nonemp, abscs, absnesd, timeseries/poverty/saipe, timeseries/poverty/saipe/schdist 1999, timeseries/healthins/sahie, timeseries/bds, and timeseries/qwi/sa 1990-2009 publishes values for it.';
   const guamGap = (dataset: string, year: number) =>
     `${dataset} (${year}) publishes no values for Guam (state 66): ${ISLAND_AREA_WHERE}`;
   const WIDTH = 'The Census API matches each code literally';
@@ -909,6 +909,63 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
       );
     });
 
+    it('names a GEOID in an unpublished state by the reason alone, not a call that finds nothing', async () => {
+      serveMetadata('acs/acs5', 2024, { B01003_001E: measure });
+      serveData('acs/acs5', 2024, answer(STATES, { '53033': ['King County', '2287171'] }));
+      const query = (geography_fips: string) =>
+        runToolContract(censusQueryData, {
+          variables: ['B01003_001E'],
+          geography_level: 'county',
+          parent_fips: '53',
+          geography_fips,
+        });
+
+      expect(noticeOf(await query('033,66010'))).toContain(
+        `No row came back for 1 of the 2 geography_fips codes: 66010. ${guamGap('acs/acs5', 2024)}`,
+      );
+      expect(noticeOf(await query('033,66010'))).not.toContain('parent_fips "66"');
+      // One in a published state keeps the call that reaches it, in a list and in an empty result.
+      expect(noticeOf(await query('033,06037,66010'))).toContain(
+        'query it as geography_fips "037" with parent_fips "06".',
+      );
+      const empty = await query('06037,66010');
+      const hint = (errorOf(empty).data.recovery as { hint: string }).hint;
+      expect(hint).toContain(guamGap('acs/acs5', 2024));
+      expect(hint).toContain('parent_fips "06"');
+      expect(hint).not.toContain('parent_fips "66"');
+    });
+
+    it('points a tract query for 66 on geoinfo 2022 at the levels and year that carry it (#199)', async () => {
+      serveMetadata('geoinfo', 2022, { AREALAND_SQMI: measure });
+      serveData('geoinfo', 2022, () => new Response(null, { status: 204 }));
+      const hint =
+        'geoinfo (2022) publishes state and county rows but no tract rows for Guam (state 66): use geography_level "state" or "county", or year 2020 for tract rows.';
+      const common = {
+        variables: ['AREALAND_SQMI'],
+        dataset: 'geoinfo',
+        year: 2022,
+        geography_level: 'tract',
+      };
+
+      expectNoData(
+        await runToolContract(censusQueryData, {
+          ...common,
+          geography_fips: '*',
+          parent_fips: '66',
+          county_fips: '*',
+        }),
+        hint,
+      );
+      expectNoData(
+        await runToolContract(censusCompareGeographies, {
+          ...common,
+          within: 'GU',
+          within_county: '*',
+        }),
+        hint,
+      );
+    });
+
     it.each([
       ['cbp', 2023, 'ESTAB', '60,66,69,72,78', 5],
       ['geoinfo', 2022, 'AREALAND_SQMI', '66', 1],
@@ -943,6 +1000,62 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
         expect(textOf(result)).not.toContain('publishes no values');
       },
     );
+  });
+
+  describe('Guam as county 010 on a vintage that lists its municipalities', () => {
+    /** cbp 2023 county rows, trimmed: no row is coded 66010. */
+    const COUNTIES: Record<string, [string, string]> = {
+      '53033': ['King County, Washington', '71226'],
+      '66020': ['Agana Heights Municipality, Guam', '20'],
+      '66070': ['Dededo Municipality, Guam', '459'],
+    };
+    const LEAD =
+      'cbp (2023) publishes Guam by municipality (county codes 020–190), not as the single county 010.';
+    const LISTED = `${LEAD} geography_fips "*" at the county level with parent_fips "66" lists them, and geography_level "state" returns Guam as a whole.`;
+    const cbp = { variables: ['ESTAB'], dataset: 'cbp', year: 2023, geography_level: 'county' };
+    beforeEach(() => {
+      serveMetadata('cbp', 2023, { ESTAB: measure });
+      serveData('cbp', 2023, answer({ '66': ['Guam', '3200'] }, COUNTIES));
+    });
+
+    it.each([
+      ['the GEOID', { geography_fips: '66010' }],
+      ['the code under its parent', { geography_fips: '010', parent_fips: 'GU' }],
+    ])('census_query_data says so for %s', async (_, scope) => {
+      const error = errorOf(await runToolContract(censusQueryData, { ...cbp, ...scope }));
+      expect(error.data.reason).toBe('no_data');
+      expect((error.data.recovery as { hint: string }).hint).toContain(LISTED);
+    });
+
+    it('census_query_data says so in the notice of a list that found other counties', async () => {
+      const result = await runToolContract(censusQueryData, {
+        ...cbp,
+        geography_fips: '010,070',
+        parent_fips: '66',
+      });
+      expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['66070']);
+      expect(noticeOf(result)).toContain(`1 of the 2 geography_fips codes: 010. ${LISTED}`);
+    });
+
+    it('census_compare_geographies says so for an unmatched entry and an empty subset', async () => {
+      const compared = `${LEAD} Omitting geographies at the county level with within "66" lists them, and geography_level "state" returns Guam as a whole.`;
+      const partial = await runToolContract(censusCompareGeographies, {
+        ...cbp,
+        geographies: ['66010', '53033'],
+      });
+      expect(noticeOf(partial)).toContain(compared);
+      const none = errorOf(
+        await runToolContract(censusCompareGeographies, { ...cbp, geographies: ['66010'] }),
+      );
+      expect((none.data.recovery as { hint: string }).hint).toContain(compared);
+    });
+
+    it('leaves a municipality, and the municipalities a "*" lists, without the text', async () => {
+      for (const scope of [{ geography_fips: '66070' }, { geography_fips: '*', parent_fips: '66' }])
+        expect(textOf(await runToolContract(censusQueryData, { ...cbp, ...scope }))).not.toContain(
+          'single county',
+        );
+    });
   });
 
   describe('census_compare_geographies', () => {
@@ -1006,7 +1119,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
       expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['53']);
       const notice = noticeOf(result);
       expect(notice).toContain(
-        `No state matched 1 of the requested geographies: 66. ${guamGap('acs/acs5', 2024)}`,
+        `No state matched 1 of the requested geographies: "66". ${guamGap('acs/acs5', 2024)}`,
       );
       expect(notice).not.toContain('Entries must be');
     });
@@ -1032,7 +1145,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
 
       const notice = noticeOf(result);
       expect(notice).toContain(
-        `No county matched 1 of the requested geographies: 66010. ${guamGap('acs/acs1', 2025)}`,
+        `No county matched 1 of the requested geographies: "66010". ${guamGap('acs/acs1', 2025)}`,
       );
       expect(notice).not.toContain('Entries must be');
       expect(notice).not.toContain('65,000');
@@ -1050,7 +1163,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
 
       expectNoData(result, guamGap('acs/acs5', 2024));
       expect(errorOf(result).message).toBe(
-        'None of the 1 requested geographies matched a state in acs/acs5 (2024): 66.',
+        'None of the 1 requested geographies matched a state in acs/acs5 (2024): "66".',
       );
     });
 
@@ -1087,7 +1200,7 @@ describe('a territory the vintage does not publish, on both client surfaces (#11
       });
 
       expect(noticeOf(result)).toContain(
-        'No state matched 1 of the requested geographies: 99. Entries must be a full GEOID (level plus parents, e.g. "53033"), a bare level code when within scopes the comparison to one state, or a full geography_name.',
+        'No state matched 1 of the requested geographies: "99". Entries must be a full GEOID (level plus parents, e.g. "53033"), a bare level code when within scopes the comparison to one state, or a full geography_name.',
       );
     });
   });
@@ -2848,6 +2961,262 @@ describe('predicate values: blank is omitted, "*" is a labelled breakdown', () =
     );
     const paragraphs = readParagraphs(textOf(result));
     expect(paragraphs.find((p) => p.startsWith('Recovery: '))).toBe(`Recovery: ${hint}`);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #209 — NAICS for whichever industry column a vintage publishes
+// ---------------------------------------------------------------------------------------------
+
+describe('NAICS reads as the industry column of each vintage (#209)', () => {
+  /** Orleans Parish food services establishments, as each cbp vintage answers 722. */
+  const FOOD_SERVICES: Record<number, string> = { 2015: '1273', 2019: '1406', 2023: '1504' };
+  const columnOf = (year: number) => (year < 2017 ? 'NAICS2012' : 'NAICS2017');
+  const LABELS: Record<string, string> = {
+    '00': 'Total for all sectors',
+    '722': 'Food services and drinking places',
+  };
+  const scope = { dataset: 'cbp', geography_level: 'county' };
+  const query = { ...scope, variables: ['ESTAB'], geography_fips: '22071' };
+  const pinned = { LFO: '001', EMPSZES: '001' };
+
+  beforeEach(() => {
+    for (const year of [2015, 2019, 2023]) {
+      const column = columnOf(year);
+      const dimension = (label: string, code: string) => ({
+        label,
+        required: 'default displayed',
+        predicateType: 'string',
+        attributes: `${code}_LABEL`,
+      });
+      serveMetadata('cbp', year, {
+        ESTAB: { label: 'Number of establishments', predicateType: 'int' },
+        EMP: { label: 'Number of employees', predicateType: 'int' },
+        [column]: dimension(`${column.slice(-4)} NAICS code`, column),
+        LFO: dimension('Legal form of organization code', 'LFO'),
+        EMPSZES: dimension('Employment size of establishments code', 'EMPSZES'),
+      });
+      serveData('cbp', year, (url) => {
+        const header = getList(url);
+        const unknown = [...header, ...url.searchParams.keys()].find(
+          (code) => /^NAICS(?!\d{4}_LABEL$)/.test(code) && code !== column,
+        );
+        if (unknown) {
+          return new Response(`error: unknown variable '${unknown}'`, { status: 400 });
+        }
+        const sent = url.searchParams.getAll(column);
+        const every = sent.includes('*') || (sent.length === 0 && header.includes(column));
+        const codes = every ? ['00', '722'] : sent.filter((code) => code in LABELS);
+        if (codes.length === 0) return new Response(null, { status: 204 });
+        const echoed = [column, 'LFO', 'EMPSZES'].filter((key) => url.searchParams.has(key));
+        return [
+          [...header, ...echoed, 'state', 'county'],
+          ...codes.map((code) => {
+            const cells: Record<string, string> = {
+              NAME: 'Orleans Parish, Louisiana',
+              ESTAB: code === '722' ? (FOOD_SERVICES[year] as string) : '9117',
+              EMP: code === '722' ? '30000' : '180000',
+              [column]: code,
+              [`${column}_LABEL`]: LABELS[code] as string,
+              LFO: '001',
+              EMPSZES: '001',
+              LFO_LABEL: 'All establishments',
+              EMPSZES_LABEL: 'All establishments',
+            };
+            return [...[...header, ...echoed].map((key) => cells[key]), '22', '071'];
+          }),
+        ];
+      });
+    }
+  });
+
+  const TWO_COLUMNS =
+    'NAICS was read as NAICS2012 (2015) and NAICS2017 (2019, 2023). A code can cover different industries in different revisions.';
+  const estimates = (result: { structuredContent?: unknown }) =>
+    structured(result).rows.map((row) => row.variables.ESTAB?.estimate);
+
+  it.each(['NAICS', 'naics'])('answers %s across a revision in one call', async (key) => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      years: [2015, 2019, 2023],
+      predicates: { [key]: '722', ...pinned },
+    });
+
+    expect(estimates(result)).toEqual([1273, 1406, 1504]);
+    expect(dataCalls('cbp', 2015)[0]?.searchParams.get('NAICS2012')).toBe('722');
+    expect(dataCalls('cbp', 2023)[0]?.searchParams.get('NAICS2017')).toBe('722');
+    expect(calls.every((url) => !url.searchParams.has('NAICS'))).toBe(true);
+    // The dictionary and geography each vintage reads anyway, and one data request.
+    expect(calls).toHaveLength(9);
+    expect(structured(result).notice).toBe(TWO_COLUMNS);
+    expect(readNotice(result)).toBe(TWO_COLUMNS);
+  });
+
+  it('breaks down by industry for "*" and for variables, keeping the published names', async () => {
+    const byPredicate = await runToolContract(censusQueryData, {
+      ...query,
+      years: [2015, 2019],
+      sort_by: 'ESTAB',
+      sort_dir: 'asc',
+      predicates: { NAICS: '*', ...pinned },
+    });
+    const records = [
+      { NAICS2012: { code: '722', label: 'Food services and drinking places' } },
+      { NAICS2012: { code: '00', label: 'Total for all sectors' } },
+      { NAICS2017: { code: '722', label: 'Food services and drinking places' } },
+      { NAICS2017: { code: '00', label: 'Total for all sectors' } },
+    ];
+    expect(structured(byPredicate).rows.map((row) => row.record)).toEqual(records);
+    expect(estimates(byPredicate)).toEqual([1273, 9117, 1406, 9117]);
+
+    const byVariable = await runToolContract(censusQueryData, {
+      ...query,
+      variables: ['ESTAB', 'NAICS'],
+      years: [2015, 2019],
+      sort_by: 'ESTAB',
+      sort_dir: 'asc',
+      predicates: pinned,
+    });
+    expect(structured(byVariable).rows.map((row) => row.record)).toEqual(records);
+    expect(Object.keys(structured(byVariable).variable_labels)).toEqual([
+      'ESTAB',
+      'NAICS2012',
+      'NAICS2017',
+    ]);
+    expect(structured(byVariable).rows[0]?.variables.NAICS2012?.value).toBe('722');
+    expect(textOf(byVariable)).toContain(
+      'Orleans Parish, Louisiana — 2019 — NAICS2017 722 (Food services and drinking places)',
+    );
+  });
+
+  it('sorts by NAICS named as the only variable, which holds codes, so code order stays', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      variables: ['NAICS'],
+      year: 2015,
+      sort_by: 'NAICS',
+      predicates: pinned,
+    });
+    expect(structured(result).rows.map((row) => row.variables.NAICS2012?.value)).toEqual([
+      '00',
+      '722',
+    ]);
+    expect(structured(result).notice).toMatch(/^NAICS was read as NAICS2012 \(2015\)\. /);
+    expect(structured(result).notice).toContain('because NAICS2012 has no numeric estimates');
+  });
+
+  it('takes a list, with the sector range hint on the code that matched nothing', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      geography_level: 'counties',
+      year: 2023,
+      predicates: { NAICS: ['722', '31'], ...pinned },
+    });
+    expect(dataCalls('cbp', 2023)[0]?.searchParams.getAll('NAICS2017')).toEqual(['722', '31']);
+    const { notice } = structured(result);
+    expect(notice).toMatch(
+      /^NAICS was read as NAICS2017 \(2023\)\. geography_level "counties" was read as "county"\. /,
+    );
+    expect(notice).toContain('NAICS2017 "31" returns no row — send "31-33"');
+  });
+
+  it('works in census_compare_geographies, beside a denominator', async () => {
+    const result = await runToolContract(censusCompareGeographies, {
+      ...scope,
+      variables: ['EMP'],
+      denominator: 'ESTAB',
+      within: '22',
+      year: 2023,
+      predicates: { NAICS: '722', ...pinned },
+    });
+    expect(dataCalls('cbp', 2023)[0]?.searchParams.get('NAICS2017')).toBe('722');
+    expect(structured(result).rows).toMatchObject([
+      { variables: { EMP: { estimate: 30000 }, ESTAB: { estimate: 1504 } }, rank: 1 },
+    ]);
+    expect(structured(result).notice).toBe('NAICS was read as NAICS2017 (2023).');
+    expect(readNotice(result)).toBe('NAICS was read as NAICS2017 (2023).');
+  });
+
+  it('names the published column when a comparison breaks down by NAICS', async () => {
+    for (const input of [
+      { variables: ['ESTAB'], predicates: { NAICS: '*', ...pinned } },
+      { variables: ['ESTAB', 'NAICS'], sort_by: 'NAICS', predicates: pinned },
+    ]) {
+      const result = await runToolContract(censusCompareGeographies, {
+        ...scope,
+        within: '22',
+        year: 2015,
+        ...input,
+      });
+      const { data } = errorOf(result);
+      expect(data.reason).toBe('ambiguous_rows');
+      expect((data.recovery as { hint: string }).hint).toContain('NAICS2012');
+    }
+  });
+
+  it('keeps the sector range hint of a comparison that matched nothing', async () => {
+    const result = await runToolContract(censusCompareGeographies, {
+      ...scope,
+      variables: ['ESTAB'],
+      within: '22',
+      year: 2023,
+      predicates: { NAICS: '31', ...pinned },
+    });
+    expect((errorOf(result).data.recovery as { hint: string }).hint).toContain(
+      'never as "31" alone, so NAICS2017 "31" returns no row — send "31-33"',
+    );
+  });
+
+  it('refuses NAICS beside a revision column, naming each vintage’s own', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      years: [2015, 2019],
+      predicates: { NAICS: '722', NAICS2017: '722' },
+    });
+    const { message, data } = errorOf(result);
+    expect(message).toBe(
+      'NAICS, NAICS2017 are not variables in cbp (2015). NAICS is not a variable in cbp (2019).',
+    );
+    expect(data.reason).toBe('predicate_not_supported');
+    const step = (column: string) =>
+      `cbp names its industry column ${column}. Use that name, or NAICS, which reads as each year's own column when the call names no other NAICS column.`;
+    const hint = `For 2015: ${step('NAICS2012')} For 2019: ${step('NAICS2017')}`;
+    expect((data.recovery as { hint: string }).hint).toBe(hint);
+    expect(readParagraphs(textOf(result))).toContain(`Recovery: ${hint}`);
+  });
+
+  it('leaves NAICS unread beside a published column in variables', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      variables: ['ESTAB', 'NAICS2017'],
+      year: 2019,
+      predicates: { NAICS: '722' },
+    });
+    expect(errorOf(result).message).toBe('NAICS is not a variable in cbp (2019).');
+    expect(dataCalls('cbp', 2019)).toEqual([]);
+  });
+
+  it('keeps a published name’s per-year gap, with no notice of a reading', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...query,
+      years: [2015, 2019],
+      predicates: { NAICS2017: '722', ...pinned },
+    });
+    expect(estimates(result)).toEqual([1406]);
+    expect(structured(result).notice).toMatch(/^NAICS2017 is not a variable in cbp \(2015\)\. /);
+    expect(structured(result).notice).not.toContain('was read as');
+  });
+
+  it('names a comparison’s own industry column for one it lacks', async () => {
+    const result = await runToolContract(censusCompareGeographies, {
+      ...scope,
+      variables: ['ESTAB'],
+      year: 2015,
+      predicates: { NAICS2017: '722' },
+    });
+    expect((errorOf(result).data.recovery as { hint: string }).hint).toMatch(
+      /^cbp \(2015\) names its industry column NAICS2012\. Use that name, or NAICS,/,
+    );
   });
 });
 
@@ -6479,7 +6848,7 @@ describe('census_compare_geographies quotes unmatched geographies literally (#72
 
     expect(structured(result).rows.map((r) => r.geography_geoid)).toEqual(['53033']);
     const notice = structured(result).notice as string;
-    expect(notice).toContain('requested geographies: *x* `y` [z](w).');
+    expect(notice).toContain('requested geographies: "*x* `y` [z](w)".');
     expect(readNotice(result)).toBe(notice);
   });
 });
@@ -6678,6 +7047,184 @@ describe('census_list_geographies and the data tools give one level count per da
     expect(text).toContain('Error: acs/acs5 cannot be queried for 1999.');
     expect(text).toContain('Recovery: Retry with a year this dataset serves: 2009-2024.');
     expect(calls.filter((u) => u.pathname.endsWith('/geography.json'))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #206 — a level named by an alias or a plural
+// ---------------------------------------------------------------------------------------------
+
+describe('geography_level reads common names and plurals as the published level (#206)', () => {
+  const METRO = 'metropolitan statistical area/micropolitan statistical area';
+  const ZCTA = 'zip code tabulation area';
+  const withinState = { requires: ['state'], wildcard: ['state'], optionalWithWCFor: 'state' };
+  const base = { variables: ['B01003_001E'], dataset: 'acs/acs5' };
+
+  /** Levels as acs/acs5 writes them: the ZCTA level sits within a state on 2015 and alone on 2024. */
+  const serveLevels = (dataset: string, year: number, zip: Record<string, unknown>) => {
+    routes.unshift({
+      match: (u) => u.pathname === `${at(dataset, year)}/geography.json`,
+      respond: () => ({
+        fips: [
+          { name: 'us', geoLevelDisplay: '010' },
+          { name: 'state', geoLevelDisplay: '040' },
+          { name: 'county', geoLevelDisplay: '050', ...withinState },
+          { name: METRO, geoLevelDisplay: '310' },
+          zip,
+        ],
+      }),
+    });
+    serveMetadata(dataset, year, acsVariables);
+  };
+  const metadataCalls = () => calls.filter((u) => u.pathname.endsWith('/geography.json'));
+  const hintOf = (result: { structuredContent?: unknown }) =>
+    (errorOf(result).data.recovery as { hint: string }).hint;
+
+  it('census_query_data answers zcta, naming the level read, for one geography.json request', async () => {
+    serveLevels('acs/acs5', 2024, { name: ZCTA, geoLevelDisplay: '860' });
+    serveData('acs/acs5', 2024, () => [
+      ['NAME', 'B01003_001E', ZCTA],
+      ['ZCTA5 98101', '17153', '98101'],
+    ]);
+
+    const result = await runToolContract(censusQueryData, {
+      ...base,
+      year: 2024,
+      geography_level: 'zcta',
+      geography_fips: '98101',
+    });
+
+    expect(dataCalls('acs/acs5', 2024)[0]?.searchParams.get('for')).toBe(`${ZCTA}:98101`);
+    expect(metadataCalls()).toHaveLength(1);
+    expect(structured(result).rows[0]?.variables.B01003_001E?.estimate).toBe(17153);
+    const notice = 'geography_level "zcta" was read as "zip code tabulation area".';
+    expect(structured(result).notice).toBe(notice);
+    expect(readNotice(result)).toBe(notice);
+  });
+
+  it('census_compare_geographies ranks msa and says micropolitan areas are included', async () => {
+    serveLevels('acs/acs5', 2024, { name: ZCTA, geoLevelDisplay: '860' });
+    serveData('acs/acs5', 2024, () => [
+      ['NAME', 'B01003_001E', METRO],
+      ['Aberdeen, SD Micro Area', '41925', '10100'],
+      ['Abilene, TX Metro Area', '180408', '10180'],
+    ]);
+
+    const result = await runToolContract(censusCompareGeographies, {
+      ...base,
+      year: 2024,
+      geography_level: 'msa',
+    });
+
+    expect(dataCalls('acs/acs5', 2024)[0]?.searchParams.get('for')).toBe(`${METRO}:*`);
+    expect(metadataCalls()).toHaveLength(1);
+    expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['10180', '10100']);
+    const notice = `geography_level "msa" was read as "${METRO}", so micropolitan areas are included where acs/acs5 publishes them.`;
+    expect(structured(result).notice).toBe(notice);
+    expect(readNotice(result)).toBe(notice);
+  });
+
+  it('reads a full GEOID under a plural level, once per year, with one shared notice', async () => {
+    for (const year of [2023, 2024]) {
+      serveLevels('acs/acs5', year, { name: ZCTA, geoLevelDisplay: '860' });
+      serveData('acs/acs5', year, () => [
+        ['NAME', 'B01003_001E', 'state', 'county'],
+        ['King County, Washington', '2287171', '53', '033'],
+      ]);
+    }
+
+    const result = await runToolContract(censusQueryData, {
+      ...base,
+      years: [2023, 2024],
+      geography_level: 'Counties',
+      geography_fips: '53033',
+    });
+
+    const [call] = dataCalls('acs/acs5', 2024);
+    expect(call?.searchParams.get('for')).toBe('county:033');
+    expect(call?.searchParams.get('in')).toBe('state:53');
+    expect(structured(result).rows).toHaveLength(2);
+    expect(structured(result).notice).toBe(
+      '2023-2024: geography_level "Counties" was read as "county".',
+    );
+  });
+
+  it('names the published level in an error after the level is read', async () => {
+    serveLevels('acs/acs5', 2015, { name: ZCTA, geoLevelDisplay: '860', ...withinState });
+
+    const result = await runToolContract(censusQueryData, {
+      ...base,
+      year: 2015,
+      geography_level: 'zcta',
+      geography_fips: '98101',
+    });
+
+    const error = errorOf(result);
+    expect(error.message).toBe(
+      'Geography level "zip code tabulation area" in acs/acs5 (2015) must be scoped by state.',
+    );
+    expect(error.data).toMatchObject({ reason: 'parent_required', geographyLevel: ZCTA });
+    expect(dataCalls('acs/acs5', 2015)).toEqual([]);
+  });
+
+  it.each([
+    ['census_query_data', censusQueryData, { geography_fips: '98101' }],
+    ['census_compare_geographies', censusCompareGeographies, {}],
+  ] as const)(
+    '%s names the one ZIP level a vintage publishes in place of reading the other',
+    async (_name, definition, scope) => {
+      serveLevels('acs/acs5', 2024, { name: ZCTA, geoLevelDisplay: '860' });
+      serveLevels('cbp', 2023, { name: 'zip code', geoLevelDisplay: '861' });
+      const run = (dataset: string, year: number, geography_level: string) =>
+        runToolContract(
+          definition as typeof censusQueryData,
+          { ...base, dataset, year, geography_level, ...scope } as never,
+        );
+
+      for (const [dataset, year, asked, published] of [
+        ['acs/acs5', 2024, 'zip', ZCTA],
+        ['acs/acs5', 2024, 'zip codes', ZCTA],
+        ['cbp', 2023, 'zcta', 'zip code'],
+        ['cbp', 2023, ZCTA, 'zip code'],
+      ] as const) {
+        const result = await run(dataset, year, asked);
+        const error = errorOf(result);
+        expect(error.data).toMatchObject({
+          reason: 'geography_not_supported',
+          geographyLevel: asked,
+        });
+        const hint = `${dataset} (${year}) publishes "${published}" instead, which is a different unit. Set geography_level to it if that unit answers the question.`;
+        expect(hintOf(result)).toBe(hint);
+        expect(readParagraphs(textOf(result))).toContain(`Recovery: ${hint}`);
+        expect(dataCalls(dataset, year)).toEqual([]);
+      }
+    },
+  );
+
+  it.each(['city', 'town', 'school district'])(
+    'refuses %s, which could name several levels',
+    async (geography_level) => {
+      serveLevels('acs/acs5', 2024, { name: ZCTA, geoLevelDisplay: '860' });
+      const result = await runToolContract(censusQueryData, {
+        ...base,
+        year: 2024,
+        geography_level,
+        geography_fips: '*',
+      });
+      expect(errorOf(result).data.reason).toBe('geography_not_supported');
+      expect(hintOf(result)).toContain('census_list_geographies');
+    },
+  );
+
+  it('still refuses a level beside ucgid, alias or not', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...base,
+      year: 2024,
+      geography_level: 'counties',
+      ucgid: 'pseudo(310M700US42660$0500000)',
+    });
+    expect(errorOf(result).data.reason).toBe('ucgid_scope_conflict');
+    expect(calls).toEqual([]);
   });
 });
 
@@ -9159,7 +9706,7 @@ describe('a code a vintage draws differently from the resolver is named as a pos
     expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['53033007100']);
     const notice = structured(result).notice ?? '';
     expect(notice).toContain(
-      `No tract matched 1 of the requested geographies: 53033007101. ${TRACT_2010}. Omitting geographies`,
+      `No tract matched 1 of the requested geographies: "53033007101". ${TRACT_2010}. Omitting geographies`,
     );
     expect(notice).toContain('. Entries must be a full GEOID');
     expect(readNotice(result)).toBe(notice);
@@ -9253,7 +9800,7 @@ describe('a code a vintage draws differently from the resolver is named as a pos
     expect(structured(result).rows.map((row) => row.geography_geoid)).toEqual(['530330071001']);
     const notice = structured(result).notice ?? '';
     expect(notice).toContain(
-      'No block group matched 1 of the requested geographies: 3. Entries must be a full GEOID',
+      'No block group matched 1 of the requested geographies: "3". Entries must be a full GEOID',
     );
     expect(notice).not.toContain('census tracts as drawn');
   });
@@ -9491,7 +10038,7 @@ describe('a code a vintage draws differently from the resolver is named as a pos
 
   it('census_query_data describes the boundary guidance its notice can carry', () => {
     expect(censusQueryData.enrichment?.notice.description).toContain(
-      'for a list of tracts on a vintage before 2020 or of Connecticut counties in the other county scheme, which boundaries that vintage publishes',
+      'for a list of tracts on a vintage before 2020 or of Connecticut or Guam counties in the other county scheme, which boundaries that vintage publishes',
     );
   });
 
@@ -10069,10 +10616,10 @@ describe('a full GEOID in geography_fips is read as its parents and its level co
     const description = censusQueryData.input.shape.geography_fips.description;
 
     expect(description).toContain(
-      'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), school district administrative area, state legislative district (upper chamber), state legislative district (lower chamber), economic place, congressional district, county subdivision, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen.',
+      'A full GEOID, as geography_geoid returns it, is also accepted at the levels whose GEOID carries its parents (county, place, school district (elementary), school district (secondary), school district (unified), school district administrative area, state legislative district (upper chamber), state legislative district (lower chamber), economic place, workforce investment area, congressional district, county subdivision, estate, tract, block group, and block): it is read as those parents and the level code, so "53053" is county "053" with parent_fips "53", and "0200B" is state legislative district (upper chamber) "00B" with parent_fips "02". The parent codes are digits, as is the level code everywhere but a congressional district, whose code can also hold uppercase letters, and a state legislative district, whose code can also hold uppercase letters and a hyphen.',
     );
     expect(description).toContain(
-      'Full GEOIDs spanning several states or counties also work in one call (with parents omitted or "*") on ucgid-capable vintages for county, county subdivision, block, tract, block group, place (except ecnbasic 2012/2017), economic place, and school districts; congressional and state legislative districts and vintages without ucgid (such as nonemp 1997–2007) still need one parent per call.',
+      'Full GEOIDs spanning several states or counties also work in one call (with parents omitted or "*") on ucgid-capable vintages for county, county subdivision, estate, block, tract, block group, place (except ecnbasic 2012/2017), economic place, and school districts; congressional and state legislative districts and vintages without ucgid (such as nonemp 1997–2007) still need one parent per call.',
     );
   });
 
@@ -10491,7 +11038,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     expect(geoidsOf(result)).toEqual(['53033007100']);
     const notice = structured(result).notice ?? '';
     expect(notice).not.toContain(SHORTENED);
-    expect(notice).toContain('No tract matched 1 of the requested geographies: 53033999900.');
+    expect(notice).toContain('No tract matched 1 of the requested geographies: "53033999900".');
     expect(readNotice(result)).toBe(notice);
   });
 
@@ -10501,7 +11048,7 @@ describe('dec/pl 2000 reads a 6-digit whole-number tract as the 4 digits it list
     const error = errorOf(result);
     expect(error.data).toMatchObject({ reason: 'no_data', unmatchedGeographies: ['53033999900'] });
     expect(error.message).toBe(
-      'None of the 1 requested geographies matched a tract in dec/pl (2000): 53033999900.',
+      'None of the 1 requested geographies matched a tract in dec/pl (2000): "53033999900".',
     );
     const hint = hintOf(result);
     expect(hint).not.toContain(SHORTENED);

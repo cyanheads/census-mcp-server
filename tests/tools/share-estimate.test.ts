@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeShare,
   describeNotComputed,
+  describeSelfShare,
   describeShareDefinition,
   describeUnsharedRows,
   renderShare,
@@ -231,6 +232,17 @@ describe('describeNotComputed', () => {
   it('names several lines', () => {
     expect(describeNotComputed('B25072_001E', ['B25072_008E', 'B25072_015E'])).toBe(
       'The denominator B25072_001E includes B25072_008E and B25072_015E, lines the Census labels "Not computed", so each share is out of a total that counts them too.',
+    );
+  });
+});
+
+describe('describeSelfShare (#211)', () => {
+  it('says every share is 100, and how to divide one category by the total under a predicate', () => {
+    expect(describeSelfShare('ESTAB', false)).toBe(
+      'sort_by and denominator are both ESTAB, so every share is 100 and the shares rank nothing.',
+    );
+    expect(describeSelfShare('FIRMPDEMP', true)).toBe(
+      'sort_by and denominator are both FIRMPDEMP, so every share is 100 and the shares rank nothing. A predicate applies to both, so one comparison cannot divide a category by the total: census_query_data with that dimension set to "*" returns the category and the total as rows to divide.',
     );
   });
 });

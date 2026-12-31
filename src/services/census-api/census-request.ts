@@ -6,7 +6,12 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { type RetryAttempt, type RetryOptions, withRetry } from '@cyanheads/mcp-ts-core/utils';
-import { censusDeadlineError, GROUP_DEADLINE_HINT } from './errors.js';
+import {
+  censusDeadlineError,
+  FILE_RETRY_HINT,
+  GROUP_DEADLINE_HINT,
+  RETRY_LATER_HINT,
+} from './errors.js';
 
 const CALL_DEADLINE_MS = 50_000;
 
@@ -31,11 +36,19 @@ type Scope = {
   /** A table the data query requested whole; asking for less of it is not fewer variables. */
   group?: { readonly id: string };
   reason?: 'variables_unavailable';
+  /** The file server a request goes to, for one that does not go to the Census API. */
+  fileServer?: string;
 };
 
 /** Total-call expiry is fatal even at a best-effort metadata boundary. */
 export function isCensusCallDeadline(error: unknown): boolean {
   return error instanceof McpError && error.data?.callDeadlineExceeded === true;
+}
+
+/** Whether a later request for a file could succeed: no HTTP status, a 5xx, a 408, or a 429. */
+export function isRetryableFileFailure(error: unknown): boolean {
+  const status = error instanceof McpError ? error.data?.status : undefined;
+  return typeof status !== 'number' || status >= 500 || status === 408 || status === 429;
 }
 
 function callDeadlineError(
@@ -44,7 +57,7 @@ function callDeadlineError(
   cause?: unknown,
 ): McpError {
   return serviceUnavailable(
-    `The Census API did not finish answering for ${scope.dataset} (${scope.year}) within the call's ${CALL_DEADLINE_MS / 1000} s upstream budget.`,
+    `${scope.fileServer ?? 'The Census API'} did not finish answering for ${scope.dataset} (${scope.year}) within the call's ${CALL_DEADLINE_MS / 1000} s upstream budget.`,
     {
       reason: scope.reason ?? 'upstream_error',
       retryable: true,
@@ -54,9 +67,11 @@ function callDeadlineError(
       elapsedMs: Date.now() - budget.startedAtMs,
       callDeadlineExceeded: true,
       recovery: {
-        hint: scope.group
-          ? GROUP_DEADLINE_HINT
-          : 'Retry the request once. If it persists, the Census API is temporarily unavailable; request a narrower geography or fewer variables per call.',
+        hint: scope.fileServer
+          ? FILE_RETRY_HINT
+          : scope.group
+            ? GROUP_DEADLINE_HINT
+            : 'Retry the request once. If it persists, the Census API is temporarily unavailable; request a narrower geography, fewer variables or fewer years per call.',
       },
     },
     cause === undefined ? undefined : { cause },
@@ -103,7 +118,7 @@ export async function withCensusRetry<T>(
       )
     ) {
       throw serviceUnavailable(
-        `The Census API could not finish answering for ${scope.dataset} (${scope.year}).`,
+        `${scope.fileServer ?? 'The Census API'} could not finish answering for ${scope.dataset} (${scope.year}).`,
         {
           ...(typeof error.data?.retryAttempts === 'number' && {
             retryAttempts: error.data.retryAttempts,
@@ -113,7 +128,7 @@ export async function withCensusRetry<T>(
           dataset: scope.dataset,
           year: scope.year,
           recovery: {
-            hint: 'Retry the request; if it persists, the Census API is temporarily unavailable for this dataset and year.',
+            hint: scope.fileServer ? FILE_RETRY_HINT : RETRY_LATER_HINT,
           },
         },
         { cause: error },

@@ -2,17 +2,20 @@
  * @fileoverview Keyless Census Bureau downloads, discovery and projections shared by both data tools.
  * @module services/census-files/census-files
  */
-import { McpError, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import { BoundedCache, fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
+import { notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { BoundedCache } from '@cyanheads/mcp-ts-core/utils';
 import { CsvError, parse } from 'csv-parse/sync';
-import {
-  type CensusRequestContext,
-  censusRemainingMs,
-  withCensusRetry,
-} from '@/services/census-api/census-request.js';
+import type { CensusRequestContext } from '@/services/census-api/census-request.js';
 import type { CensusDataRow, CensusGeographyLevel } from '@/services/census-api/types.js';
+import { download, latin1, withFileDeadline } from './file-download.js';
 import { type FileRow, invalidFile } from './file-row.js';
 import type { FileSource } from './file-source.js';
+import type { IndicatorFile } from './indicator-file.js';
+import { indicatorSource, queryIndicatorFile } from './indicator-query.js';
+import { loadIndicatorFile } from './indicator-store.js';
+import { PERIOD } from './indicator-variables.js';
+import { readPeriodPredicate } from './indicator-years.js';
+import { type IndicatorDataset, indicatorLevels, isIndicatorDataset } from './indicators.js';
 import { CBSA, parsePermits, permitSources, permitVariables } from './permits.js';
 import {
   isPopulationDataset,
@@ -22,29 +25,33 @@ import {
   populationVariables,
 } from './population.js';
 
-type FileDataset = keyof typeof POPULATION_FILES | 'bps';
+/** Files whose columns are known here, one file or more for each year. */
+export type YearlyDataset = keyof typeof POPULATION_FILES | 'bps';
+type FileDataset = YearlyDataset | IndicatorDataset;
 interface FileQuery {
   countyFips?: string;
   dataset: string;
   geographyFips: string;
   geographyLevel: string;
   parentFips?: string;
+  predicates?: Readonly<Record<string, string | readonly string[]>>;
   variables: string[];
   year: number;
 }
 
-/** File sources have local metadata and never call an API-key endpoint. */
+/** File sources never call an API-key endpoint. */
 export function isFileDataset(dataset: string): dataset is FileDataset {
-  return dataset === 'bps' || isPopulationDataset(dataset);
+  return dataset === 'bps' || isPopulationDataset(dataset) || isIndicatorDataset(dataset);
 }
 
 /** Local columns use the same spelling and label search as the API dictionaries. */
-export function fileVariables(dataset: FileDataset, year: number) {
+export function fileVariables(dataset: YearlyDataset, year: number) {
   return dataset === 'bps' ? permitVariables : populationVariables(dataset, year);
 }
 
 /** Only list summary levels represented by whole geographies in this vintage. */
 export function fileLevels(dataset: FileDataset, year: number): CensusGeographyLevel[] {
+  if (isIndicatorDataset(dataset)) return indicatorLevels(dataset, year);
   const state = { name: 'state', geoLevelDisplay: '040' };
   const withinState = { requires: ['state'], wildcard: ['state'], optionalWithWCFor: 'state' };
   const county = { name: 'county', geoLevelDisplay: '050', ...withinState };
@@ -147,57 +154,14 @@ export function populationColumnHint(
 }
 
 const BPS_BASE = 'https://www2.census.gov/econ/bps/';
-const DOWNLOAD_DEADLINE_MS = 40_000;
 
-function decodeRows(body: string) {
+function decodeRows(body: Uint8Array) {
   try {
-    return parse(body, { trim: true, skip_empty_lines: true, relax_column_count: true });
+    return parse(latin1(body), { trim: true, skip_empty_lines: true, relax_column_count: true });
   } catch (error) {
     if (error instanceof CsvError) throw invalidFile();
     throw error;
   }
-}
-
-function download<T>(
-  url: string,
-  signal: AbortSignal,
-  ctx: CensusRequestContext,
-  params: FileQuery,
-  decode: (body: string) => T,
-) {
-  const context = ctx as unknown as RequestContext;
-  return withCensusRetry(
-    async (attempt) => {
-      let bytes: ArrayBuffer;
-      try {
-        const response = await fetchWithTimeout(
-          url,
-          Math.min(15000, attempt.remainingMs),
-          context,
-          { signal: attempt.signal },
-        );
-        bytes = await response.arrayBuffer();
-      } catch (error) {
-        signal.throwIfAborted();
-        const status = error instanceof McpError ? error.data?.status : undefined;
-        throw serviceUnavailable(
-          'A Census Bureau download failed.',
-          {
-            reason: 'upstream_error',
-            retryable:
-              typeof status !== 'number' || status >= 500 || status === 408 || status === 429,
-            recovery: { hint: 'Retry when the Census Bureau file is available.' },
-          },
-          { cause: error },
-        );
-      }
-      signal.throwIfAborted();
-      return decode(new TextDecoder('latin1').decode(bytes));
-    },
-    { operation: 'CensusFiles.download', signal, deadlineMs: DOWNLOAD_DEADLINE_MS, context },
-    { signal },
-    params,
-  );
 }
 
 /** File downloads and directory listings have different freshness requirements. */
@@ -215,7 +179,7 @@ export class CensusFiles {
 
   private async sources(
     params: FileQuery,
-    dataset: FileDataset,
+    dataset: YearlyDataset,
     ctx: CensusRequestContext,
     signal: AbortSignal,
   ) {
@@ -241,7 +205,7 @@ export class CensusFiles {
             (loadSignal) =>
               download(directory, loadSignal, ctx, params, (body) => {
                 const periods: string[] = [];
-                for (const [, filePrefix, period] of body.matchAll(
+                for (const [, filePrefix, period] of latin1(body).matchAll(
                   /href="([a-z]+)(\d{4}[ay])\.txt"/gi,
                 )) {
                   if (filePrefix === prefix && period) periods.push(period);
@@ -280,7 +244,24 @@ export class CensusFiles {
     dataset: FileDataset,
     params: FileQuery,
     ctx: CensusRequestContext,
-  ): Promise<{ rows: CensusDataRow[]; sources: FileSource[]; stateHasRows: boolean }> {
+  ): Promise<{
+    rows: CensusDataRow[];
+    sources: FileSource[];
+    stateHasRows: boolean;
+    /** The file the rows came from, for the texts that explain them (`describeIndicatorRows`). */
+    indicators?: IndicatorFile;
+  }> {
+    if (isIndicatorDataset(dataset)) {
+      const indicators = await loadIndicatorFile(dataset, ctx);
+      const rows = queryIndicatorFile(indicators, {
+        ...params,
+        periods: readPeriodPredicate(indicators, params.predicates?.[PERIOD])?.periods.map(
+          ({ code }) => code,
+        ),
+      });
+      const sources = [indicatorSource(indicators)];
+      return { rows, sources, stateHasRows: rows.length > 0, indicators };
+    }
     const { year, geographyLevel: level, variables, parentFips, countyFips } = params;
     const columns = dataset === 'bps' ? permitVariables : populationVariables(dataset, year, level);
     const known = new Set(columns.map((v) => v.code));
@@ -299,17 +280,14 @@ export class CensusFiles {
         `Unknown variables at ${level} in ${dataset} (${year}): ${missing.join(', ')}.`,
         {
           reason: 'variable_not_found',
+          missingCodes: missing,
           dataset,
           year,
           recovery: { hint },
         },
       );
     }
-    const controller = new AbortController();
-    const signal = AbortSignal.any([ctx.signal, controller.signal]);
-    const waitMs = Math.min(DOWNLOAD_DEADLINE_MS, censusRemainingMs(ctx, params));
-    const timeout = setTimeout(() => controller.abort(), waitMs);
-    try {
+    return await withFileDeadline(ctx, params, async (signal) => {
       const sources = await this.sources(params, dataset, ctx, signal);
       const files = await Promise.all(
         sources.map(({ url, month }) =>
@@ -387,18 +365,6 @@ export class CensusFiles {
         })),
         stateHasRows,
       };
-    } catch (error) {
-      ctx.signal.throwIfAborted();
-      if (signal.aborted)
-        throw serviceUnavailable(
-          'The Census Bureau files did not arrive within the request deadline.',
-          { reason: 'upstream_error', retryable: true },
-          { cause: error },
-        );
-      throw error;
-    } finally {
-      clearTimeout(timeout);
-      controller.abort();
-    }
+    });
   }
 }

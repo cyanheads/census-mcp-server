@@ -11,6 +11,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusSearchVariables } from '@/mcp-server/tools/definitions/census-search-variables.tool.js';
+import { readNotice } from '../helpers/markdown-readback.js';
 
 // Mock the variable cache service and server config; dataset and default-year resolution stay real.
 vi.mock('@/services/variable-cache/variable-cache-service.js', async (importOriginal) => ({
@@ -24,18 +25,52 @@ vi.mock('@/config/server-config.js', () => ({
 }));
 
 const mockSearchVariables = vi.fn();
+const mockGetFilterDimensions = vi.fn();
 
 beforeEach(async () => {
   vi.clearAllMocks();
   const { getVariableCacheService } = await import(
     '@/services/variable-cache/variable-cache-service.js'
   );
+  mockGetFilterDimensions.mockResolvedValue([]);
   vi.mocked(getVariableCacheService).mockReturnValue({
     searchVariables: mockSearchVariables,
+    getFilterDimensions: mockGetFilterDimensions,
   } as never);
 });
 
 describe('censusSearchVariables', () => {
+  it.each([
+    [
+      'names the filter dimensions a category is a code of',
+      [
+        { code: 'RACE_GROUP', label: 'Race code' },
+        { code: 'SEX', label: 'Sex code' },
+      ],
+      'No variables matched "women". Try broader keywords or a different dataset. A category is a code of a filter dimension rather than a variable: abscs (2024) filters on RACE_GROUP (Race code) and SEX (Sex code), and census_list_predicate_values lists the codes of each.',
+    ],
+    [
+      'adds nothing where the dataset has none',
+      [],
+      'No variables matched "women". Try broader keywords or a different dataset.',
+    ],
+  ])('on no match, %s (#211)', async (_, dimensions, notice) => {
+    mockSearchVariables.mockResolvedValue({
+      variables: [],
+      totalMatches: 0,
+      termCount: 1,
+      matchedTermCount: 0,
+    });
+    mockGetFilterDimensions.mockResolvedValue(dimensions);
+    const result = await runToolContract(censusSearchVariables, {
+      query: 'women',
+      dataset: 'abscs',
+      year: 2024,
+    });
+    expect(result.structuredContent).toMatchObject({ notice });
+    expect(readNotice(result)).toBe(notice);
+  });
+
   it('keeps genuine absent-code recovery (characterization)', async () => {
     mockSearchVariables.mockResolvedValue({
       variables: [],

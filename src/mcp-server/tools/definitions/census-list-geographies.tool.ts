@@ -5,12 +5,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { oneAreaExamples } from '@/mcp-server/tools/territory-coverage.js';
 import { getCensusApiService } from '@/services/census-api/census-api-service.js';
 import type { CensusGeographyLevel } from '@/services/census-api/types.js';
 import { fileLevelsAcrossReleases } from '@/services/census-files/census-files.js';
 import {
+  defaultYearOf,
   getVariableCacheService,
-  latestYearOf,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -21,6 +22,17 @@ import {
  */
 const countLevels = (levels: ReadonlyArray<{ geography_level: string }>) =>
   new Set(levels.map((level) => level.geography_level)).size;
+
+/** Example codes by level, for every dataset that covers the states; any other level shows "*". */
+const EXAMPLES: ReadonlyMap<string, string> = new Map([
+  ['us', '1'],
+  ['region', '4 (West)'],
+  ['state', '06 (California)'],
+  ['county', '037 (Los Angeles County)'],
+  ['tract', '010100'],
+  ['block group', '1'],
+  ['zip code tabulation area', '90001'],
+]);
 
 export const censusListGeographies = tool('census_list_geographies', {
   title: 'List Census Geography Levels',
@@ -37,7 +49,7 @@ export const censusListGeographies = tool('census_list_geographies', {
       .number()
       .optional()
       .describe(
-        'Vintage year, or estimate year for SAIPE, SAHIE and timeseries/bds. Defaults to the latest year, except pep/components lists all releases by level when omitted.',
+        'Vintage year, or the year the data covers for SAIPE, SAHIE, timeseries/bds and timeseries/qwi/sa. Defaults to the latest year (on eits/* the latest with data), except pep/components lists all releases by level when omitted.',
       ),
   }),
   // The name census_list_datasets returns the code under.
@@ -106,7 +118,7 @@ export const censusListGeographies = tool('census_list_geographies', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Census API answered the dataset's geography.json with an HTTP error other than a 404, or with HTML or an unparseable body. A request the Census API refused outright, rather than failing transiently, is marked not retryable.",
+      when: "The Census API answered the dataset's geography.json with an HTTP error other than a 404, or with HTML or an unparseable body. A request the Census API refused outright, rather than failing transiently, is marked not retryable. Also raised when year is omitted on an eits/* dataset and its file, which says which year is latest, fails to download or cannot be read.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -116,7 +128,7 @@ export const censusListGeographies = tool('census_list_geographies', {
 
   async handler(input, ctx) {
     const dataset = resolveDataset(input.dataset);
-    const year = input.year ?? latestYearOf(dataset);
+    const year = input.year ?? (await defaultYearOf(dataset, ctx));
 
     // The vintage table every other dataset+year tool checks, so this tool never lists levels for a
     // year they refuse — some of those still publish a geography.json.
@@ -139,22 +151,10 @@ export const censusListGeographies = tool('census_list_geographies', {
       });
     }
 
+    const areaExamples = oneAreaExamples({ dataset, year });
     const result = levels.map((level) => {
       const requires = level.requires ?? [];
-      const example =
-        level.name === 'state'
-          ? '06 (California)'
-          : level.name === 'county'
-            ? '037 (Los Angeles County)'
-            : level.name === 'tract'
-              ? '010100'
-              : level.name === 'block group'
-                ? '1'
-                : level.name === 'zip code tabulation area'
-                  ? '90001'
-                  : level.name === 'us'
-                    ? '1'
-                    : '* (all)';
+      const example = areaExamples?.get(level.name) ?? EXAMPLES.get(level.name) ?? '* (all)';
 
       return {
         geography_level: level.name,

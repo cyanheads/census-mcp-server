@@ -206,6 +206,64 @@ describe('discovery paging and geography scopes (#81, #85)', () => {
     },
   );
 
+  it('reads a plural level for a live list and shares its cache, for no request of its own (#206)', async () => {
+    serveBusiness();
+    const base = { predicate: 'EMPSZES', dataset: 'cbp', year: 2023 };
+    const result = await runToolContract(censusListPredicateValues, {
+      ...base,
+      geography_level: 'counties',
+    });
+    expect(result.structuredContent).toMatchObject({
+      geography_level: 'county',
+      values: [{ code: '001' }, { code: '262' }, { code: '273' }],
+    });
+    const { notice } = result.structuredContent as unknown as { notice: string };
+    expect(notice).toMatch(
+      /^geography_level "counties" was read as "county"\. These codes cover geography level "county";/,
+    );
+    expect(readNotice(result)).toBe(notice);
+    const requests = calls.map((u) => u.pathname);
+    expect(requests).toEqual([
+      '/data/2023/cbp/variables.json',
+      '/data/2023/cbp/geography.json',
+      '/data/2023/cbp',
+    ]);
+
+    const published = await runToolContract(censusListPredicateValues, {
+      ...base,
+      geography_level: 'county',
+    });
+    expect(published.structuredContent).toMatchObject({
+      notice: expect.stringMatching(/^These codes cover geography level "county";/),
+    });
+    expect(calls).toHaveLength(requests.length);
+  });
+
+  it('names the ZIP code level cbp publishes when a live list asks for ZCTAs (#206)', async () => {
+    serveBusiness();
+    routes['/data/2023/cbp/geography.json'] = {
+      fips: [
+        { name: 'us', geoLevelDisplay: '010' },
+        { name: 'zip code', geoLevelDisplay: '861' },
+      ],
+    };
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'EMPSZES',
+      dataset: 'cbp',
+      geography_level: 'zcta',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'geography_not_supported',
+          recovery: {
+            hint: 'cbp (2023) publishes "zip code" instead, which is a different unit. Set geography_level to it if that unit answers the question.',
+          },
+        },
+      },
+    });
+  });
+
   it('does not claim live validity when geography metadata is absent', async () => {
     serveBusiness();
     routes['/data/2023/cbp/geography.json'] = { fips: [] };
@@ -2952,6 +3010,130 @@ describe('census_list_predicate_values publication check under cancellation and 
       }
       expect(dataRequests('/data/2020/dec/ddhca')).toHaveLength(1);
     });
+  });
+});
+
+describe('census_list_predicate_values reads NAICS as the vintage’s industry column (#209)', () => {
+  /** nonemp 1997–2007 publishes no value list, so its industry codes are enumerated live. */
+  const serveNonemp = (year: number, industry: Record<string, Record<string, unknown>>) => {
+    routes[`/data/${year}/nonemp/variables.json`] = {
+      variables: {
+        NESTAB: { label: 'Total number of Establishments', predicateType: 'int', group: 'N/A' },
+        ...industry,
+      },
+    };
+    routes[`/data/${year}/nonemp/geography.json`] = {
+      fips: [
+        { name: 'us', geoLevelId: '01' },
+        { name: 'state', geoLevelId: '02' },
+      ],
+    };
+    routes[`/data/${year}/nonemp`] = (() => {
+      const url = calls.at(-1) as URL;
+      if (url.searchParams.getAll('NAICS2002').length > 1) {
+        return Promise.resolve(
+          new Response('NAICS2002: multiple string wildcard predicates are not allowed', {
+            status: 400,
+          }),
+        );
+      }
+      const label = url.searchParams.get('get') as string;
+      const names: Record<string, string> = { '00': 'Total', '62': 'Health care' };
+      return Promise.resolve(
+        Response.json([
+          [label, 'NAICS2002', 'state'],
+          ...['00', '62'].map((code) => [label === 'NAICS_TTL' ? names[code] : code, code, '22']),
+        ]),
+      );
+    }) satisfies RouteFn;
+  };
+  const column = { label: 'NAICS Industry Code', predicateType: 'string', group: 'N/A' };
+  const list = (input: Record<string, unknown>) =>
+    runToolContract(censusListPredicateValues, {
+      dataset: 'nonemp',
+      geography_level: 'state',
+      ...input,
+    } as never);
+
+  it.each([
+    [2005, { NAICS2002: { ...column, required: 'default displayed' } }],
+    // Published without the required mark, beside a title column of its own.
+    [2002, { NAICS2002: column, NAICS_TTL: { label: 'Title of NAICS code', group: 'N/A' } }],
+  ])(
+    'lists the published column for NAICS on nonemp %i, echoing its name',
+    async (year, industry) => {
+      serveNonemp(year, industry);
+      const result = await list({ predicate: 'naics', year });
+
+      expect(result.structuredContent).toMatchObject({
+        predicate: 'NAICS2002',
+        predicate_label: 'NAICS Industry Code',
+        values: [{ code: '00' }, { code: '62' }],
+        source: 'live_query',
+      });
+      expect(textOf(result)).toContain('## NAICS2002 — NAICS Industry Code');
+      const { notice } = predicateValuesOut(result);
+      expect(notice).toMatch(new RegExp(`^NAICS was read as NAICS2002 \\(${year}\\)\\. `));
+      expect(readNotice(result)).toBe(notice);
+
+      const published = await list({ predicate: 'NAICS2002', year });
+      expect(predicateValuesOut(published).values).toEqual(predicateValuesOut(result).values);
+      expect(predicateValuesOut(published).notice).not.toContain('was read as');
+      expect(dataRequests(`/data/${year}/nonemp`)).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    [2005, { NAICS2002: { ...column, required: 'default displayed' } }],
+    [2002, { NAICS2002: column, NAICS_TTL: { label: 'Title of NAICS code', group: 'N/A' } }],
+  ])(
+    'sends the industry column once when within_naics comes beside it on nonemp %i',
+    async (year, industry) => {
+      serveNonemp(year, industry);
+      const result = await list({ predicate: 'NAICS2002', year, within_naics: '62' });
+
+      expect(result.isError).toBeFalsy();
+      expect(currentCall().searchParams.getAll('NAICS2002')).toEqual(['*']);
+      const { notice } = predicateValuesOut(result);
+      expect(notice).toMatch(
+        /^within_naics was not applied: it scopes another dimension by industry, and NAICS2002 is the industry column itself\. Use query to narrow this list\. /,
+      );
+      expect(notice).not.toContain('complete for that industry only');
+      expect(readNotice(result)).toBe(notice);
+    },
+  );
+
+  it('names the column a vintage has for one it lacks', async () => {
+    serveNonemp(2005, { NAICS2002: { ...column, required: 'default displayed' } });
+    const result = await list({ predicate: 'NAICS2017', year: 2005 });
+    expect(predicateValuesOut(result).error?.data).toMatchObject({
+      reason: 'predicate_not_supported',
+      recovery: {
+        hint: "nonemp (2005) names its industry column NAICS2002. Use that name, or NAICS, which reads as each year's own column when the call names no other NAICS column.",
+      },
+    });
+  });
+
+  it('says a within_naics beside a dictionary list was not applied', async () => {
+    routes['/data/2020/dec/ddhca/variables.json'] = {
+      variables: {
+        POPGROUP: {
+          label: 'Population group',
+          required: 'default displayed',
+          predicateType: 'string',
+          group: 'T01001',
+          values: { item: { '001': 'Total population' } },
+        },
+      },
+    };
+    const result = await runToolContract(censusListPredicateValues, {
+      predicate: 'POPGROUP',
+      dataset: 'dec/ddhca',
+      within_naics: '62',
+    });
+    expect(predicateValuesOut(result).notice).toMatch(
+      /^within_naics was not applied to this list\. /,
+    );
   });
 });
 

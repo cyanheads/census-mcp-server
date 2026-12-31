@@ -1,7 +1,8 @@
 /**
  * @fileoverview Tool to list the codes a Census filter dimension accepts — or a dimension that
  * separates several records for one geography, such as pep/charv MONTH — from the dataset's
- * published value map when it has one and from a wildcard group-by query when it does not.
+ * published value map when it has one and from a wildcard group-by query when it does not. The
+ * Quarterly Workforce Indicators have neither, so their codes come from LEHD's label files.
  * A published value map is a classification, not a record of what the dataset serves, so the
  * codes read from one are checked against the dataset's own published rows before being returned.
  * @module mcp-server/tools/definitions/census-list-predicate-values
@@ -10,7 +11,13 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { countLimit } from '@/mcp-server/tools/count-limit.js';
+import type { Vintage } from '@/mcp-server/tools/geoid-layout.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
+import {
+  describeRenamedInputs,
+  readVintageInputs,
+  unknownPredicateHint,
+} from '@/mcp-server/tools/vintage-inputs.js';
 import { getCensusApiService } from '@/services/census-api/census-api-service.js';
 import {
   type CensusRequestContext as Context,
@@ -18,17 +25,27 @@ import {
   isCensusCallDeadline,
 } from '@/services/census-api/census-request.js';
 import { levelNotSupportedMessage } from '@/services/census-api/errors.js';
+import {
+  describeLevelReading,
+  readGeographyLevel,
+  zipLevelHint,
+} from '@/services/census-api/geography-level.js';
 import type { CensusPredicateValue } from '@/services/census-api/types.js';
-import { isEstimateSeries } from '@/services/variable-cache/estimate-series.js';
+import type { IndicatorFile } from '@/services/census-files/indicator-file.js';
+import { newestPeriodHint } from '@/services/census-files/indicator-query.js';
+import { loadIndicatorFile } from '@/services/census-files/indicator-store.js';
+import { publishedPeriods } from '@/services/census-files/indicator-years.js';
+import { isIndicatorDataset } from '@/services/census-files/indicators.js';
+import { isEstimateSeries, isWorkforceDataset } from '@/services/variable-cache/estimate-series.js';
 import type { CensusVariable } from '@/services/variable-cache/types.js';
 import {
   DATASET_AVAILABLE_YEARS,
+  defaultYearOf,
   describeNaicsSectorRange,
   getVariableCacheService,
   isFilterDimension,
   isRecordDimension,
   knownAppliedFilterDefaults,
-  latestYearOf,
   NAICS_DIMENSION,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
@@ -192,30 +209,30 @@ async function fetchPublishedCodes(
 export const censusListPredicateValues = tool('census_list_predicate_values', {
   title: 'List Census Predicate Values',
   description:
-    'List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. The route depends on the vintage. Current NAICS and POPGROUP lists come from the dataset dictionary. On timeseries/bds, use NAICS for industries (sectors below national level). For nonemp 1997–2007, use geography_level: "state" for NAICS. Those years need a Census API key for live enumeration, as do MONTH, UNIVERSE and the current EMPSZES, LFO, RCPSZES, TAXSTAT and TYPOP dimensions. A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset\'s own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension\'s value in predicates.',
+    "List the codes a Census filter dimension accepts, or a dimension that separates several records for one geography such as pep/charv MONTH, so a predicates map can be written without guessing. Answers the question left open when census_query_data or census_compare_geographies reports that a dimension was left unset or that a geography came back on several records. The route depends on the vintage. Current NAICS and POPGROUP lists come from the dataset dictionary. On eits/*, PERIOD lists the months or quarters of one year with data, read from the public file without a key. On timeseries/bds, use NAICS for industries (sectors below national level). Every timeseries/qwi/sa list but year (industry, ownercode, sex, agegrp, firmage, firmsize, quarter) comes from the Census Bureau's LEHD label files and needs no key. For nonemp 1997–2007, use geography_level: \"state\" for NAICS. Those years need a Census API key for live enumeration, as do MONTH, UNIVERSE, the current EMPSZES, LFO, RCPSZES, TAXSTAT and TYPOP dimensions, and the business owner groups of abscs and absnesd (SEX, ETH_GROUP, RACE_GROUP, VET_GROUP). A dictionary value list is a classification shared across Census products rather than a list of what one dataset serves, and roughly half of its codes typically return no rows anywhere — those are checked against the dataset's own published rows and dropped, a check that also reads the data endpoint and so needs the key; without a working key the dictionary list comes back unchecked, and the response source field says whether that check ran. The dictionary lists run to thousands of codes and are best narrowed with query. Pass the returned code as the dimension's value in predicates.",
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     predicate: z
       .string()
       .describe(
-        'Dimension code to enumerate: a filter dimension (e.g., "EMPSZES", "LFO", "POPGROUP", "NAICS2017"), or one that separates several records for one geography (e.g., "MONTH" on pep/charv). Trimmed and uppercased, and the response echoes that spelling. The response notice of census_query_data names the dimensions a dataset declares, and census_search_variables finds them by keyword.',
+        'Dimension code to enumerate: a filter dimension (e.g., "EMPSZES", "LFO", "POPGROUP", "NAICS2017"), or one that separates several records for one geography (e.g., "MONTH" on pep/charv, "PERIOD" on eits/*). Matched regardless of case, and the response echoes the dataset\'s own spelling. "NAICS" reads as the vintage\'s own industry column, such as NAICS2017 or timeseries/qwi/sa industry, which the response echoes instead. The response notice of census_query_data names the dimensions a dataset declares, and census_search_variables finds them by keyword.',
       ),
     dataset: z
       .string()
       .describe(
-        'Dataset the dimension belongs to (e.g., "cbp", "nonemp", "ecnbasic", "dec/ddhca", "dec/ddhcb", "pep/charv", "acs/acs1/spp"). Use census_list_datasets to discover valid values. Case is ignored, and a two-part code can be given by its last part alone — "ddhca" is dec/ddhca, "charv" is pep/charv. Three-part codes such as acs/acs1/spp must be given in full. The response echoes the resolved code. Dimension codes are vintage-specific, so the dataset and year must match the query the values are for.',
+        'Dataset the dimension belongs to (e.g., "cbp", "nonemp", "ecnbasic", "abscs", "absnesd", "dec/ddhca", "dec/ddhcb", "pep/charv", "acs/acs1/spp"). Use census_list_datasets to discover valid values. Case is ignored, and a two-part code can be given by its last part alone — "ddhca" is dec/ddhca, "charv" is pep/charv. Three-part codes such as acs/acs1/spp must be given in full. The response echoes the resolved code. Dimension codes are vintage-specific, so the dataset and year must match the query the values are for.',
       ),
     year: z
       .number()
       .optional()
       .describe(
-        'Vintage year (default: latest available for the dataset). On SAIPE, SAHIE and BDS, year selects the estimate year.',
+        'Vintage year (default: latest available for the dataset). On SAIPE, SAHIE and BDS, year selects the estimate year. On eits/*, PERIOD lists one year at a time (default: the newest with data).',
       ),
     geography_level: z
       .string()
       .optional()
       .describe(
-        'Geography level for live enumeration (default: "us"). Codes can differ by level. Only levels whose dataset/year geography metadata permits a wildcard without concrete parents are supported, such as "county" on cbp. Dictionary lists remain dataset-wide and do not validate publication at this level.',
+        'Geography level for live enumeration, or for PERIOD on eits/* (default: "us"). Codes can differ by level. Only levels whose dataset/year geography metadata permits a wildcard without concrete parents are supported, such as "county" on cbp. Dictionary lists and every timeseries/qwi/sa list remain dataset-wide and do not validate publication at this level.',
       ),
     offset: z
       .number()
@@ -243,7 +260,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       ])
       .optional()
       .describe(
-        'Industry code to scope the enumeration by, for dimensions the Census publishes per industry. On ecnbasic, TAXSTAT and TYPOP return only the all-establishments row until a NAICS sector is named — pass a sector code such as "62" (Health Care) or "42" (Wholesale Trade) and the result is complete for that industry alone. cbp, ecnbasic, nonemp and timeseries/bds publish three sectors only as ranges — "31-33" manufacturing, "44-45" retail trade, and "48-49" transportation and warehousing — so a two-digit code inside one, such as "31", returns nothing. Ignored for dimensions with a published value list. Get sector codes by calling this tool on the dataset\'s own NAICS dimension. An empty string is treated as omitted.',
+        'Industry code to scope the enumeration by, for dimensions the Census publishes per industry. On ecnbasic, TAXSTAT and TYPOP return only the all-establishments row until a NAICS sector is named — pass a sector code such as "62" (Health Care) or "42" (Wholesale Trade) and the result is complete for that industry alone. cbp, ecnbasic, nonemp, abscs, absnesd and timeseries/bds publish three sectors only as ranges — "31-33" manufacturing, "44-45" retail trade, and "48-49" transportation and warehousing — so a two-digit code inside one, such as "31", returns nothing. Not applied to a dimension with a published value list or to the NAICS column itself, and the notice says so. Get sector codes by calling this tool on the dataset\'s own NAICS dimension. An empty string is treated as omitted.',
       ),
     limit: LIMIT.schema,
   }),
@@ -291,18 +308,18 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       .string()
       .optional()
       .describe(
-        'Effective live enumeration level. Absent for a dictionary list, which does not validate geography-specific publication.',
+        'Effective level of a live enumeration or a published_file list. Absent for a list from any other source, which does not validate geography-specific publication.',
       ),
     source: z
       .string()
       .describe(
-        'Where the codes came from. "dataset_catalog" lists supported estimate years on SAIPE, SAHIE and BDS, including years absent from the Census dictionary. "live_query" is a wildcard group-by against the data endpoint, which returns only codes the dataset publishes. "dataset_dictionary_verified" is the dataset\'s published value map with the codes it serves no rows for removed. Plain "dataset_dictionary" is that map unchecked — every code in it is declared by the dataset, but some of them return nothing at any geography, and the notice says why the check did not run.',
+        'Where the codes came from. "dataset_catalog" lists the years supported on SAIPE, SAHIE, BDS and timeseries/qwi/sa, including years absent from the Census dictionary. "lehd_label_file" is the LEHD label file of a timeseries/qwi/sa dimension, without the codes that dataset does not publish. "live_query" is a wildcard group-by against the data endpoint, which returns only codes the dataset publishes. "published_file" is the public file of an eits/* dataset, listing the periods of the year with data at the level. "dataset_dictionary_verified" is the dataset\'s published value map with the codes it serves no rows for removed. Plain "dataset_dictionary" is that map unchecked — every code in it is declared by the dataset, but some of them return nothing at any geography, and the notice says why the check did not run.',
       ),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when the list was truncated or a limit above 10,000 was served at 10,000, when query matched no published code, when codes from the dataset dictionary could not be checked against its published rows, or when the codes returned are complete only for a named industry rather than for the dimension as a whole. For a dimension that separates records, it names the filter-dimension defaults its codes were listed under, since another filter value can publish fewer of them.',
+        'Guidance when the list was truncated or a limit above 10,000 was served at 10,000, when query matched no published code, when codes from the dataset dictionary could not be checked against its published rows, or when the codes returned are complete only for a named industry rather than for the dimension as a whole. For a dimension that separates records, it names the filter-dimension defaults its codes were listed under, since another filter value can publish fewer of them. On eits/*, gives the span of the whole file. Also names the column NAICS was read as, the level a common or plural name in geography_level was read as, and a within_naics that was not applied.',
       ),
   },
   // The notice quotes the query and the labels of withheld codes.
@@ -312,7 +329,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'geography_not_supported',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An explicit live geography level is not listed by this dataset and year.',
+      when: 'An explicit geography level is not listed by this dataset and year.',
       recovery:
         'Call census_list_geographies for this dataset and year and choose a supported level.',
     },
@@ -356,9 +373,9 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'not_a_filter_dimension',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The code is neither a dimension the dataset filters on nor one that separates several records for one geography (such as pep/charv MONTH), so it takes no value list.',
+      when: 'The code is neither a dimension the dataset filters on nor one that separates several records for one geography (such as pep/charv MONTH or eits/* PERIOD), so it takes no value list.',
       recovery:
-        'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.',
+        'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH or eits/hv PERIOD. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.',
     },
     {
       reason: 'no_values',
@@ -370,7 +387,7 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Census API returned an error, was unreachable, explicit geography metadata was unavailable, or upstream work exceeded the shared 50-second call budget or the enumeration local 40-second ceiling across retries. A request the Census API refused outright, rather than failing transiently, is marked not retryable.',
+      when: 'Census API returned an error, was unreachable, an LEHD label file could not be read, explicit geography metadata was unavailable, or upstream work exceeded the shared 50-second call budget or the enumeration local 40-second ceiling across retries. A request the Census API refused outright, rather than failing transiently, is marked not retryable. Also raised when the file of an eits/* dataset fails to download or cannot be read.',
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -390,25 +407,36 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
   async handler(input, ctx) {
     const upstream = censusCallContext(ctx);
     const dataset = resolveDataset(input.dataset);
-    const year = input.year ?? latestYearOf(dataset);
+    const year = input.year ?? (await defaultYearOf(dataset, upstream));
     const { limit, clampNotice } = LIMIT.apply(ctx, input.limit);
     const offset = input.offset ?? 0;
-    const geographyLevel = input.geography_level?.trim().toLowerCase() || 'us';
-    // Every supported dataset names its dimensions in uppercase.
-    const predicate = input.predicate.trim().toUpperCase();
+    /** The level a live enumeration reads, set once its geography metadata has named it. */
+    let geographyLevel = 'us';
+    let levelNotice: string | undefined;
+    const asked = input.predicate.trim().toUpperCase();
+    const vintage: Vintage = { dataset, year };
+    const { renamed } = await readVintageInputs(
+      { predicates: {}, variables: [asked] },
+      vintage,
+      upstream,
+    );
+    const code = renamed.get(asked) ?? asked;
 
-    ctx.log.info('Listing predicate values', { predicate, dataset, year });
+    ctx.log.info('Listing predicate values', { predicate: code, dataset, year });
 
     const variableCacheService = getVariableCacheService();
-    const variable = await variableCacheService.findVariable(predicate, dataset, year, upstream);
+    const variable = await variableCacheService.findVariable(code, dataset, year, upstream);
 
     if (!variable) {
+      const hint = await unknownPredicateHint([code], vintage, upstream);
       throw ctx.fail(
         'predicate_not_supported',
-        `"${predicate}" is not a variable in ${dataset} (${year}).`,
-        { dataset, year, predicate },
+        `"${code}" is not a variable in ${dataset} (${year}).`,
+        { dataset, year, predicate: code, ...(hint && { recovery: { hint } }) },
       );
     }
+    // The dataset's own spelling, which is lowercase on the workforce series.
+    const predicate = variable.code;
 
     // The two kinds of dimension the data tools report, by the rules they report them by. GEOCOMP
     // is marked required on every dataset but selects a geography component rather than a
@@ -425,8 +453,11 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     // A dimension without a values.item map needs live enumeration, including early nonemp NAICS.
     let all: CensusPredicateValue[];
     let source: string;
+    /** The file the periods of an `eits/*` dataset came from. */
+    let indicators: IndicatorFile | undefined;
     /** The industry the live enumeration was scoped to, when within_naics applied. */
     let naicsScope: { code: string; value: string } | undefined;
+    const naicsValue = input.within_naics?.trim();
     /** Declared codes the dataset publishes no rows for — dropped from `all`, named in a notice. */
     let withheld: CensusPredicateValue[] = [];
     /** Why the declared codes were returned unchecked, when they were. */
@@ -436,7 +467,16 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     /** The dataset's own industry dimension, when it has one. */
     const naicsCode = dimensions.find((d) => NAICS_DIMENSION.test(d.code))?.code;
 
-    if (isEstimateSeries(dataset) && predicate === 'YEAR') {
+    // The workforce endpoint refuses the wildcard a live enumeration sends, and its dictionary holds
+    // no labels, so its codes come from LEHD's files.
+    const workforce = isWorkforceDataset(dataset)
+      ? await getCensusApiService().workforce.listDimension(predicate, vintage, upstream)
+      : undefined;
+
+    if (workforce) {
+      all = workforce.values;
+      source = workforce.source;
+    } else if (isEstimateSeries(dataset) && predicate === 'YEAR') {
       // SAIPE publishes more estimate years than its code list declares.
       all = (DATASET_AVAILABLE_YEARS[dataset] ?? []).map((value) => ({
         code: String(value),
@@ -468,7 +508,14 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       // The established national default needs no new metadata round trip; an explicit level
       // must be proven enumerable without parents before the wildcard request is sent.
       if (input.geography_level?.trim()) {
-        const check = await getCensusApiService().checkGeography(
+        const apiService = getCensusApiService();
+        const reading = readGeographyLevel(
+          input.geography_level,
+          (await apiService.fetchGeographyLevels(dataset, year, upstream)).map((l) => l.name),
+        );
+        geographyLevel = reading.level;
+        levelNotice = describeLevelReading(input.geography_level, reading, dataset);
+        const check = await apiService.checkGeography(
           {
             dataset,
             year,
@@ -479,10 +526,15 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
           upstream,
         );
         if (check.status === 'level_not_supported') {
+          const zipHint = zipLevelHint(geographyLevel, check.availableLevels, { dataset, year });
           throw ctx.fail(
             'geography_not_supported',
             levelNotSupportedMessage(geographyLevel, dataset, year, check.availableLevels),
-            { geographyLevel, availableLevels: check.availableLevels },
+            {
+              geographyLevel,
+              availableLevels: check.availableLevels,
+              ...(zipHint && { recovery: { hint: zipHint } }),
+            },
           );
         }
         if (check.status !== 'ok') {
@@ -513,21 +565,29 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
           );
         }
       }
-      const naicsValue = input.within_naics?.trim();
-      naicsScope = naicsCode && naicsValue ? { code: naicsCode, value: naicsValue } : undefined;
+      if (isIndicatorDataset(dataset)) {
+        indicators = await loadIndicatorFile(dataset, upstream);
+        all = publishedPeriods(indicators, year, geographyLevel);
+        source = 'published_file';
+      } else {
+        // The industry column cannot scope its own list: the Census API refuses it sent twice.
+        if (naicsCode && naicsCode !== predicate && naicsValue) {
+          naicsScope = { code: naicsCode, value: naicsValue };
+        }
 
-      all = await getCensusApiService().fetchPredicateValues(
-        {
-          dataset,
-          year,
-          code: predicate,
-          geographyLevel,
-          ...(variable.labelAttribute && { labelAttribute: variable.labelAttribute }),
-          ...(naicsScope && { naicsScope }),
-        },
-        upstream,
-      );
-      source = 'live_query';
+        all = await getCensusApiService().fetchPredicateValues(
+          {
+            dataset,
+            year,
+            code: predicate,
+            geographyLevel,
+            ...(variable.labelAttribute && { labelAttribute: variable.labelAttribute }),
+            ...(naicsScope && { naicsScope }),
+          },
+          upstream,
+        );
+        source = 'live_query';
+      }
     }
 
     if (all.length === 0) {
@@ -535,6 +595,8 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       let hint: string | undefined;
       if (dataset === 'nonemp' && year <= 2007 && geographyLevel === 'us') {
         hint = `Retry with geography_level: "state" to list ${predicate} codes published for states. The national request returned none.`;
+      } else if (indicators) {
+        hint = newestPeriodHint(indicators);
       } else if (naicsScope) {
         hint =
           describeNaicsSectorRange(dataset, year, 'within_naics', naicsScope.value) ||
@@ -560,11 +622,23 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
       truncated,
       source,
       ...(truncated && { nextOffset }),
-      ...(source === 'live_query' && { geography_level: geographyLevel }),
+      ...((source === 'live_query' || indicators) && { geography_level: geographyLevel }),
     });
 
-    const notices: string[] = [];
-    if (source === 'live_query') {
+    const renameNotice = describeRenamedInputs(new Map([[year, renamed]]));
+    const notices: string[] = [renameNotice, levelNotice].filter((text) => text !== undefined);
+    if (naicsValue && !naicsScope) {
+      notices.push(
+        NAICS_DIMENSION.test(predicate)
+          ? `within_naics was not applied: it scopes another dimension by industry, and ${predicate} is the industry column itself. Use query to narrow this list.`
+          : 'within_naics was not applied to this list.',
+      );
+    }
+    if (workforce) {
+      if (workforce.notice) notices.push(workforce.notice);
+      if (input.geography_level?.trim())
+        notices.push('geography_level was not applied: the list is the same at every level.');
+    } else if (source === 'live_query') {
       const recordDefaults = isRecordDimension(variable)
         ? describeRecordDefaults(
             predicate,
@@ -581,6 +655,11 @@ export const censusListPredicateValues = tool('census_list_predicate_values', {
     } else if (source === 'dataset_catalog') {
       notices.push(
         'These are estimate years for the series as a whole. Individual geographies can have fewer years. Use year or predicates.YEAR, or request YEAR in variables without a year filter to list all years at a geography.',
+      );
+    } else if (indicators) {
+      const { frequency, oldest, newest } = indicators;
+      notices.push(
+        `These are the ${frequency}s of ${year} with data at geography level "${geographyLevel}". The file runs ${oldest.code} through ${newest.code}, and a column can start later or stop sooner. Set year to list another year's.`,
       );
     } else if (input.geography_level?.trim()) {
       notices.push(

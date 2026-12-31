@@ -45,8 +45,8 @@ export interface CensusVariable {
   estimateCode?: string;
   /**
    * Flag column published beside this measure (e.g. "RCPTOT_F"), on the business datasets. A
-   * withheld value holds `0` in the measure and a symbol in this column, so the column has to be
-   * read for the number to mean anything. Present on numeric measures only.
+   * withheld value holds `0` (null on some vintages) in the measure and a symbol in this column, so
+   * the column has to be read for the number to mean anything. Present on numeric measures only.
    */
   flagAttribute?: string;
   /**

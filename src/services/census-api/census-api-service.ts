@@ -21,11 +21,14 @@ import {
 } from '@/mcp-server/tools/geoid-layout.js';
 import { CensusFiles, fileLevels, isFileDataset } from '@/services/census-files/census-files.js';
 import type { FileSource } from '@/services/census-files/file-source.js';
-import { nameWithState } from '@/services/geography/us-states.js';
+import type { IndicatorFile } from '@/services/census-files/indicator-file.js';
+import { resetIndicatorFiles } from '@/services/census-files/indicator-store.js';
+import { nameWithState, US_STATES } from '@/services/geography/us-states.js';
 import {
   censusDatasetUrl,
   geographyNameColumn,
   isEstimateSeries,
+  isWorkforceDataset,
 } from '@/services/variable-cache/estimate-series.js';
 import type { CensusGroup, CensusVariable } from '@/services/variable-cache/types.js';
 import {
@@ -37,6 +40,8 @@ import {
   knownAppliedFilterDefaults,
 } from '@/services/variable-cache/variable-cache-service.js';
 import { CODE_CHARACTERS, stripAroundCode } from '@/services/variable-cache/variable-search.js';
+import { WorkforceQueries, type WorkforceResult } from '@/services/workforce/workforce-queries.js';
+import { applyWorkforceStatus } from '@/services/workforce/workforce-status.js';
 import {
   type CensusRequestContext as Context,
   isCensusCallDeadline,
@@ -67,20 +72,23 @@ import {
  * Census answers oversized requests with either a 400 or a retryable 5xx. Plan all chunks first,
  * including the encoded get list, repeated predicates and key, so one bad member costs no requests.
  * A literal comma separates ucgids, while a comma in the for clause is percent-encoded.
+ * `maxMembers` caps the codes of one request where the dataset answers a longer list too slowly.
  */
 function dataUrls(
   prefix: string,
   members: string,
   separator: ',' | '%2C',
   suffix: string,
+  maxMembers = Number.POSITIVE_INFINITY,
 ): string[] {
   const room = 7400 - prefix.length - suffix.length;
   const encoded = members.split(',').map((member) => encodeURIComponent(member));
   const joined = encoded.join(separator);
-  if (joined.length <= room) return [`${prefix}${joined}${suffix}`];
+  if (joined.length <= room && encoded.length <= maxMembers) return [`${prefix}${joined}${suffix}`];
 
   const urls: string[] = [];
   let chunk = '';
+  let held = 0;
   for (const member of new Set(encoded)) {
     if (member.length > room || member === '*') {
       throw validationError(
@@ -94,14 +102,85 @@ function dataUrls(
         },
       );
     }
-    if (chunk && chunk.length + separator.length + member.length > room) {
+    if (chunk && (held === maxMembers || chunk.length + separator.length + member.length > room)) {
       urls.push(`${prefix}${chunk}${suffix}`);
       chunk = '';
+      held = 0;
     }
     chunk = chunk ? `${chunk}${separator}${member}` : member;
+    held += 1;
   }
   urls.push(`${prefix}${chunk}${suffix}`);
   return urls;
+}
+
+/** The 50 states and DC, every state `abscs` publishes (`territory-coverage.ts`). */
+const STATES_AND_DC = US_STATES.flatMap(({ fips }) => (Number(fips) < 60 ? [fips] : [])).join(',');
+
+/**
+ * The most states one `abscs` request names. The 2020 and 2021 vintages take 12 to 33 s to answer
+ * `state:*` or a list of all 51 codes, where one attempt gets 15 (`DATA_ATTEMPT_TIMEOUT_MS`), and 1
+ * to 6 s for each half of that list. 2022 to 2024 are near the limit too (11 to 14 s for `*`), and
+ * 2017 to 2019 answer either form within a second (api.census.gov, 2026-12-31). Levels inside a
+ * state are slow another way (`slowOwnerFilters`), and no level of `absnesd` is slow.
+ */
+const ABSCS_STATES_PER_REQUEST = 26;
+
+/** The `for=` clause of `geographyFips` at a level, as one or more request URLs. */
+function forUrls(
+  { dataset, geographyLevel }: { dataset: string; geographyLevel: string },
+  geographyFips: string,
+  prefix: string,
+  suffix: string,
+): string[] {
+  const split = dataset === 'abscs' && geographyLevel.trim().toLowerCase() === 'state';
+  return dataUrls(
+    `${prefix}&for=${encodeURIComponent(geographyLevel)}%3A`,
+    split && geographyFips.trim() === '*' ? STATES_AND_DC : geographyFips,
+    '%2C',
+    suffix,
+    split ? ABSCS_STATES_PER_REQUEST : undefined,
+  );
+}
+
+/** The code that counts every firm in each owner dimension of `abscs`. */
+const ABSCS_OWNER_TOTALS = [
+  ['SEX', '001'],
+  ['ETH_GROUP', '001'],
+  ['RACE_GROUP', '00'],
+  ['VET_GROUP', '001'],
+] as const;
+
+/**
+ * The owner dimensions a query of several `abscs` geographies in one state pins to a single group,
+ * each with its total's code. Alone, `RACE_GROUP=40` takes 23 to 43 s over a state's counties and
+ * past 60 over its economic places, on every attempt. Beside the total it takes under 2 s, as it
+ * does for `SEX=002` across every race (api.census.gov, 2022 to 2024, 2026-12-31). `queryData`
+ * therefore asks for both and drops the total's rows.
+ */
+function slowOwnerFilters(
+  params: { dataset: string; geographyFips: string; parentFips?: string },
+  predicates: Readonly<Record<string, string | readonly string[]>>,
+): (typeof ABSCS_OWNER_TOTALS)[number][] {
+  const { dataset, geographyFips, parentFips } = params;
+  if (dataset !== 'abscs' || !parentFips || parentFips === '*' || !/[*,]/.test(geographyFips))
+    return [];
+  return ABSCS_OWNER_TOTALS.filter(([code, total]) => {
+    const value = predicates[code];
+    const [only, ...others] = typeof value === 'string' ? [value] : (value ?? []);
+    return only !== undefined && others.length === 0 && only !== '*' && only !== total;
+  });
+}
+
+/** `raw` without the rows that hold the total of a dimension in `totals`. */
+function withoutTotals(
+  raw: CensusRawResponse,
+  totals: readonly (readonly [code: string, total: string])[],
+): CensusRawResponse {
+  const [header, ...rows] = raw;
+  if (!header || totals.length === 0) return raw;
+  const held = totals.map(([code, total]) => [header.indexOf(code), total] as const);
+  return [header, ...rows.filter((row) => held.every(([at, total]) => row[at] !== total))];
 }
 
 /** The Census API rejects a request whose `get=` list names more than this many columns. */
@@ -183,11 +262,13 @@ export function padFips(value: string | undefined, width: number): string | unde
 /**
  * Canonicalize caller variable codes to the uppercase form they are compared and deduplicated in.
  * The Census API matches `get=` case-sensitively — `b19013_001e` is a 400 — and every column is
- * uppercase except the comparison profiles' significance columns (`CP03_2024to2019_062SS`), so the
- * data tools pass these codes through `VariableCacheService.resolveSpellings` for the spelling the
- * request sends and the response is keyed by. No two columns collide once uppercased, so the
- * mapping is one-to-one. A blank code names no column, so it is dropped the way a blank scope input
- * is, and a repeat is dropped because the response is keyed by code and can hold each one once.
+ * uppercase except the comparison profiles' significance columns (`CP03_2024to2019_062SS`) and the
+ * Quarterly Workforce Indicators (`EmpEnd`), so the data tools pass these codes through
+ * `VariableCacheService.resolveSpellings` for the spelling the request sends and the response is
+ * keyed by. Three pairs of workforce measures are the only columns that collide once uppercased, and
+ * both spellings of each hold the same value. A blank code names no column, so it is dropped the way
+ * a blank scope input is, and a repeat is dropped because the response is keyed by code and can hold
+ * each one once.
  */
 export function normalizeVariableCodes(codes: readonly string[]): string[] {
   return [...new Set(codes.map((code) => code.trim().toUpperCase()).filter(Boolean))];
@@ -330,8 +411,9 @@ export function describeNotVariableCodes(texts: readonly string[]): {
 }
 
 /**
- * Canonicalize a caller's predicate map. Keys are uppercased, since no supported dataset defines a
- * lowercase variable and `naics2017` has exactly one meaning. Values are trimmed, and a blank value
+ * Canonicalize a caller's predicate map. Keys are uppercased, since `naics2017` has exactly one
+ * meaning, and `VariableCacheService.resolvePredicates` gives them the dataset's own spelling once its
+ * dictionary is loaded. Values are trimmed, and a blank value
  * is dropped: the Census API reads `NAICS2017=` as a group-by over every category, the same as
  * `*`, while a blank is what a form-based client sends for a field it left empty — and "blank is
  * treated as omitted" is the rule the scope inputs already follow.
@@ -377,7 +459,12 @@ export interface QueryColumns {
    * table rather than sent. Fitted in the order it lists codes.
    */
   annotationColumns?: Record<string, string>;
-  /** The district series uses SD_NAME for the geography column. */
+  /**
+   * Dimensions to name in `get=` for a row per category (`breakdownColumnsFor`), on a dataset that
+   * refuses a `*` predicate. The query cannot run without them, so they are required columns.
+   */
+  breakdownColumns?: readonly string[];
+  /** The district series uses SD_NAME for the geography column, and the workforce series has none. */
   dataset?: string;
   /** Label attribute per filter dimension the query left unset, keyed by dimension code. */
   defaultLabelColumns?: Record<string, string>;
@@ -393,7 +480,7 @@ export interface QueryColumns {
   /**
    * The columns a comparison's share (`denominator`) reads: its denominator, which also sits in
    * `variables` since every row returns it, and each part's margin of error (ACS) or flag column
-   * (cbp, ecnbasic, nonemp) where the dataset publishes one (`shareColumnsFor`). Required like the
+   * (the business datasets) where the dataset publishes one (`shareColumnsFor`). Required like the
    * caller's codes, and counted as columns the server adds whether or not the caller names them. A
    * margin column the caller did not name is read only to pair with its estimate, never returned.
    */
@@ -492,6 +579,20 @@ export function openEndedColumnsFor(
 }
 
 /**
+ * The dimensions a query breaks down by naming them in `get=`: each predicate set to `*` on the
+ * Quarterly Workforce Indicators, which answer the `*` itself with a 400. Listed codes are left out,
+ * since the API echoes those, and naming one as well makes it size the response by every category
+ * and refuse it.
+ */
+export function breakdownColumnsFor(
+  dataset: string,
+  predicates: Readonly<Record<string, string | readonly string[]>> = {},
+): string[] {
+  if (!isWorkforceDataset(dataset)) return [];
+  return Object.keys(predicates).filter((code) => predicates[code] === '*');
+}
+
+/**
  * The `get=` list a query sends, in order. `queryData` builds its request from this and
  * `planQueryColumns` counts it, so the count cannot drift from what goes over the wire.
  *
@@ -502,12 +603,14 @@ export function openEndedColumnsFor(
  */
 export function getColumnsFor(columns: QueryColumns, includeVtd = false): string[] {
   const returned = new Set(columns.group?.columns);
+  const name = columns.dataset ? geographyNameColumn(columns.dataset) : 'NAME';
   const sent = new Set([
-    columns.dataset ? geographyNameColumn(columns.dataset) : 'NAME',
+    ...(name ? [name] : []),
     ...codesSentFor(columns),
     ...(columns.shareColumns ?? []),
     ...Object.values(columns.defaultLabelColumns ?? {}),
     ...Object.entries(columns.recordColumns ?? {}).flat(),
+    ...(columns.breakdownColumns ?? []),
     ...(columns.wildcardColumns ?? []).flatMap((w) => (w.labelColumn ? [w.labelColumn] : [])),
     ...Object.values(columns.flagColumns ?? {}),
     ...Object.values(columns.annotationColumns ?? {}).filter((column) => !returned.has(column)),
@@ -546,6 +649,11 @@ export type ColumnPlan =
       unlabelledWildcards: string[];
       /** Measures whose flag column did not fit — a withheld value among them cannot be told apart. */
       uncheckedFlags: string[];
+      /**
+       * Set where a withheld measure is null rather than `0`, so an unread flag column hides the
+       * reason and any distortion, never the withholding.
+       */
+      withheldAsNull?: true;
       /** Annotation columns that fit or a requested table returns, when any was asked for. */
       annotationColumns?: Record<string, string>;
       /**
@@ -652,6 +760,7 @@ export function planQueryColumns(columns: QueryColumns): ColumnPlan {
     flagColumns: fittedFlags,
     unlabelledWildcards,
     uncheckedFlags,
+    ...(columns.dataset && isWorkforceDataset(columns.dataset) && { withheldAsNull: true }),
     ...(Object.keys(fittedAnnotations).length > 0 && { annotationColumns: fittedAnnotations }),
     ...(uncheckedAnnotations.length > 0 && { uncheckedAnnotations }),
     codeRoom: GET_COLUMN_LIMIT - addedColumns.length - labelColumns.size,
@@ -663,13 +772,17 @@ export function planQueryColumns(columns: QueryColumns): ColumnPlan {
  * `requested` counts the codes the request names one by one (`codesSentFor`); beside a table
  * (`group`), the codes it returns are not among them, and the wording says so. A share's columns
  * (`shareColumns`) are not among them either, wherever the caller lists them, and are named apart.
+ * A file `dataset` sends the Census API nothing, so there the maximum is this server's own.
  */
 export function describeColumnLimit(
   requested: number,
   plan: { maxVariables: number; addedColumns: string[]; shareColumns?: string[] },
   group?: string,
+  dataset?: string,
 ): string {
   const share = plan.shareColumns ?? [];
+  if (dataset && isFileDataset(dataset))
+    return `${requested} variable codes requested${share.length > 0 ? ` besides the denominator ${share.join(', ')}` : ''}, but one ${dataset} call carries at most ${plan.maxVariables}${share.length > 0 ? ' beside it' : ''}.`;
   const [name, ...rest] = plan.addedColumns;
   const added = rest.filter((column) => !share.includes(column));
   const addedPart =
@@ -684,18 +797,24 @@ export function describeColumnLimit(
   const uncounted = group
     ? ' The table itself, and any code listed in variables that it returns, are not counted.'
     : '';
-  return `${requested} variable codes requested${beside}, but this query can carry at most ${plan.maxVariables}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request, and every query also sends ${name}${addedPart}${sharePart}.${uncounted}`;
+  const limit = `${requested} variable codes requested${beside}, but this query can carry at most ${plan.maxVariables}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request`;
+  if (name === 'NAME' || name === 'SD_NAME')
+    return `${limit}, and every query also sends ${name}${addedPart}${sharePart}.${uncounted}`;
+  // The workforce series has no name column, so a query can add nothing at all.
+  const sent = plan.addedColumns.length > 0;
+  return `${limit}${sent ? `, and this query also sends ${CONJUNCTION.format(plan.addedColumns)}` : ''}.${uncounted}`;
 }
 
 /**
  * Word what the column limit left out of a query that still ran, or `undefined` when nothing was.
- * A missing flag column is the serious one: a value the Census withheld reads as a real `0`
- * without it, so the codes it covers are named. So are the codes whose annotation column did not
+ * A missing flag column is the serious one: a value the Census withheld reads as a real `0`, or as
+ * an empty cell, without it, so the codes it covers are named. So are the codes whose annotation column did not
  * fit, since an open-ended estimate among them can read as an exact figure. Each names how many
  * codes a call like this one checks or labels (`codeRoom`), so one retry is enough.
  */
 export function describeColumnBudget(plan: {
   uncheckedFlags: string[];
+  withheldAsNull?: true;
   unlabelledWildcards: string[];
   uncheckedAnnotations?: string[];
   codeRoom: number;
@@ -705,8 +824,11 @@ export function describeColumnBudget(plan: {
     `Query those codes in calls of at most ${Math.floor(plan.codeRoom / 2)} to check them: a call like this one has ${plan.codeRoom} of the ${GET_COLUMN_LIMIT} columns for codes, and each of those codes takes two, itself and ${column}, where any other code takes one.`;
   const parts: string[] = [];
   if (plan.uncheckedFlags.length > 0) {
+    const unread = plan.withheldAsNull
+      ? 'a null there comes without its reason, and a value the Census distorted is not marked'
+      : 'a value the Census withheld there reads as 0 or as an empty cell rather than as withheld';
     parts.push(
-      `Flags were not checked for ${plan.uncheckedFlags.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for their flag columns, so a value the Census withheld there reads as 0 rather than as withheld. ${recipe('its flag column')}`,
+      `Flags were not checked for ${plan.uncheckedFlags.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for their flag columns, so ${unread}. ${recipe('its flag column')}`,
     );
   }
   const unchecked = plan.uncheckedAnnotations ?? [];
@@ -854,12 +976,13 @@ function readValue(
 
 /**
  * Apply the business-dataset flag published beside a measure. A withheld cell holds `0` in the
- * measure, so the flag is the only thing that separates it from a real zero: a withholding symbol
- * replaces the number with a suppression, and an annotating one (revised, a high relative standard
- * error) keeps the figure and rides along with it. A range symbol (a noise or data-quality band)
- * beside a `0` is the value a range column publishes, so the zero is a placeholder and the band is
- * reported in its place; beside a nonzero figure it annotates. A symbol with no published meaning
- * is treated as withholding — reading its zero as a measurement is the failure this exists to stop.
+ * measure, or null on some vintages (`CENSUS_FLAGS`), so the flag is the only thing that separates
+ * it from a real zero or an empty cell: a withholding symbol replaces the number with a suppression,
+ * and an annotating one (revised, a high relative standard error) keeps the figure and rides along
+ * with it. A range symbol (a noise or data-quality band) beside a `0` or a null is the value a range
+ * column publishes, so that cell is a placeholder and the band is reported in its place; beside a
+ * nonzero figure it annotates. A symbol with no published meaning is treated as withholding —
+ * reading its zero as a measurement is the failure this exists to stop.
  */
 function applyFlag(
   value: CensusVariableValue,
@@ -1019,18 +1142,37 @@ function judgeEntry(
   return { ...changes, check: { status: 'ok', acceptedParents: required } };
 }
 
-/** Route keyless downloads before the API key check, retaining provenance independently of rows. */
+/**
+ * Route keyless downloads before the API key check, retaining provenance independently of rows, and
+ * the workforce series through the names and labels its endpoint leaves out.
+ */
 export async function queryDataWithSources(
   service: CensusApiService,
   params: Parameters<CensusApiService['queryData']>[0],
   ctx: Context,
-): Promise<{ rows: CensusDataRow[]; sources?: FileSource[]; stateHasRows?: boolean }> {
+): Promise<
+  { sources?: FileSource[]; stateHasRows?: boolean; indicators?: IndicatorFile } & Pick<
+    WorkforceResult,
+    'rows'
+  > &
+    Partial<WorkforceResult>
+> {
   if (isFileDataset(params.dataset)) return service.files.query(params.dataset, params, ctx);
+  if (isWorkforceDataset(params.dataset)) return service.workforce.query(params, ctx);
   return { rows: await service.queryData(params, ctx) };
+}
+
+/**
+ * A response with each distinct row once. A workforce breakdown repeats its total row, every column
+ * alike, and each row carries its geography, quarter and categories, so equal rows are one record.
+ */
+function distinctRows(raw: CensusRawResponse): CensusRawResponse {
+  return [...new Map(raw.map((row) => [JSON.stringify(row), row])).values()];
 }
 
 export class CensusApiService {
   readonly files = new CensusFiles();
+  readonly workforce = new WorkforceQueries(this);
 
   /** geography.json per dataset+year — bounded by entry count, estimated bytes, and discovery TTL. */
   private readonly geographyLevelsCache = new BoundedCache<CensusGeographyLevel[]>({
@@ -1101,12 +1243,22 @@ export class CensusApiService {
        * writes rather than as numbers. They change nothing in the request.
        */
       codeColumns?: readonly string[];
+      /**
+       * False leaves the sibling-dataset lookup off an unknown-code rejection, for a caller that
+       * asks again without the code and so shows no recovery for it.
+       */
+      siblingLookup?: boolean;
       dataset: string;
       year: number;
+      /** The `time` a workforce request sends, when it is more than the four quarters of `year`. */
+      time?: string;
+      /** Time every attempt gets together, for a query the caller can answer without. */
+      deadlineMs?: number;
     },
     ctx: Context,
   ): Promise<CensusDataRow[]> {
     const censusApiKey = this.requireApiKey();
+    const workforce = isWorkforceDataset(params.dataset);
 
     /**
      * Beyond the caller's codes, `get=` carries: the label attribute of each filter dimension the
@@ -1116,10 +1268,21 @@ export class CensusApiService {
      * rows come back; the label column of each wildcarded dimension, whose code the API already
      * echoes; each measure's flag column; each ACS median's, quartile's, or quintile upper limit's
      * annotation column a requested table does not already return; and `group(<ID>)` for a table
-     * requested whole.
+     * requested whole. On the workforce series it also names each dimension set to `*`.
      */
     const directVtd = needsDirectVtd(params.dataset, params.year, params.ucgid);
-    const columns = getColumnsFor(params, directVtd && params.vtdPublished !== false);
+    const predicates = params.predicates ?? {};
+    const breakdownColumns = breakdownColumnsFor(params.dataset, predicates);
+    const listed = getColumnsFor(
+      { ...params, breakdownColumns },
+      directVtd && params.vtdPublished !== false,
+    );
+    // A workforce dimension that a predicate pins is echoed on every row, so naming it as well only
+    // enlarges the response the API sizes against its cell limit.
+    const unpinned = workforce
+      ? listed.filter((code) => !Object.hasOwn(predicates, code) || breakdownColumns.includes(code))
+      : listed;
+    const columns = unpinned.length > 0 ? unpinned : listed;
     const varList = columns.join(',');
 
     // Build compound in= clause, outermost scope first: state, then county, then tract.
@@ -1131,25 +1294,24 @@ export class CensusApiService {
       if (params.tractFips) inClause += `%20tract:${params.tractFips}`;
     }
 
-    const predicateKeys = Object.keys(params.predicates ?? {});
-    const predicateClause = Object.entries(params.predicates ?? {})
+    const predicateKeys = Object.keys(predicates);
+    const time = workforce ? `&time=${encodeURIComponent(params.time ?? params.year)}` : '';
+    const predicateClause = Object.entries(predicates)
+      .filter(([key]) => !breakdownColumns.includes(key))
       .flatMap(([key, value]) =>
         (typeof value === 'string' ? [value] : value).map(
           (code) => `&${encodeURIComponent(key)}=${encodeURIComponent(code)}`,
         ),
       )
       .join('');
+    const ownerTotals = slowOwnerFilters(params, predicates);
+    const ownerClause = ownerTotals.map(([code, total]) => `&${code}=${total}`).join('');
 
     const base = `${censusDatasetUrl(params.dataset, params.year)}?get=${encodeURIComponent(varList)}`;
-    const suffix = `${predicateClause}&key=${censusApiKey}`;
+    const suffix = `${time}${predicateClause}${ownerClause}&key=${censusApiKey}`;
     const urls = params.ucgid
       ? dataUrls(`${base}&ucgid=`, params.ucgid, ',', suffix)
-      : dataUrls(
-          `${base}&for=${encodeURIComponent(params.geographyLevel)}%3A`,
-          params.geographyFips,
-          '%2C',
-          `${inClause}${suffix}`,
-        );
+      : forUrls(params, params.geographyFips, base, `${inClause}${suffix}`);
 
     ctx.log.debug('Census API query', {
       dataset: params.dataset,
@@ -1162,45 +1324,70 @@ export class CensusApiService {
     });
 
     const rows: CensusDataRow[] = [];
-    const deadline = Date.now() + DATA_REQUEST_DEADLINE_MS;
+    const deadline = Date.now() + (params.deadlineMs ?? DATA_REQUEST_DEADLINE_MS);
     for (const url of urls) {
-      const raw = await withCensusRetry(
-        async ({ signal, remainingMs }) => {
-          let response: Response;
-          try {
-            response = await fetchWithTimeout(
-              url,
-              Math.min(DATA_ATTEMPT_TIMEOUT_MS, remainingMs),
-              ctx as unknown as RequestContext,
-              { signal },
-            );
-          } catch (error) {
-            throw censusHttpError(error, {
-              dataset: params.dataset,
-              year: params.year,
-              availableYears: DATASET_AVAILABLE_YEARS[params.dataset],
-              requestedCodes: params.variables,
-            });
-          }
-          return parseDataBody(response.status, await readCensusText(response, ctx));
-        },
-        {
-          operation: 'CensusApiService.queryData',
-          context: ctx as unknown as RequestContext,
-          baseDelayMs: 1000,
-          signal: ctx.signal,
-          deadlineMs: Math.max(1, deadline - Date.now()),
-        },
-        ctx,
+      const raw = await this.requestData(
+        url,
         params,
+        { operation: 'CensusApiService.queryData', deadline, signal: ctx.signal },
+        ctx,
       ).catch(async (error: unknown) => {
-        throw await this.pointAtSibling(error, params, ctx);
+        throw params.siblingLookup === false
+          ? error
+          : await this.pointAtSibling(error, params, ctx);
       });
-      const batch = this.parseResponse(raw, params, columns, directVtd, ctx);
+      const distinct = workforce ? distinctRows(raw) : withoutTotals(raw, ownerTotals);
+      const batch = this.parseResponse(distinct, params, columns, directVtd, ctx);
       if (urls.length === 1) return batch;
       for (const row of batch) rows.push(row);
     }
     return rows;
+  }
+
+  /**
+   * One data-endpoint exchange, retried until `deadline`, which the requests of one call share. A
+   * request that matched nothing is an empty array (`parseDataBody`).
+   */
+  private requestData(
+    url: string,
+    scope: { dataset: string; year: number; variables?: string[]; group?: { readonly id: string } },
+    {
+      operation,
+      deadline,
+      signal: callerSignal,
+    }: { operation: string; deadline: number; signal: AbortSignal },
+    ctx: Context,
+  ): Promise<CensusRawResponse> {
+    return withCensusRetry(
+      async ({ signal, remainingMs }) => {
+        let response: Response;
+        try {
+          response = await fetchWithTimeout(
+            url,
+            Math.min(DATA_ATTEMPT_TIMEOUT_MS, remainingMs),
+            ctx as unknown as RequestContext,
+            { signal },
+          );
+        } catch (error) {
+          throw censusHttpError(error, {
+            dataset: scope.dataset,
+            year: scope.year,
+            availableYears: DATASET_AVAILABLE_YEARS[scope.dataset],
+            ...(scope.variables && { requestedCodes: scope.variables }),
+          });
+        }
+        return parseDataBody(response.status, await readCensusText(response, ctx));
+      },
+      {
+        operation,
+        context: ctx as unknown as RequestContext,
+        baseDelayMs: 1000,
+        signal: callerSignal,
+        deadlineMs: Math.max(1, deadline - Date.now()),
+      },
+      ctx,
+      scope,
+    );
   }
 
   /**
@@ -1344,7 +1531,8 @@ export class CensusApiService {
     ctx: Context,
   ): Promise<CensusGeographyLevel[]> {
     if (isFileDataset(dataset)) return fileLevels(dataset, year);
-    const cacheKey = `${dataset}|${year}`;
+    // A workforce call loads each of its years apart, and one document describes them all.
+    const cacheKey = isWorkforceDataset(dataset) ? dataset : `${dataset}|${year}`;
     const cached = this.geographyLevelsCache.get(cacheKey);
     if (cached !== undefined) {
       ctx.log.debug('Geography levels cache hit', { dataset, year });
@@ -1399,14 +1587,19 @@ export class CensusApiService {
           });
         }
 
-        const obj = parsed as { fips?: CensusGeographyLevel[] };
+        const obj = parsed as {
+          fips?: Array<Omit<CensusGeographyLevel, 'wildcard'> & { wildcard?: string[] | false }>;
+        };
+        // The workforce series writes "no parent takes a wildcard" as false.
+        const published = (obj.fips ?? []).map(({ wildcard, ...level }) => ({
+          ...level,
+          ...(wildcard && { wildcard }),
+        }));
         // District geography.json spans every year. Administrative areas begin in 2021.
         if (dataset === 'timeseries/poverty/saipe/schdist' && year < 2021) {
-          return (obj.fips ?? []).filter(
-            (level) => level.name !== 'school district administrative area',
-          );
+          return published.filter((level) => level.name !== 'school district administrative area');
         }
-        return obj.fips ?? [];
+        return published;
       },
       {
         operation: 'CensusApiService.fetchGeographyLevels',
@@ -1491,8 +1684,12 @@ export class CensusApiService {
     const filter = enumerateYears
       ? ''
       : `&${encodeURIComponent(params.code)}=*${series ? `&YEAR=${params.year}` : ''}`;
-    const forClause = `${geographyLevel}:${geographyLevel === 'us' ? '1' : '*'}`;
-    const url = `${censusDatasetUrl(params.dataset, params.year)}?get=${encodeURIComponent(getColumn)}${filter}${scopeClause}&for=${encodeURIComponent(forClause)}&key=${censusApiKey}`;
+    const urls = forUrls(
+      { dataset: params.dataset, geographyLevel },
+      geographyLevel === 'us' ? '1' : '*',
+      `${censusDatasetUrl(params.dataset, params.year)}?get=${encodeURIComponent(getColumn)}${filter}${scopeClause}`,
+      `&key=${censusApiKey}`,
+    );
 
     ctx.log.debug('Enumerating predicate values', {
       dataset: params.dataset,
@@ -1500,54 +1697,33 @@ export class CensusApiService {
       code: params.code,
     });
 
-    const raw = await withCensusRetry(
-      async ({ signal, remainingMs }) => {
-        let response: Response;
-        try {
-          response = await fetchWithTimeout(
-            url,
-            Math.min(DATA_ATTEMPT_TIMEOUT_MS, remainingMs),
-            ctx as unknown as RequestContext,
-            { signal },
-          );
-        } catch (error) {
-          throw censusHttpError(error, {
-            dataset: params.dataset,
-            year: params.year,
-            availableYears: DATASET_AVAILABLE_YEARS[params.dataset],
-          });
-        }
-        // A dimension with nothing to enumerate under this scope answers 204 with no body.
-        return parseDataBody(response.status, await readCensusText(response, ctx));
-      },
-      {
-        operation: 'CensusApiService.fetchPredicateValues',
-        context: ctx as unknown as RequestContext,
-        baseDelayMs: 1000,
-        signal: params.signal ? AbortSignal.any([ctx.signal, params.signal]) : ctx.signal,
-        deadlineMs: params.deadlineMs ?? DATA_REQUEST_DEADLINE_MS,
-      },
-      ctx,
-      params,
-    );
-
     const values: CensusPredicateValue[] = [];
-    if (raw.length > 1) {
-      const headers = raw[0] as string[];
+    const seen = new Set<string>();
+    const deadline = Date.now() + (params.deadlineMs ?? DATA_REQUEST_DEADLINE_MS);
+    for (const url of urls) {
+      // A dimension with nothing to enumerate under this scope answers 204 with no body.
+      const [headers = [], ...rows] = await this.requestData(
+        url,
+        params,
+        {
+          operation: 'CensusApiService.fetchPredicateValues',
+          deadline,
+          signal: params.signal ? AbortSignal.any([ctx.signal, params.signal]) : ctx.signal,
+        },
+        ctx,
+      );
       const codeIdx = headers.indexOf(params.code);
       const labelIdx = params.labelAttribute ? headers.indexOf(params.labelAttribute) : -1;
-      const seen = new Set<string>();
 
-      for (let i = 1; i < raw.length; i++) {
-        const row = raw[i] as string[];
+      for (const row of rows) {
         const code = codeIdx >= 0 ? (row[codeIdx] ?? '') : '';
         // A wildcarded dimension repeats codes across the other dimensions' rows.
         if (!code || seen.has(code)) continue;
         seen.add(code);
         values.push({ code, label: (labelIdx >= 0 ? row[labelIdx] : undefined) || code });
       }
-      values.sort((a, b) => a.code.localeCompare(b.code));
     }
+    values.sort((a, b) => a.code.localeCompare(b.code));
 
     this.predicateValuesCache.set(cacheKey, values);
     ctx.log.info('Predicate values enumerated', { code: params.code, valueCount: values.length });
@@ -1569,7 +1745,12 @@ export class CensusApiService {
     const recordColumns = params.recordColumns ?? {};
     const flagColumns = params.flagColumns ?? {};
     const codeColumns = new Set(params.codeColumns);
-    const nameIdx = headers.indexOf(geographyNameColumn(params.dataset));
+    const workforce = isWorkforceDataset(params.dataset);
+    const nameColumn = geographyNameColumn(params.dataset);
+    const nameIdx = nameColumn ? headers.indexOf(nameColumn) : -1;
+    // The workforce series echoes the quarter of each row here, whatever period was asked for.
+    const timeIdx = workforce ? headers.indexOf('time') : -1;
+    const withFlag = workforce ? applyWorkforceStatus : applyFlag;
     // The Census API echoes the level name in its own casing, so match it the way
     // checkGeography does rather than requiring the caller's exact spelling.
     const geoTarget = params.geographyLevel.trim().toLowerCase();
@@ -1579,7 +1760,7 @@ export class CensusApiService {
     const geoIdx = headers.findIndex((h) => h.toLowerCase() === geoTarget);
     const ucgidIdx = params.ucgid ? headers.indexOf('ucgid') : -1;
     const vtdIdx = directVtd ? headers.indexOf('VTD') : -1;
-    const localWidth = geoidLayout(geoTarget)?.codeWidth;
+    const localWidth = geoidLayout(geoTarget, params)?.codeWidth;
     const shortWidth = shortGeoidWidth(geoTarget, params);
 
     // The Census API appends one column per geography level in the resolved hierarchy —
@@ -1592,6 +1773,7 @@ export class CensusApiService {
       ...columns,
       ...(params.group?.columns ?? []),
       ...Object.keys(params.predicates ?? {}),
+      ...(workforce ? ['time'] : []),
     ]);
     const geoColumnIdxs = headers.flatMap((header, idx) =>
       nonGeoColumns.has(header) ? [] : [idx],
@@ -1706,7 +1888,7 @@ export class CensusApiService {
         const rawValue = row[idx] ?? null;
         rawValues.set(varCode, rawValue);
         const value = readValue(rawValue, column);
-        variables[varCode] = flagIdx >= 0 ? applyFlag(value, row[flagIdx]) : value;
+        variables[varCode] = flagIdx >= 0 ? withFlag(value, row[flagIdx]) : value;
       }
       const margins = new Map<string, CensusVariableValue>();
       for (const [code, idx] of marginIdxs) {
@@ -1794,6 +1976,11 @@ export class CensusApiService {
       }
 
       const record: Record<string, { code: string; label: string }> = {};
+      const [, year, quarter] = /^(\d{4})-Q([1-4])$/.exec(row[timeIdx] ?? '') ?? [];
+      if (year && quarter) {
+        record.year = { code: year, label: year };
+        record.quarter = { code: quarter, label: quarter };
+      }
       for (const [code, codeIdx, labelIdx] of recordIdxs) {
         const value = row[codeIdx];
         if (value) record[code] = { code: value, label: (labelIdx >= 0 && row[labelIdx]) || value };
@@ -1820,6 +2007,7 @@ export class CensusApiService {
 let _service: CensusApiService | undefined;
 
 export function initCensusApiService(): void {
+  resetIndicatorFiles();
   _service = new CensusApiService();
 }
 

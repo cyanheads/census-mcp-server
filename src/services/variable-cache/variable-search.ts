@@ -114,13 +114,15 @@ export function codeToken(query: string): string | undefined {
 
 /**
  * True for a token shaped like a Census code: a letter, then letters, digits, and underscores, with
- * at least one digit or underscore. A number (`2020`, `65`) or a hyphenated word (`covid-19`) is a
- * keyword, never a code. Letter-only words (`AGE`, `SEX`, `STATE`) are column codes on some
+ * at least one digit or underscore, or a digit first and an underscore after it, as the retail codes
+ * of `eits/marts` have (`44X72_SM_SA`). A number (`2020`, `65`) or a hyphenated word (`covid-19`) is
+ * a keyword, never a code. Letter-only words (`AGE`, `SEX`, `STATE`) are column codes on some
  * datasets and ordinary keywords everywhere, so `rankVariables` reads such a token as a code only
  * when no keyword matched it, or when it was typed in the code's own uppercase spelling.
  */
 export function looksLikeCode(token: string): boolean {
-  return /^\p{L}[\p{L}\p{N}_]*$/u.test(token) && /[\d_]/.test(token);
+  const mark = /^\p{L}/u.test(token) ? /[\d_]/ : /_/;
+  return /^[\p{L}\p{N}][\p{L}\p{N}_]*$/u.test(token) && mark.test(token);
 }
 
 const byCodeString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -230,13 +232,19 @@ const Placement = {
   TermsOnly: 4,
 } as const;
 
+/** The concept variables.json gives each status column of the Quarterly Workforce Indicators. */
+const WORKFORCE_STATUS_CONCEPT = 'QWI Status Flag';
+
 interface Candidate {
   code: string;
   conceptLength: number;
   depth: number;
   /** Matched query words the variable holds only in another form than the one typed. */
   foldedOnly: number;
-  /** In a Puerto Rico–only table or a `B99` allocation table (see `rankVariables`). */
+  /**
+   * In a Puerto Rico–only table or a `B99` allocation table (see `rankVariables`), or a status flag
+   * of the Quarterly Workforce Indicators.
+   */
   narrowTable: boolean;
   placement: (typeof Placement)[keyof typeof Placement];
 }
@@ -281,8 +289,9 @@ interface Candidate {
  * cover Puerto Rico alone or count imputed answers, and their concepts run shorter than the
  * national table's ("Nativity in Puerto Rico" beside "Nativity in the United States"), so without
  * the fourth key they lead common queries; placement still puts one first when the query names it
- * ("nativity in puerto rico"). The last key puts an estimate ahead of its tied margin of error,
- * since `…E` sorts before `…M`.
+ * ("nativity in puerto rico"). It also ranks a workforce status flag ("Flag for Turnover (Stable)",
+ * which the data tools read by themselves) after the measure it describes. The last key puts an
+ * estimate ahead of its tied margin of error, since `…E` sorts before `…M`.
  */
 export function rankVariables(
   variables: ReadonlyMap<string, CensusVariable> | CompactVariableSource,
@@ -399,7 +408,9 @@ export function rankVariables(
       foldedOnly,
       placement,
       depth: segments.length,
-      narrowTable: table !== undefined && (isPuertoRicoTable(table) || table.startsWith('B99')),
+      narrowTable:
+        varConcept === WORKFORCE_STATUS_CONCEPT ||
+        (table !== undefined && (isPuertoRicoTable(table) || table.startsWith('B99'))),
       conceptLength: varConcept?.length ?? 0,
     };
     tier.push(candidate);

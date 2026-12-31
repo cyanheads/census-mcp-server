@@ -404,7 +404,7 @@ describe('state postal code and name preprocessing (#164)', () => {
 
     expect(compareWithin).toEqual({
       description:
-        'State FIPS to constrain results (e.g., "53" to compare counties or tracts within WA only). Omit to compare all geographies at the level nationally. Use census_resolve_geography to get state_fips. Pass "*" to span every state on the levels whose hierarchy lets "*" stand in for the state, such as county and place; tract, block group, and county subdivision need one state. An empty string is treated as omitted.',
+        'State FIPS to constrain results (e.g., "53" to compare counties or tracts within WA only). Omit to compare all geographies at the level nationally. Use census_resolve_geography to get state_fips. Pass "*" to span every state on the levels whose hierarchy lets "*" stand in for the state, such as county and place; tract, block group, and county subdivision need one state, as does every level below the state on timeseries/qwi/sa, metro areas included. An empty string is treated as omitted.',
       anyOf: [
         { type: 'string', const: '' },
         {
@@ -728,6 +728,66 @@ describe('input aliases (#99)', () => {
     expect(isError).toBe(true);
     expect(data.reason).toBe('county_scope_unsupported');
     expect(data.geographyType).toBe('place');
+  });
+
+  it.each([
+    ['zcta', 'zip code tabulation area'],
+    [' ZCTAs ', 'zip code tabulation area'],
+    ['msa', 'metropolitan statistical area/micropolitan statistical area'],
+    ['csa', 'combined statistical area'],
+    ['consolidated cities', 'consolidated city'],
+    ['economic_place', 'economic place'],
+    // Read by the framework's option repair before the enum sat behind a preprocess.
+    [' Place ', 'place'],
+    ['PLACE', 'place'],
+  ])('census_resolve_geography reads geography_type %j as %j (#206)', async (sent, type) => {
+    // None of these levels takes a county_fips, so the call is refused with the type it was read as.
+    for (const key of ['geography_type', 'geography_level']) {
+      const { data } = errorOf(
+        await runToolContract(censusResolveGeography, {
+          name: 'Seattle',
+          [key]: sent,
+          county_fips: '033',
+        } as never),
+      );
+      expect(data).toMatchObject({ reason: 'county_scope_unsupported', geographyType: type });
+    }
+  });
+
+  it.each(['zip', 'zip code', 'nation', 'city', 'school districts (unified)', true])(
+    'census_resolve_geography still refuses geography_type %j with the types it takes (#206)',
+    async (geography_type) => {
+      const { code, text } = errorOf(
+        await runToolContract(censusResolveGeography, { name: '98101', geography_type } as never),
+      );
+      expect(code).toBe(INVALID_PARAMS);
+      expect(text).toContain('"zip code tabulation area"');
+      expect(text).toContain('"economic place"');
+    },
+  );
+
+  it('advertises geography_type as the same closed list, aliases left out (#206)', () => {
+    const schema = censusResolveGeography.input.toJSONSchema() as {
+      properties: Record<string, Record<string, unknown>>;
+      required: string[];
+    };
+    const { description: _description, ...shape } = schema.properties.geography_type ?? {};
+    expect(shape).toEqual({
+      type: 'string',
+      enum: [
+        'state',
+        'county',
+        'county subdivision',
+        'place',
+        'tract',
+        'metropolitan statistical area/micropolitan statistical area',
+        'combined statistical area',
+        'consolidated city',
+        'zip code tabulation area',
+        'economic place',
+      ],
+    });
+    expect(schema.required).toEqual(['name']);
   });
 
   it.each(

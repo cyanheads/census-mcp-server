@@ -43,6 +43,8 @@ beforeEach(async () => {
   vi.mocked(getCensusApiService).mockReturnValue({
     fetchPredicateValues: mockFetchPredicateValues,
     checkGeography: mockCheckGeography,
+    // No geography metadata, so a level is read as typed.
+    fetchGeographyLevels: vi.fn(async () => []),
   } as never);
 
   const { getVariableCacheService } = await import(
@@ -52,6 +54,8 @@ beforeEach(async () => {
     findVariable: mockFindVariable,
     getFilterDimensions: mockGetFilterDimensions,
     findPublicationProbes: mockFindPublicationProbes,
+    // Default: the dataset publishes no industry column.
+    findIndustryColumn: vi.fn(async () => undefined),
   } as never);
 
   mockGetFilterDimensions.mockResolvedValue([]);
@@ -1116,7 +1120,7 @@ describe('censusListPredicateValues — dimensions that separate records (#131)'
 
     const message = `"${code}" is not a dimension pep/charv (2025) filters on, nor one that separates several records for one geography.`;
     const hint =
-      'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.';
+      'Pass a dimension the dataset filters on, or one its rows split on such as pep/charv MONTH or eits/hv PERIOD. The response notice of census_query_data names every dimension a dataset declares, and census_get_variable confirms what a code is.';
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: {

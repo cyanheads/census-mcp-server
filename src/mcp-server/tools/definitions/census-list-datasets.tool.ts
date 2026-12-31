@@ -8,6 +8,39 @@ import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
 import { DATASET_AVAILABLE_YEARS } from '@/services/variable-cache/variable-cache-service.js';
 import { everyWordMatcher } from '@/services/variable-cache/variable-search.js';
 
+/** The 2020 Island Areas Censuses: a profile and a file of detailed tables for each area. */
+const ISLAND_AREA_DATASETS = (
+  [
+    ['gu', 'Guam', '66', 'county subdivision and place'],
+    [
+      'vi',
+      'the U.S. Virgin Islands',
+      '78',
+      'county subdivision, estate and place',
+      ' (St. Croix, St. John and St. Thomas)',
+    ],
+    ['as', 'American Samoa', '60', 'county subdivision and place'],
+    [
+      'mp',
+      'the Northern Mariana Islands',
+      '69',
+      'county subdivision and place',
+      ' (Saipan, Tinian and Rota)',
+    ],
+  ] as const
+).flatMap(([suffix, area, state, levels, islands = '']) => [
+  {
+    datasetId: `dec/dp${suffix}`,
+    name: `2020 Island Areas Census Demographic Profile — ${area.replace(/^the /, '')}`,
+    description: `2020 Census profile of ${area}${islands} alone (state ${state}), which the ACS does not cover. DP1 holds population by age, race and household, DP2 education, language and place of birth, DP3 employment, health insurance, 2019 income and poverty, DP4 housing, rent and home value. Each line is published as a count with the C suffix (DP1_0001C, total population) and a percent with the P suffix (DP1_0001P). Look codes up in this dataset: the same code can name a different line in dec/dp and in the other Island Areas profiles. Levels are state, county, ${levels}. dec/dhc${suffix} goes down to the block.`,
+  },
+  {
+    datasetId: `dec/dhc${suffix}`,
+    name: `2020 Island Areas Census Detailed Tables — ${area.replace(/^the /, '')}`,
+    description: `2020 Census detailed tables for ${area}${islands} alone (state ${state}), from the whole area down to the tract, block group and block. P1_001N is total population and H1_001N housing units. Population is not published at the block, where housing units are, and is blank rather than zero in some other small areas; dec/dp${suffix} counts every place. Look codes up in this dataset: the same table ID can hold another subject in dec/dhc and in the other Island Areas files (P12 is household type here and sex by age in dec/dhc). No filter dimension, so each geography comes back on one row.`,
+  },
+]);
+
 /**
  * Static dataset catalog. Census dataset metadata doesn't change frequently. Vintages are not
  * repeated here — `DATASET_AVAILABLE_YEARS` is what the query path validates against, so
@@ -96,13 +129,49 @@ const DATASETS = [
     datasetId: 'bps',
     name: 'Building Permits Survey',
     description:
-      'Census Bureau files, no API key. New housing authorized by permit, annually or latest common year to date. Check sources for the period. State, metro, permit office (place) and county (from 1990). Micropolitan areas included from 2024. Use UNITS, BUILDINGS or VALUE in dollars, optionally suffixed _1, _2, _3_4 or _5_PLUS and prefixed REPORTED_ to exclude imputation. Place IDs combine state and six-digit survey ID. From 2007, a published place FIPS can match multiple offices. A county filter within a state selects offices by assigned county. Missing coverage does not mean zero, and a county without a total can still have offices.',
+      'Census Bureau files, no API key. New housing authorized by permit, annually or latest common year to date. Check sources for the period. State, metro, permit office (place) and county (from 1990). Micropolitan areas included from 2024. Use UNITS, BUILDINGS or VALUE in dollars, optionally suffixed _1, _2, _3_4 or _5_PLUS and prefixed REPORTED_ to exclude imputation. Place IDs combine state and six-digit survey ID. From 2007, a published place FIPS can match multiple offices. A county filter within a state selects offices by assigned county. Missing coverage does not mean zero, and a county without a total can still have offices. Puerto Rico has a state total in most years. Its only county (1999 and 2000) and permit office (through 2002) row covers all of Puerto Rico, so county code 001 there is not Adjuntas, as it is in other datasets.',
+  },
+  {
+    datasetId: 'eits/resconst',
+    name: 'New Residential Construction',
+    description:
+      'Census Bureau file, no API key. Monthly housing starts, building permits, homes under construction and housing completions, from 1959, for the US and four regions. Codes starting with A (ASTARTS_TOTAL_SA) are seasonally adjusted annual rates, not monthly counts. STARTS_TOTAL is the month\'s own count. Every row is one month in record.PERIOD. Pick one with predicates {"PERIOD": "2026-11"}. For permits by state, county or city, use the Building Permits Survey.',
+  },
+  {
+    datasetId: 'eits/ressales',
+    name: 'New Home Sales',
+    description:
+      "Census Bureau file, no API key. Monthly new home sales, median and average sales prices, homes for sale and months' supply, from 1963 for the US and 1973 for regions. ASOLD_TOTAL_SA is an annual rate, SOLD_TOTAL the month's own count. New single-family houses only, not existing homes. Every row is one month in record.PERIOD.",
+  },
+  {
+    datasetId: 'eits/marts',
+    name: 'Advance Monthly Retail Sales',
+    description:
+      'Census Bureau file, no API key. Monthly retail sales and food services by kind of business, from 1992, US only, in millions of dollars, with month-over-month percent changes. 44X72_SM_SA is total retail and food services sales. The newest month is an advance estimate from a smaller sample and is revised later. Every row is one month in record.PERIOD.',
+  },
+  {
+    datasetId: 'eits/hv',
+    name: 'Housing Vacancies and Homeownership',
+    description:
+      'Census Bureau file, no API key. Quarterly homeownership rate (RATE_HOR, from 1965), rental and homeowner vacancy rates (from 1956) and housing inventory (from the second quarter of 2000), for the US and four regions. Every row is one quarter in record.PERIOD, such as 2026-Q3. For tenure and vacancy in states and smaller areas, use the American Community Survey.',
+  },
+  {
+    datasetId: 'eits/bfs',
+    name: 'Business Formation Statistics',
+    description:
+      'Census Bureau file, no API key. Monthly new business applications (startups) and formations, from July 2004, for the US, regions, states, DC and Puerto Rico. Industry detail is US only. The US total leaves out Puerto Rico, which has applications only. Actual formations (BF_BF4Q, BF_BF8Q) run years behind, since each waits out its window. Projected (PBF) and spliced (SBF) series run to the newest month. Every row is one month in record.PERIOD.',
   },
   {
     datasetId: 'timeseries/bds',
     name: 'Business Dynamics Statistics (BDS)',
     description:
       'Annual establishment openings and closings (ESTABS_ENTRY, ESTABS_EXIT), establishments (ESTAB), jobs created and lost (JOB_CREATION, JOB_DESTRUCTION) for 1978–2023. Use year for one year (default 2023), years for a list or YEAR in variables without a year filter for all. US, states, counties and metro/micro areas. Connecticut uses planning regions throughout. No Puerto Rico. Industry, age and size default to totals. Use NAICS without a year suffix, with sectors below the national level. Manufacturing, retail and transportation use 31-33, 44-45 and 48-49 only, so a two-digit code inside one of these ranges returns no row.',
+  },
+  {
+    datasetId: 'timeseries/qwi/sa',
+    name: 'Quarterly Workforce Indicators (QWI) by Sex and Age',
+    description:
+      'Quarterly jobs, hiring, separations, turnover and pay by county and industry for 1990–2025, from the LEHD program. EmpEnd is jobs at the end of the quarter, HirA hires, Sep separations, TurnOvrS the turnover rate, EarnS average monthly earnings in full-quarter jobs, Payroll total quarterly pay. Use year or years. Each quarter is a row, and predicates {"quarter": "4"} keeps one. States, and within one state its counties, metro/micro areas and workforce investment areas. No national row. Connecticut uses planning regions throughout. States start and stop at different quarters. Alaska ends in 2016 and Michigan in 2021. Unset filters take totals. ownercode counts private employers plus state and local government, without federal jobs, and "A05" is private alone. industry takes NAICS codes of up to four digits, or six for states, with 31-33, 44-45 and 48-49 only as ranges. Also sex, agegrp, and for private employers firmage or firmsize. census_list_predicate_values lists each filter.',
   },
   {
     datasetId: 'timeseries/poverty/saipe',
@@ -170,6 +239,7 @@ const DATASETS = [
     description:
       'Household type and tenure from the 2020 Census, published per detailed race and ethnic group through the predicate POPGROUP. At each geography a group is published in only one household-type table — T03001 (total only), T03002, T03003, or T03004 — and only one tenure table, T04001 (total only) or T04002, so a query on one table returns nothing for a group another holds there, and the no_data hint or the response notice names the other tables. There is no code for all groups combined: the dictionary declares codes below 1002, and none of them is published. A query that omits POPGROUP is answered with 1002 (European alone) rather than an error, so read the applied_filters label before treating a number as a total. T03001_001N (households) and T04001_001N (occupied housing units) are separate estimates and usually differ for the same group. census_list_predicate_values on POPGROUP finds a group code by keyword.',
   },
+  ...ISLAND_AREA_DATASETS,
   {
     datasetId: 'cbp',
     name: 'County Business Patterns',
@@ -189,6 +259,18 @@ const DATASETS = [
       'Businesses with no paid employees — sole proprietors, self-employed, and other single-person operations that County Business Patterns excludes. The latest vintage defaults NAICS2022 (industry), LFO (legal form of organization), and RCPSZES (receipts size class) to totals. Use census_list_predicate_values to enumerate the codes. Industry uses NAICS2012 in 2012–2016, NAICS2017 in 2017–2021 and NAICS2022 from 2022. In 1997–2007 only industry applies (NAICS1997 through 2001, NAICS2002 in 2002–2007). Those years have no applied_filters and need a Census API key and geography_level: "state" for industry discovery. In 2002 alone an omitted industry returns one row per industry, identified by record.NAICS2002. Set predicates {"NAICS2002": "00"} for the total. Manufacturing, retail trade, and transportation and warehousing are published only as the NAICS ranges 31-33, 44-45, and 48-49, so a two-digit code inside one, such as 48, returns no row. Geography levels vary by year and in the latest vintage are us, state, county, metropolitan/micropolitan statistical area, and combined statistical area; census_resolve_geography turns a name into a code for every one of those but us, which takes the literal value 1. The 2008 through 2011 vintages exist upstream but reject the NAME column every query here requests, so they are not listed.',
   },
   {
+    datasetId: 'abscs',
+    name: 'Annual Business Survey — employer firms by owner',
+    description:
+      'Firms with paid employees by who owns them: women-owned, minority-owned, Black-owned, Hispanic-owned, Asian-owned and veteran-owned businesses. FIRMPDEMP counts firms, EMP employees, and PAYANN (payroll) and RCPPDEMP (sales) are in $1,000. Pick an owner group with SEX, ETH_GROUP, RACE_GROUP or VET_GROUP, e.g. {"SEX": "002"} for women-owned, or send "*" for every group. census_list_predicate_values enumerates the codes. These filters, industry, and firm size, age and location (EMPSZFI, RCPSZFI, YIBSZFI, URSZFI) default to totals. Groups need not add up to the total, which also counts firms with unclassifiable owners, and a firm can count under more than one race. Groups can be combined, such as Black women, though a county can lack the combination. Industry is NAICS2017 through 2021 and NAICS2022 from 2022, and NAICS reads as either. Manufacturing, retail trade, and transportation and warehousing are published only as the NAICS ranges 31-33, 44-45, and 48-49, so a two-digit code inside one, such as 48, returns no row. A column ending in _S is a relative standard error in percent, not a margin of error: FIRMPDEMP_S 5.1 beside 14,047 firms is a standard error of about 716 firms. Every vintage has us, state and metropolitan/micropolitan statistical area. County is in 2017 and 2022–2024, congressional district in 2023 and 2024, and combined statistical area, economic place and metropolitan division in 2017, 2022 and 2024. census_resolve_geography turns a name into a code for all of those but us, which takes the literal value 1, congressional district, which takes its zero-padded district number with parent_fips set to the state, and metropolitan division, which needs a CBSA parent that census_query_data has no input for. In 2017 an economic place takes its 5-digit place code alone. Covers the 50 states and DC, not Puerto Rico or any other territory. Firms without employees are in absnesd.',
+  },
+  {
+    datasetId: 'absnesd',
+    name: 'Nonemployer Statistics by Demographics (NES-D) — all firms by owner',
+    description:
+      'Firms without paid employees (FIRMNOPD, sales RCPNOPD), firms with them (FIRMPDEMP, RCPPDEMP, EMP, PAYANN) and both together (FIRMALL, RCPALL), by who owns them. Use it to count all women-owned, minority-owned or veteran-owned businesses, sole proprietors and other self-employed people included. Sales and payroll are in $1,000. Pick an owner group with SEX, ETH_GROUP, RACE_GROUP or VET_GROUP as in abscs, e.g. {"SEX": "002"} for women-owned. These filters, industry, legal form (LFO), and firm size and location (RCPSZFI, URSZFI) default to totals, and census_list_predicate_values enumerates the codes. Industry is NAICS2017 through 2021 and NAICS2022 from 2022, and NAICS reads as either. Manufacturing, retail trade, and transportation and warehousing are published only as the NAICS ranges 31-33, 44-45, and 48-49, so a two-digit code inside one, such as 48, returns no row. A column ending in _S is a relative standard error in percent, not a margin of error; FIRMNOPD and RCPNOPD have none. Every vintage has us, state and metropolitan/micropolitan statistical area. County starts in 2021, and combined statistical area, economic place and metropolitan division in 2022. At combined statistical areas and economic places, 2023 and 2024 publish only FIRMNOPD and RCPNOPD, and the rest read as withheld. census_resolve_geography turns a name into a code for every level but us, which takes the literal value 1, and metropolitan division, which needs a CBSA parent that census_query_data has no input for. Covers the 50 states and DC, not Puerto Rico or any other territory.',
+  },
+  {
     datasetId: 'geoinfo',
     name: 'Geography Information — Land Area and Internal Points',
     description:
@@ -199,7 +281,7 @@ const DATASETS = [
 export const censusListDatasets = tool('census_list_datasets', {
   title: 'List Census Datasets',
   description:
-    'Browse available Census Bureau datasets with their supported vintage or estimate years. Use as the starting point when the right dataset is unknown — ACS5, ACS1, and their profile, subject, and comparison tables, population estimates, SAIPE and SAHIE annual model estimates, the decennial census files, the business datasets (County Business Patterns, Business Dynamics Statistics, Economic Census, Nonemployer Statistics), and geoinfo (land area and internal points, the denominator for population density) serve different use cases. Pass the dataset_id value to the dataset parameter in other census tools. Each description names the predicates a dataset requires and the geography levels it publishes, both of which vary by dataset.',
+    'Browse available Census Bureau datasets with their supported vintage or estimate years. Use as the starting point when the right dataset is unknown — ACS5, ACS1, and their profile, subject, and comparison tables, population estimates, SAIPE and SAHIE annual model estimates, the decennial census files, the business datasets (County Business Patterns, Business Dynamics Statistics, Quarterly Workforce Indicators, Economic Census, Nonemployer Statistics, and the Annual Business Survey counts of firms by owner), the monthly and quarterly economic indicators (housing starts, new home sales, retail sales, homeownership and vacancy rates, new business applications), and geoinfo (land area and internal points, the denominator for population density) serve different use cases. Pass the dataset_id value to the dataset parameter in other census tools. Each description names the predicates a dataset requires and the geography levels it publishes, both of which vary by dataset.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     filter: z
@@ -226,7 +308,7 @@ export const censusListDatasets = tool('census_list_datasets', {
             available_years: z
               .array(z.number())
               .describe(
-                'Queryable vintage years, or estimate years on SAIPE and SAHIE. Passing any other year to a tool that takes a dataset and year (census_list_geographies, census_search_variables, census_get_variable, census_list_predicate_values, census_query_data, census_compare_geographies) fails with year_not_available rather than returning data — the list is exhaustive, not a sample. It is narrower than what the Census API hosts: pep/charv publishes its 2020-2022 and 2024 estimates inside its 2023 and 2025 vintages under the YEAR filter, the cbp and nonemp vintages left out reject the NAME column every query here sends, and the Census API answers the acs/acs1/spp 2008 and 2010 vintages with server errors.',
+                'Queryable vintage years, or estimate years on the timeseries datasets. On eits/* they run through the current year, which has no data until its first month or quarter is published. Passing any other year to a tool that takes a dataset and year (census_list_geographies, census_search_variables, census_get_variable, census_list_predicate_values, census_query_data, census_compare_geographies) fails with year_not_available rather than returning data — the list is exhaustive, not a sample. It is narrower than what the Census API hosts: pep/charv publishes its 2020-2022 and 2024 estimates inside its 2023 and 2025 vintages under the YEAR filter, the cbp and nonemp vintages left out reject the NAME column every query here sends, and the Census API answers the acs/acs1/spp 2008 and 2010 vintages with server errors.',
               ),
           })
           .describe('A single Census dataset entry.'),

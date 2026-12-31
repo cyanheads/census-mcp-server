@@ -174,6 +174,150 @@ describe('encoded geography lists (#166)', () => {
   });
 });
 
+describe('abscs state requests (#211)', () => {
+  /** The states and DC in the two requests every abscs state listing is sent as. */
+  const HALVES = [
+    'state:01,02,04,05,06,08,09,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29',
+    'state:30,31,32,33,34,35,36,37,38,39,40,41,42,44,45,46,47,48,49,50,51,53,54,55,56',
+  ];
+  const scopes = () => requestedUrls.map((url) => new URL(url).searchParams.get('for'));
+  const women = {
+    dataset: 'abscs',
+    year: 2020,
+    variables: ['FIRMPDEMP'],
+    predicates: { SEX: '002' },
+  };
+  /** Women-owned firms, 2020 (state-2020-women-list). */
+  const body = (...rows: [name: string, firms: string, state: string][]) => [
+    ['NAME', 'FIRMPDEMP', 'SEX', 'state'],
+    ...rows.map(([name, firms, state]) => [name, firms, '002', state]),
+  ];
+
+  it('sends "*" as two lists of state codes and merges their rows', async () => {
+    queue(
+      body(['California', '171932', '06'], ['Alaska', '3830', '02']),
+      body(['Texas', '94940', '48']),
+    );
+    const rows = await query('state', women);
+    expect(scopes()).toEqual(HALVES);
+    expect(requestedUrls.map((url) => new URL(url).searchParams.get('SEX'))).toEqual([
+      '002',
+      '002',
+    ]);
+    expect(
+      rows.map((row) => [row.geographyGeoid, row.geographyFips, row.variables.FIRMPDEMP?.estimate]),
+    ).toEqual([
+      ['06', '06', 171932],
+      ['02', '02', 3830],
+      ['48', '48', 94940],
+    ]);
+  });
+
+  it('keeps the rows of one list when the other matches nothing', async () => {
+    queue(new Response(null, { status: 204 }), body(['Texas', '94940', '48']));
+    const rows = await query('state', women);
+    expect(rows.map((row) => row.geographyFips)).toEqual(['48']);
+  });
+
+  it('fails the call, with no partial listing, when the second list is refused', async () => {
+    queue(body(['Alaska', '3830', '02']), new Response('invalid query', { status: 400 }));
+    await expect(query('state', women)).rejects.toMatchObject({ data: { status: 400 } });
+  });
+
+  it.each([
+    ['a single code', 'state', '53', 'state:53'],
+    ['a short list', 'state', '53,06', 'state:53,06'],
+    ['another level', 'county', '*', 'county:*'],
+  ])('sends %s as given', async (_, level, geographyFips, sent) => {
+    queue([]);
+    await query(level, { ...women, geographyFips });
+    expect(scopes()).toEqual([sent]);
+  });
+
+  it('splits a list of every state typed out the same way', async () => {
+    queue([], []);
+    const every = HALVES.map((half) => half.slice('state:'.length)).join(',');
+    await query('state', { ...women, geographyFips: every });
+    expect(scopes()).toEqual(HALVES);
+  });
+
+  it('leaves the other business datasets on "*"', async () => {
+    queue([], []);
+    await query('state', { ...women, dataset: 'absnesd', year: 2023 });
+    await query('state', { ...women, dataset: 'cbp', year: 2023, predicates: {} });
+    expect(scopes()).toEqual(['state:*', 'state:*']);
+  });
+
+  it('leaves a ucgid collection alone', async () => {
+    queue([
+      ['NAME', 'FIRMPDEMP', 'ucgid'],
+      ['Alaska', '3830', '0400000US02'],
+    ]);
+    await query('state', { ...women, ucgid: 'pseudo(0100000US$0400000)' });
+    expect(requestedUrls).toHaveLength(1);
+    expect(scopes()).toEqual([null]);
+  });
+
+  it('enumerates codes at the state level from both lists, once each', async () => {
+    const sizes = (...rows: [label: string, code: string, state: string][]) => [
+      ['EMPSZFI_LABEL', 'EMPSZFI', 'state'],
+      ...rows,
+    ];
+    const params = {
+      dataset: 'abscs',
+      year: 2021,
+      code: 'EMPSZFI',
+      labelAttribute: 'EMPSZFI_LABEL',
+      geographyLevel: 'state',
+    };
+    queue(
+      sizes(['All firms', '001', '06'], ['Firms with 1 to 4 employees', '612', '06']),
+      sizes(['All firms', '001', '48'], ['Firms with 500 employees or more', '657', '48']),
+    );
+    const read = () => service.fetchPredicateValues(params, createMockContext());
+    await expect(read()).resolves.toEqual([
+      { code: '001', label: 'All firms' },
+      { code: '612', label: 'Firms with 1 to 4 employees' },
+      { code: '657', label: 'Firms with 500 employees or more' },
+    ]);
+    expect(scopes()).toEqual(HALVES);
+    await read();
+    expect(requestedUrls).toHaveLength(2);
+  });
+
+  it('gives both lists of an enumeration one deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      // The first list answers after 10 s and the second never does.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (_url: string, init: RequestInit) =>
+            new Promise((resolve, reject) => {
+              calls += 1;
+              if (calls === 1)
+                setTimeout(() => resolve(new Response(null, { status: 204 })), 10_000);
+              init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+            }),
+        ),
+      );
+      const startedAt = Date.now();
+      const settled = service
+        .fetchPredicateValues(
+          { dataset: 'abscs', year: 2021, code: 'SEX', geographyLevel: 'state' },
+          createMockContext(),
+        )
+        .catch((error: unknown) => ({ error, elapsedMs: Date.now() - startedAt }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await settled).toMatchObject({ error: { data: { reason: 'upstream_error' } } });
+      expect((await settled) as { elapsedMs: number }).toHaveProperty('elapsedMs', 40_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('direct VTD codes', () => {
   const scope = {
     dataset: 'dec/pl',
@@ -2536,7 +2680,7 @@ describe('Census upstream budgets and transport errors (#79)', () => {
    * the two ways to ask for less of it (#88); any other data query keeps its wording.
    */
   const VARIABLES_HINT =
-    'Retry the request once. If it persists, the Census API is temporarily unavailable; request a narrower geography or fewer variables per call.';
+    'Retry the request once. If it persists, the Census API is temporarily unavailable; request a narrower geography, fewer variables or fewer years per call.';
   const GROUP_HINT =
     'Retry the request once. If it fails the same way, request a narrower geography, or list only the codes you need from the table in variables in place of group: a response too large to arrive within one attempt fails on every retry. Otherwise the Census API is temporarily unavailable for this dataset and year.';
   const table: CensusGroup = {
@@ -4851,7 +4995,7 @@ describe('column-limit wording', () => {
     });
 
     expect(text).toBe(
-      "Flags were not checked for EMP, PAYANN: the Census API accepts 50 columns per request and this one had no room left for their flag columns, so a value the Census withheld there reads as 0 rather than as withheld. Query those codes in calls of at most 23 to check them: a call like this one has 47 of the 50 columns for codes, and each of those codes takes two, itself and its flag column, where any other code takes one. No room was left under the 50-column limit for the label column of NAICS2017, so each row's record carries that category's code as its label. Query at most 47 variables to get the labels.",
+      "Flags were not checked for EMP, PAYANN: the Census API accepts 50 columns per request and this one had no room left for their flag columns, so a value the Census withheld there reads as 0 or as an empty cell rather than as withheld. Query those codes in calls of at most 23 to check them: a call like this one has 47 of the 50 columns for codes, and each of those codes takes two, itself and its flag column, where any other code takes one. No room was left under the 50-column limit for the label column of NAICS2017, so each row's record carries that category's code as its label. Query at most 47 variables to get the labels.",
     );
   });
 

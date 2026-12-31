@@ -424,6 +424,9 @@ describe('censusResolveGeography', () => {
     // The earlier vintages publish place, which place_fips reaches.
     expect(text).toContain('2017');
     expect(text).toContain('`place`');
+    // abscs and absnesd publish the level too, abscs 2017 by the place code alone (#211).
+    expect(text).toContain('abscs 2022 and 2024, and absnesd from 2022');
+    expect(text).toContain('abscs 2017 takes `place_fips` at this level');
   });
 
   it('names the county prefix of a single-county economic place', () => {
@@ -994,6 +997,54 @@ describe('censusResolveGeography', () => {
     );
   });
 
+  it('orders the name notices: how it matched, its subdivision, its places, then where it lies', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: 'Tamuning CDP',
+      geographyType: 'place',
+      stateFips: '66',
+      placeFips: '71460',
+      fipsSummary: '71460',
+      partialName: 'Tamun',
+      namesakes: { kind: 'unavailable' },
+      sameNamePlaces: [{ name: 'Tamun CDP', placeFips: '71461' }],
+    });
+
+    const notice = readNotice(await runToolContract(censusResolveGeography, { name: 'Tamun, GU' }));
+
+    const starts = [
+      '"Tamun" matches only part of the name Tamuning CDP.',
+      'Whether a county subdivision',
+      'Tamun CDP (place 71461) also goes by this name.',
+      'Guam',
+    ].map((text) => notice.indexOf(text));
+    expect(starts).toEqual([...starts].sort((a, b) => a - b));
+    expect(starts[0]).toBe(0);
+    expect(starts).not.toContain(-1);
+  });
+
+  it('lists several same-named places with one instruction', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: 'Valencia County',
+      geographyType: 'county',
+      stateFips: '35',
+      countyFips: '061',
+      fipsSummary: '061',
+      sameNamePlaces: [
+        { name: 'Valencia CDP', placeFips: '81800' },
+        { name: 'Valencia CDP', placeFips: '81801' },
+        { name: 'Valencia CDP', placeFips: '81802' },
+      ],
+    });
+
+    const result = await runToolContract(censusResolveGeography, { name: 'Valencia, NM' });
+
+    expect(result.structuredContent).toMatchObject({
+      notice:
+        'Valencia CDP (place 81800), Valencia CDP (place 81801), and Valencia CDP (place 81802) also go by this name. Use one of these place codes as geography_fips and 35 as parent_fips at geography_level "place".',
+    });
+    expect(result.structuredContent).not.toHaveProperty('sameNamePlaces');
+  });
+
   it('says a Connecticut county is the pre-2022 one, with the vintages that publish it', async () => {
     mockResolveGeography.mockResolvedValue({
       name: 'Windham County',
@@ -1009,7 +1060,7 @@ describe('censusResolveGeography', () => {
     expect(result.structuredContent).toMatchObject({
       county_fips: '015',
       notice:
-        "Windham County (county 015) is one of Connecticut's eight counties before 2022: vintages through 2021, the 2020 Census included, publish it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place. Two datasets differ: bps publishes it through 2022, and timeseries/bds uses planning regions in every year.",
+        "Windham County (county 015) is one of Connecticut's eight counties before 2022: vintages through 2021, the 2020 Census included, publish it, and vintages from 2022 publish the nine planning regions (counties 110–190) in its place. Three datasets differ: bps publishes it through 2022, and timeseries/bds and timeseries/qwi/sa use planning regions in every year.",
     });
     expect(result.structuredContent).not.toHaveProperty('legacy_county');
   });
@@ -1092,14 +1143,18 @@ describe('censusResolveGeography', () => {
     ).toThrow();
   });
 
-  it('rejects whitespace-padded geography_type values at the schema boundary', () => {
-    expect(() =>
-      censusResolveGeography.input.parse({
-        name: 'Texas',
-        geography_type: '  state  ',
-      }),
-    ).toThrow();
-  });
+  /**
+   * A client's padded or uppercase type has always been answered, through the framework's option
+   * repair. That repair does not reach an enum behind a preprocess, so the schema reads them.
+   */
+  it.each(['  state  ', 'STATE', 'states'])(
+    'reads the geography_type %j as state at the schema boundary',
+    (geography_type) => {
+      expect(
+        censusResolveGeography.input.parse({ name: 'Texas', geography_type }).geography_type,
+      ).toBe('state');
+    },
+  );
 
   it('format includes tract_fips and place_fips when present', () => {
     const output = {
@@ -1314,7 +1369,7 @@ describe('censusResolveGeography — a resolved tract is a 2020 tract (#94)', ()
 
 describe('censusResolveGeography — an Island Area names where its data is (#118)', () => {
   const GUAM_NOTICE =
-    'Guam (state 66) is an Island Area: of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.';
+    'Guam (state 66) is an Island Area: of the datasets here, only dec/dpgu (2020 population and housing profile), dec/dhcgu (2020 population and housing tables), cbp, and geoinfo 2020 and 2022 (land and water area) publish values for it.';
 
   it.each([
     ['the area itself', 'Guam', { name: 'Guam', geographyType: 'state', fipsSummary: '66' }],
@@ -1350,7 +1405,7 @@ describe('censusResolveGeography — an Island Area names where its data is (#11
     const result = await runToolContract(censusResolveGeography, { name: 'Saipan, MP' });
 
     expect((result.structuredContent as { notice: string }).notice).toBe(
-      'The Commonwealth of the Northern Mariana Islands (state 69) is an Island Area: of the datasets here, only cbp and geoinfo 2020 and 2022 (land and water area) publish values for it.',
+      'The Commonwealth of the Northern Mariana Islands (state 69) is an Island Area: of the datasets here, only dec/dpmp (2020 population and housing profile), dec/dhcmp (2020 population and housing tables), cbp, and geoinfo 2020 and 2022 (land and water area) publish values for it.',
     );
   });
 

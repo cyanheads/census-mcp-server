@@ -9,8 +9,8 @@ import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/util
 import { readVariableItems } from '@/services/census-api/census-api-service.js';
 import { populationColumnHint } from '@/services/census-files/census-files.js';
 import {
+  defaultYearOf,
   getVariableCacheService,
-  latestYearOf,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -23,13 +23,13 @@ const partialLookups = createCounter(
 export const censusGetVariable = tool('census_get_variable', {
   title: 'Get Census Variable Metadata',
   description:
-    "Fetch full metadata for one or more Census variable codes — label, concept group, predicate type, the table's universe, and margin-of-error sibling references. Use to confirm a variable code before building a query, or to look up what a known code means. On ACS datasets it returns estimate_code and moe_code sibling references so you can request both without a separate search, and a margin-of-error code carries attribute_of (its estimate) and attribute_type MARGIN_OF_ERROR; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile), the ACS data-quality tables (B98, B99), and other dataset families carry none of these fields. SAIPE and SAHIE list margins as separate _MOE variables where available. It also resolves the annotation and flag columns the data tools accept, such as B19013_001EA or EMP_F, naming the column each one belongs to, and predicate codes such as NAICS2017 or SEX, confirming a filter dimension exists in a dataset before a query uses it — for the values a dimension accepts rather than the dimension itself, call census_list_predicate_values.",
+    "Fetch full metadata for one or more Census variable codes — label, concept group, predicate type, the table's universe, and margin-of-error sibling references. Use to confirm a variable code before building a query, or to look up what a known code means. On ACS datasets it returns estimate_code and moe_code sibling references so you can request both without a separate search, and a margin-of-error code carries attribute_of (its estimate) and attribute_type MARGIN_OF_ERROR; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile), the ACS data-quality tables (B98, B99), and other dataset families carry none of these fields. SAIPE and SAHIE list margins as separate _MOE variables where available, and the eits/* surveys (all but eits/bfs) list sampling errors as variables of their own. It also resolves the annotation and flag columns the data tools accept, such as B19013_001EA or EMP_F, naming the column each one belongs to, and predicate codes such as NAICS2017 or SEX, confirming a filter dimension exists in a dataset before a query uses it — for the values a dimension accepts rather than the dimension itself, call census_list_predicate_values.",
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     variables: z
       .array(z.string())
       .describe(
-        'One or more variable codes to look up (e.g., ["B19013_001E", "B19013_001M"]). An entry can hold several codes separated by commas, semicolons, or spaces, and punctuation around a code is dropped, as in census_query_data: "B19013_001E, B19013_001M" is two codes and "B19013_001E." is one. Codes are looked up in input order, repeats kept, and a blank entry is ignored. Codes are matched regardless of case, and the response echoes the dataset\'s own spelling — uppercase everywhere except the comparison profiles\' significance columns (e.g., CP03_2024to2019_062SS).',
+        'One or more variable codes to look up (e.g., ["B19013_001E", "B19013_001M"]). An entry can hold several codes separated by commas, semicolons, or spaces, and punctuation around a code is dropped, as in census_query_data: "B19013_001E, B19013_001M" is two codes and "B19013_001E." is one. Codes are looked up in input order, repeats kept, and a blank entry is ignored. Codes are matched regardless of case, and the response echoes the dataset\'s own spelling — uppercase everywhere except the comparison profiles\' significance columns (e.g., CP03_2024to2019_062SS) and timeseries/qwi/sa (EmpEnd, industry).',
       ),
     dataset: z
       .string()
@@ -41,7 +41,7 @@ export const censusGetVariable = tool('census_get_variable', {
       .number()
       .optional()
       .describe(
-        'Vintage year (default: latest available for the dataset). On SAIPE, SAHIE and timeseries/bds, year selects the estimate year. For pep/components county or metro/micro columns, use 2025.',
+        'Vintage year (default: latest available for the dataset). On SAIPE, SAHIE and timeseries/bds, year selects the estimate year. For pep/components county or metro/micro columns, use 2025. An eits/* dataset has the same variables in every year.',
       ),
   }),
   // Names census_list_datasets and variable outputs return these codes under.
@@ -61,7 +61,7 @@ export const censusGetVariable = tool('census_get_variable', {
               .string()
               .optional()
               .describe(
-                'Concept of the table the variable belongs to. Absent for a column shared across tables, such as GEO_ID, whose concept joins every table it appears in, and for a column the dataset publishes no concept for, such as STATE.',
+                'Concept of the table the variable belongs to. Absent for a column shared across tables, such as GEO_ID, whose concept joins every table it appears in, and for a column the dataset publishes no concept for, such as STATE. On eits/*, whose files publish none, a topic this server assigns, such as "Housing starts".',
               ),
             predicate_type: z.string().describe('Data type (e.g., "int", "string", "float").'),
             universe: z
@@ -161,7 +161,7 @@ export const censusGetVariable = tool('census_get_variable', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Census API answered the dataset's variables.json with an HTTP error, after any retries a transient status earns. A request the Census API refused outright, rather than failing transiently, is marked not retryable.",
+      when: "The Census API answered the dataset's variables.json with an HTTP error, after any retries a transient status earns. A request the Census API refused outright, rather than failing transiently, is marked not retryable. Also raised when the file of an eits/* dataset fails to download or cannot be read.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -171,7 +171,7 @@ export const censusGetVariable = tool('census_get_variable', {
 
   async handler(input, ctx) {
     const dataset = resolveDataset(input.dataset, 'acs/acs5');
-    const year = input.year ?? latestYearOf(dataset);
+    const year = input.year ?? (await defaultYearOf(dataset, ctx));
 
     // Each entry read as the data tools read it, every code kept in its place, repeats included; case
     // is resolved against the dataset's own spellings by the variable cache. Text that names no

@@ -1,0 +1,821 @@
+{
+  "variables": {
+    "for": {
+      "label": "Census API FIPS 'for' clause",
+      "concept": "Census API Geography Specification",
+      "predicateType": "fips-for",
+      "group": "N/A",
+      "predicateOnly": true
+    },
+    "in": {
+      "label": "Census API FIPS 'in' clause",
+      "concept": "Census API Geography Specification",
+      "predicateType": "fips-in",
+      "group": "N/A",
+      "predicateOnly": true
+    },
+    "time": {
+      "label": "ISO-8601 Date/Time value",
+      "concept": "Census API Date/Time Specification",
+      "predicateType": "datetime",
+      "group": "N/A",
+      "predicateOnly": true,
+      "datetime": {
+        "year": true,
+        "quarter": true
+      }
+    },
+    "sHirAEnd": {
+      "label": "Flag for End-of-Quarter Hires",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirR": {
+      "label": "Flag for Hires Recalls: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "education": {
+      "label": "Group: education",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "EmpSpv": {
+      "label": "Full-Quarter Employment in the Previous Quarter: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "SepBeg": {
+      "label": "Beginning-of-Quarter Separations",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "year": {
+      "label": "Time: Year",
+      "concept": "QWI Categorical Variable",
+      "required": "true",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirN": {
+      "label": "Flag for Hires New: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEmpTotal": {
+      "label": "Flag for Employment-Reference Quarter: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EmpS": {
+      "label": "Full-Quarter Employment (Stable): Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "FrmJbLsS": {
+      "label": "Firm Job Loss (Stable): Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirA": {
+      "label": "Flag for Hires All: Counts (Accessions)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirAs": {
+      "label": "Flag for Hires All (Stable): Counts (Flows into Full-QuarterEmployment)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "geography": {
+      "label": "Group: Geography code",
+      "concept": "QWI Categorical Variable",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "HirAEndReplr": {
+      "label": "Replacement Hiring Rate",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEmpEnd": {
+      "label": "Flag for End-of-Quarter Employment: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirAEnd": {
+      "label": "End-of-Quarter Hires",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "FrmJbLs": {
+      "label": "Firm Job Loss: Counts (Job Destruction)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EarnS": {
+      "label": "Full Quarter Employment (Stable): Average Monthly Earnings",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirR": {
+      "label": "Hires Recalls: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sFrmJbC": {
+      "label": "Flag for Firm Job Change:Net Change",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "FrmJbC": {
+      "label": "Firm Job Change:Net Change",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEarnSepS": {
+      "label": "Flag for Separations (Stable): Average Monthly Earnings",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "Emp": {
+      "label": "Beginning-of-Quarter Employment: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "FrmJbGnS": {
+      "label": "Firm Job Gains (Stable): Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirAs": {
+      "label": "Hires All (Stable): Counts (Flows into Full-QuarterEmployment)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEarnBeg": {
+      "label": "Flag for End-of-Quarter Employment: Average Monthly Earnings",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sFrmJbCS": {
+      "label": "Flag for Job Change (Stable): Net Change",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sSepS": {
+      "label": "Flag for Separations (Stable): Counts (Flow out of Full-Quarter Employment)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "ownercode": {
+      "label": "Group: Ownership group code",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "sSepBegR": {
+      "label": "Flag for Beginning-of-Quarter Separation Rate",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "seasonadj": {
+      "label": "Seasonal Adjustment Indicator",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "SepSnx": {
+      "label": "Separations (Stable), Next Quarter: Counts (Flow out of Full-Quarter Employment)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirNs": {
+      "label": "Hires New (Stable): Counts (New Hires to Full-Quarter Status)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "Sep": {
+      "label": "Separations: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sSepSnx": {
+      "label": "Flag for Separations (Stable), Next Quarter: Counts (Flow out of Full-Quarter Employment)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "ethnicity": {
+      "label": "Group: ethnicity",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "sHirAEndRepl": {
+      "label": "Flag for Replacement Hires",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "industry": {
+      "label": "Group: Industry code",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "HirAS": {
+      "label": "Hires All (Stable): Counts (Flows into Full-QuarterEmployment)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sSepBeg": {
+      "label": "Flag for Beginning-of-Quarter Separations",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sFrmJbGn": {
+      "label": "Flag for Firm Job Gains: Counts (Job Creation)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EarnHirAS": {
+      "label": "Hires All (Stable): Average Monthly Earnings",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sPayroll": {
+      "label": "Flag for Total Quarterly Payroll: Sum",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEarnHirNS": {
+      "label": "Flag for Hires New (Stable): Average Monthly Earnings",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sFrmJbLsS": {
+      "label": "Flag for Firm Job Loss (Stable): Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "Payroll": {
+      "label": "Total Quarterly Payroll: Sum",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirA": {
+      "label": "Hires All: Counts (Accessions)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "FrmJbCS": {
+      "label": "Job Change (Stable): Net Change",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EmpTotal": {
+      "label": "Employment-Reference Quarter: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirAEndRepl": {
+      "label": "Replacement Hires",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EarnHirNS": {
+      "label": "Hires New (Stable): Average Monthly Earnings",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "firmsize": {
+      "label": "Group: Firm Size group",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "ind_level": {
+      "label": "Group: Industry level of aggregation",
+      "concept": "QWI Categorical Variable",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "TurnOvrS": {
+      "label": "Turnover (Stable)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirNS": {
+      "label": "Hires New (Stable): Counts (New Hires to Full-Quarter Status)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sSep": {
+      "label": "Flag for Separations: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirN": {
+      "label": "Hires New: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "firmage": {
+      "label": "Group: Firm Age group",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "sEmp": {
+      "label": "Flag for Beginning-of-Quarter Employment: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EarnBeg": {
+      "label": "End-of-Quarter Employment: Average Monthly Earnings",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirAEndReplr": {
+      "label": "Flag for Replacement Hiring Rate",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EmpEnd": {
+      "label": "End-of-Quarter Employment: Counts",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "race": {
+      "label": "Group: race",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "SepBegR": {
+      "label": "Beginning-of-Quarter Separation Rate",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirAEndR": {
+      "label": "Flag for End-of-Quarter Hiring Rate",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "EarnSepS": {
+      "label": "Separations (Stable): Average Monthly Earnings",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sHirNs": {
+      "label": "Flag for Hires New (Stable): Counts (New Hires to Full-Quarter Status)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "geo_level": {
+      "label": "Group: Geographic level of aggregation",
+      "concept": "QWI Categorical Variable",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "sex": {
+      "label": "Group: Gender code",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "agegrp": {
+      "label": "Group: Age group code (WIA)",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "HirAEndR": {
+      "label": "End-of-Quarter Hiring Rate",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sFrmJbLs": {
+      "label": "Flag for Firm Job Loss: Counts (Job Destruction)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEmpS": {
+      "label": "Flag for Full-Quarter Employment (Stable): Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sTurnOvrS": {
+      "label": "Flag for Turnover (Stable)",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sFrmJbGnS": {
+      "label": "Flag for Firm Job Gains (Stable): Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "SepS": {
+      "label": "Separations (Stable): Counts (Flow out of Full-Quarter Employment)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "HirAEndReplR": {
+      "label": "Replacement Hiring Rate",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "periodicity": {
+      "label": "Periodicity of report",
+      "concept": "QWI Categorical Variable",
+      "required": "default displayed",
+      "predicateType": "string",
+      "group": "N/A"
+    },
+    "sEmpSpv": {
+      "label": "Flag for Full-Quarter Employment in the Previous Quarter: Counts",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEarnHirAS": {
+      "label": "Flag for Hires All (Stable): Average Monthly Earnings",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "FrmJbGn": {
+      "label": "Firm Job Gains: Counts (Job Creation)",
+      "concept": "Quarterly Workforce Indicators (QWI)",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "quarter": {
+      "label": "Time: Quarter",
+      "concept": "QWI Categorical Variable",
+      "required": "true",
+      "predicateType": "int",
+      "group": "N/A"
+    },
+    "sEarnS": {
+      "label": "Flag for Full Quarter Employment (Stable): Average Monthly Earnings",
+      "concept": "QWI Status Flag",
+      "predicateType": "int",
+      "group": "N/A"
+    }
+  },
+  "geography": {
+    "fips": [
+      {
+        "name": "state",
+        "geoLevelId": "040",
+        "wildcard": false,
+        "limit": "51",
+        "referenceDate": "2010"
+      },
+      {
+        "name": "county",
+        "geoLevelId": "050",
+        "limit": "254",
+        "referenceDate": "2022",
+        "requires": ["state"]
+      },
+      {
+        "name": "workforce investment area",
+        "geoLevelId": "999",
+        "wildcard": false,
+        "limit": "30",
+        "referenceDate": "2013",
+        "requires": ["state"]
+      },
+      {
+        "name": "metropolitan statistical area/micropolitan statistical area",
+        "geoLevelId": "320",
+        "limit": "30",
+        "referenceDate": "2013",
+        "requires": ["state"]
+      }
+    ]
+  },
+  "labels": {
+    "ownercode": "ownercode,label\nA00,\"State and local government plus private ownership\"\nA01,\"Federal government\"\nA05,\"All Private\"\n",
+    "agegrp": "agegrp,label\nA00,\"All Ages (14-99)\"\nA01,\"14-18\"\nA02,\"19-21\"\nA03,\"22-24\"\nA04,\"25-34\"\nA05,\"35-44\"\nA06,\"45-54\"\nA07,\"55-64\"\nA08,\"65-99\"\n",
+    "sex": "sex,label\n0,\"All Sexes\"\n1,\"Male\"\n2,\"Female\"\n",
+    "seasonadj": "seasonadj,label\nS,\"Seasonally adjusted\"\nU,\"Not seasonally adjusted\"\n",
+    "firmage": "firmage,label\n0,\"All Firm Ages\"\n1,\"0-1 Years\"\n2,\"2-3 Years\"\n3,\"4-5 Years\"\n4,\"6-10 Years\"\n5,\"11+ Years\"\nN,\"Firm Age Not Available For Public-Sector Firms\"\n",
+    "firmsize": "firmsize,label\n0,\"All Firm Sizes\"\n1,\"0-19 Employees\"\n2,\"20-49 Employees\"\n3,\"50-249 Employees\"\n4,\"250-499 Employees\"\n5,\"500+ Employees\"\nN,\"Firm Size Not Available For Public-Sector Firms\"\n",
+    "race": "race,label\nA0,\"All Races\"\nA1,\"White Alone\"\nA2,\"Black or African American Alone\"\nA3,\"American Indian or Alaska Native Alone\"\nA4,\"Asian Alone\"\nA5,\"Native Hawaiian or Other Pacific Islander Alone\"\nA6,\"Some Other Race Alone (Not Used)\"\nA7,\"Two or More Race Groups\"\n",
+    "ethnicity": "ethnicity,label\nA0,\"All Ethnicities\"\nA1,\"Not Hispanic or Latino\"\nA2,\"Hispanic or Latino\"\n",
+    "education": "education,label\nE0,\"All Education Categories\"\nE1,\"Less than high school\"\nE2,\"High school or equivalent, no college\"\nE3,\"Some college or Associate degree\"\nE4,\"Bachelor's degree or advanced degree\"\nE5,\"Educational attainment not available (workers aged 24 or younger)\"\n",
+    "periodicity": "periodicity,label\nA,\"Annual data\"\nQ,\"Quarterly data\"\n",
+    "quarter": "quarter,label\n1,1st Quarter of the Year (January-March)\n2,2nd Quarter of the Year (April-June)\n3,3rd Quarter of the Year (July-September)\n4,4th Quarter of the Year (October-December)\n",
+    "industry": "industry,label,ind_level\n00,\"All NAICS Sectors\",A\n000,\"All NAICS Subsectors\",A\n0000,\"All NAICS Industry Groups\",A\n00000,\"All NAICS Industries\",A\n000000,\"All NAICS National Industries\",A\n11,\"Agriculture, Forestry, Fishing and Hunting\",S\n1112,\"Vegetable and Melon Farming\",4\n1114,\"Greenhouse, Nursery, and Floriculture Production\",4\n1119,\"Other Crop Farming\",4\n31-33,\"Manufacturing\",S\n44-45,\"Retail Trade\",S\n48-49,\"Transportation and Warehousing\",S\n72,\"Accommodation and Food Services\",S\n721,\"Accommodation\",3\n722,\"Food Services and Drinking Places\",3\n7225,\"Restaurants and Other Eating Places\",4\n72251,\"Restaurants and Other Eating Places\",5\n722511,\"Full-Service Restaurants\",6",
+    "geography_la": "geography,label,geo_level\n22,\"Louisiana\",S\n22051,\"Jefferson, LA\",C\n22071,\"Orleans, LA\",C\n22103,\"St. Tammany, LA\",C\n2235380,\"New Orleans-Metairie, LA\",M\n2243640,\"Slidell-Mandeville-Covington, LA\",M\n2299999,\"Nonmetropolitan, nonmicropolitan, LA\",M\n22220005,\"East Baton Rouge Parish WIA\",W\n22220025,\"Orleans Parish WIA\",W",
+    "geography_ca": "geography,label,geo_level\n06,\"California\",S\n06037,\"Los Angeles, CA\",C\n0612540,\"Bakersfield-Delano, CA\",M\n0631080,\"Los Angeles-Long Beach-Anaheim, CA\",M\n0642200,\"Santa Maria-Santa Barbara, CA\",M\n0699999,\"Nonmetropolitan, nonmicropolitan, CA\",M",
+    "geography_ct": "geography,label,geo_level\n09,\"Connecticut\",S\n09110,\"Capitol, CT\",C\n09190,\"Western Connecticut, CT\",C\n0925540,\"Hartford-West Hartford-East Hartford, CT\",M\n09090001,\"Eastern WIA\",W"
+  },
+  "counties": [
+    ["NAME", "state", "county"],
+    ["Jefferson Parish, Louisiana", "22", "051"],
+    ["Orleans Parish, Louisiana", "22", "071"],
+    ["St. Tammany Parish, Louisiana", "22", "103"]
+  ],
+  "data": {
+    "orleansFoodPrivate2025Q4": [
+      [
+        "EmpEnd",
+        "sEmpEnd",
+        "HirA",
+        "sHirA",
+        "Sep",
+        "sSep",
+        "EarnS",
+        "sEarnS",
+        "time",
+        "industry",
+        "ownercode",
+        "state",
+        "county"
+      ],
+      ["26242", "1", "8206", "1", "7787", "1", "2945", "1", "2025-Q4", "722", "A05", "22", "071"]
+    ],
+    "orleansFoodPrivate2025": [
+      ["EmpEnd", "sEmpEnd", "time", "industry", "ownercode", "state", "county"],
+      ["27556", "1", "2025-Q1", "722", "A05", "22", "071"],
+      ["26697", "1", "2025-Q2", "722", "A05", "22", "071"],
+      ["25827", "1", "2025-Q3", "722", "A05", "22", "071"],
+      ["26242", "1", "2025-Q4", "722", "A05", "22", "071"]
+    ],
+    "orleansIndustries2025Q4": [
+      ["EmpEnd", "sEmpEnd", "industry", "time", "quarter", "state", "county"],
+      ["48", "1", "1112", "2025-Q4", "4", "22", "071"],
+      [null, "5", "1114", "2025-Q4", "4", "22", "071"],
+      ["0", "1", "1119", "2025-Q4", "4", "22", "071"],
+      ["180655", "1", "00", "2025-Q4", "4", "22", "071"],
+      ["180655", "1", "00", "2025-Q4", "4", "22", "071"],
+      ["26246", "1", "722", "2025-Q4", "4", "22", "071"],
+      ["180655", "1", "00", "2025-Q4", "4", "22", "071"]
+    ],
+    "orleansAllMeasures2025Q4": [
+      [
+        "EarnBeg",
+        "EarnHirAS",
+        "EarnHirNS",
+        "EarnS",
+        "EarnSepS",
+        "Emp",
+        "EmpEnd",
+        "EmpS",
+        "EmpSpv",
+        "EmpTotal",
+        "FrmJbC",
+        "FrmJbCS",
+        "FrmJbGn",
+        "FrmJbGnS",
+        "FrmJbLs",
+        "FrmJbLsS",
+        "HirA",
+        "HirAEnd",
+        "HirAEndR",
+        "HirAEndRepl",
+        "HirAEndReplr",
+        "HirAEndReplR",
+        "HirAs",
+        "HirAS",
+        "HirN",
+        "HirNs",
+        "HirNS",
+        "HirR",
+        "Payroll",
+        "Sep",
+        "SepBeg",
+        "SepBegR",
+        "SepS",
+        "SepSnx",
+        "TurnOvrS",
+        "time",
+        "state",
+        "county"
+      ],
+      [
+        "5490",
+        "3793",
+        "3910",
+        "5907",
+        null,
+        "179936",
+        "180655",
+        "160366",
+        "158676",
+        "211393",
+        "719",
+        "1690",
+        "7353",
+        "7013",
+        "6634",
+        "5323",
+        "31456",
+        "20289",
+        "0.113",
+        "12936",
+        "0.072",
+        "0.072",
+        "15133",
+        "15133",
+        "25535",
+        "13377",
+        "13377",
+        "5921",
+        null,
+        "30737",
+        "19570",
+        "0.109",
+        "13443",
+        null,
+        null,
+        "2025-Q4",
+        "22",
+        "071"
+      ]
+    ],
+    "orleansAllStatuses2025Q4": [
+      [
+        "sEarnBeg",
+        "sEarnHirAS",
+        "sEarnHirNS",
+        "sEarnS",
+        "sEarnSepS",
+        "sEmp",
+        "sEmpEnd",
+        "sEmpS",
+        "sEmpSpv",
+        "sEmpTotal",
+        "sFrmJbC",
+        "sFrmJbCS",
+        "sFrmJbGn",
+        "sFrmJbGnS",
+        "sFrmJbLs",
+        "sFrmJbLsS",
+        "sHirA",
+        "sHirAEnd",
+        "sHirAEndR",
+        "sHirAEndRepl",
+        "sHirAEndReplr",
+        "sHirAs",
+        "sHirN",
+        "sHirNs",
+        "sHirR",
+        "sPayroll",
+        "sSep",
+        "sSepBeg",
+        "sSepBegR",
+        "sSepS",
+        "sSepSnx",
+        "sTurnOvrS",
+        "time",
+        "state",
+        "county"
+      ],
+      [
+        "1",
+        "1",
+        "1",
+        "1",
+        "-1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "1",
+        "6",
+        "6",
+        "6",
+        "1",
+        "1",
+        "1",
+        "1",
+        "5",
+        "1",
+        "1",
+        "6",
+        "1",
+        "-1",
+        "-1",
+        "2025-Q4",
+        "22",
+        "071"
+      ]
+    ],
+    "californiaMetros2025Q4": [
+      [
+        "EmpEnd",
+        "sEmpEnd",
+        "time",
+        "state",
+        "metropolitan statistical area/micropolitan statistical area"
+      ],
+      ["6636409", "1", "2025-Q4", "06", "31080"],
+      ["189127", "1", "2025-Q4", "06", "42200"],
+      ["17026", "1", "2025-Q4", "06", "43760"]
+    ],
+    "louisianaWorkforceArea2025Q4": [
+      ["EmpEnd", "sEmpEnd", "time", "industry", "ownercode", "state", "workforce investment area"],
+      ["26242", "1", "2025-Q4", "722", "A05", "22", "220025"]
+    ],
+    "statesWithoutMichigan2025Q4": [
+      ["EmpEnd", "sEmpEnd", "time", "industry", "ownercode", "state"],
+      ["165669", "1", "2025-Q4", "722", "A05", "22"],
+      ["236980", "1", "2025-Q4", "722", "A05", "53"]
+    ],
+    "michiganPeriod": [
+      ["EmpEnd", "sEmpEnd", "time", "state"],
+      ["4535244", "1", "2000-Q3", "26"],
+      ["4438606", "1", "2000-Q4", "26"],
+      ["3978947", "1", "2021-Q1", "26"],
+      ["4117294", "1", "2021-Q2", "26"],
+      ["4160111", "1", "2021-Q3", "26"],
+      [null, "-1", "2021-Q4", "26"]
+    ]
+  }
+}

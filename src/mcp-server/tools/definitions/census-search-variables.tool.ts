@@ -8,12 +8,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { countLimit } from '@/mcp-server/tools/count-limit.js';
 import { renderNotice } from '@/mcp-server/tools/notice-trailer.js';
+import type { CensusVariable } from '@/services/variable-cache/types.js';
 import {
   type CodeMiss,
+  defaultYearOf,
   describeSiblingHolders,
   getVariableCacheService,
   type LabelsOnly,
-  latestYearOf,
   resolveDataset,
 } from '@/services/variable-cache/variable-cache-service.js';
 
@@ -29,6 +30,8 @@ const LIMIT = countLimit({
   describe: (bounds) =>
     `Variables per page. ${bounds} Follow nextOffset to continue the same search.`,
 });
+
+const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
 
 /** The empty-result notice for a query shaped like a code, by why it matched nothing. */
 function codeMissNotice(
@@ -63,10 +66,23 @@ function labelsOnlyNotice(
   return `${scope.dataset} (${scope.year}) gives no variable a concept of its own, so keywords match variable labels alone.${elsewhere}`;
 }
 
+/**
+ * Where a keyword that names a category can match instead ("women" on abscs, "restaurants" on cbp):
+ * a category is a code of a filter dimension, so no variable's label holds it.
+ */
+function describeCategories(
+  dimensions: ReadonlyArray<Pick<CensusVariable, 'code' | 'label'>>,
+  scope: { dataset: string; year: number },
+): string {
+  if (dimensions.length === 0) return '';
+  const named = LIST.format(dimensions.map(({ code, label }) => `${code} (${label})`));
+  return ` A category is a code of a filter dimension rather than a variable: ${scope.dataset} (${scope.year}) filters on ${named}, and census_list_predicate_values lists the codes of each.`;
+}
+
 export const censusSearchVariables = tool('census_search_variables', {
   title: 'Search Census Variables',
   description:
-    'Search Census variables by keyword across variable labels and concept groups, or look one up by its code. Returns variable codes with human-readable labels — use this to go from a concept like "median household income" to the variable code B19013_001E needed for data queries. A query that is one variable or table code, such as B19013_001E or B19013, returns that variable or the table\'s variables, in code order, ahead of any keyword matches; a code the dataset does not publish gets a notice naming the dataset that does, when one is confirmed. To retrieve every column of a table, pass its ID to census_query_data as group rather than listing its codes. On ACS datasets it returns both estimate (E suffix) and margin-of-error (M suffix) codes so you can request both; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the data-quality tables (B98, B99) publish no margins of error. SAIPE and SAHIE list margins as separate _MOE variables where available. Also use it to find the predicate codes a dataset filters on, such as NAICS2017 in cbp. Adding a word narrows the results, since every word must match. Use offset to continue the same search beyond limit; nextOffset names the next page.',
+    'Search Census variables by keyword across variable labels and concept groups, or look one up by its code. Returns variable codes with human-readable labels — use this to go from a concept like "median household income" to the variable code B19013_001E needed for data queries. A query that is one variable or table code, such as B19013_001E or B19013, returns that variable or the table\'s variables, in code order, ahead of any keyword matches; a code the dataset does not publish gets a notice naming the dataset that does, when one is confirmed. To retrieve every column of a table, pass its ID to census_query_data as group rather than listing its codes. On ACS datasets it returns both estimate (E suffix) and margin-of-error (M suffix) codes so you can request both; the ACS comparison profiles (acs/acs5/cprofile, acs/acs1/cprofile) and the data-quality tables (B98, B99) publish no margins of error. SAIPE and SAHIE list margins as separate _MOE variables where available, and the eits/* surveys (all but eits/bfs) list sampling errors as variables of their own. Also use it to find the predicate codes a dataset filters on, such as NAICS2017 in cbp. Adding a word narrows the results, since every word must match. Use offset to continue the same search beyond limit; nextOffset names the next page.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   input: z.object({
     offset: z
@@ -92,7 +108,7 @@ export const censusSearchVariables = tool('census_search_variables', {
       .number()
       .optional()
       .describe(
-        'Vintage or estimate year to search (default: latest available for the dataset). Use year 2025 for pep/components county and metro/micro columns.',
+        'Vintage or estimate year to search (default: latest available for the dataset). Use year 2025 for pep/components county and metro/micro columns. An eits/* dataset has the same variables in every year.',
       ),
     limit: LIMIT.schema,
   }),
@@ -113,7 +129,7 @@ export const censusSearchVariables = tool('census_search_variables', {
               .string()
               .optional()
               .describe(
-                'Concept of the table the variable belongs to (e.g., "Median Household Income in the Past 12 Months"). Absent for a column shared across tables, such as GEO_ID, whose concept joins every table it appears in, and for a column the dataset publishes no concept for, such as STATE.',
+                'Concept of the table the variable belongs to (e.g., "Median Household Income in the Past 12 Months"). Absent for a column shared across tables, such as GEO_ID, whose concept joins every table it appears in, and for a column the dataset publishes no concept for, such as STATE. On eits/*, whose files publish none, a topic this server assigns, such as "Housing starts".',
               ),
             predicate_type: z
               .string()
@@ -134,7 +150,7 @@ export const censusSearchVariables = tool('census_search_variables', {
           .describe('A single matching Census variable entry.'),
       )
       .describe(
-        "Matching variables, best first: the variable whose code equals the query, or every variable of the table whose ID equals it, in code order; then the keyword matches, fewest words matched only through another form than the one typed first, and among those a variable whose label's last !!-separated segment or whose whole concept equals the query, then the query as a phrase in both label and concept, in the label only, in the concept only, then every word present but not as a phrase; ties go to fewer !! segments in the label, then a table other than an ACS Puerto Rico–only table (ID ending in PR, such as B05012PR) or a B99 allocation table, which counts imputed answers, then a shorter concept, then the code, which puts an E estimate before its M margin of error. A query naming one of those tables, such as nativity in puerto rico, still returns it first. On ACS datasets, codes ending in E are estimates and M are their margins of error, except on the comparison profiles and the data-quality tables (B98, B99), which publish no M codes; on other datasets the suffix carries no such meaning.",
+        "Matching variables, best first: the variable whose code equals the query, or every variable of the table whose ID equals it, in code order; then the keyword matches, fewest words matched only through another form than the one typed first, and among those a variable whose label's last !!-separated segment or whose whole concept equals the query, then the query as a phrase in both label and concept, in the label only, in the concept only, then every word present but not as a phrase; ties go to fewer !! segments in the label, then a table other than an ACS Puerto Rico–only table (ID ending in PR, such as B05012PR) or a B99 allocation table, which counts imputed answers, and a timeseries/qwi/sa measure ahead of its status flag, then a shorter concept, then the code, which puts an E estimate before its M margin of error. A query naming one of those tables, such as nativity in puerto rico, still returns it first. On ACS datasets, codes ending in E are estimates and M are their margins of error, except on the comparison profiles and the data-quality tables (B98, B99), which publish no M codes; on other datasets the suffix carries no such meaning.",
       ),
   }),
 
@@ -166,7 +182,7 @@ export const censusSearchVariables = tool('census_search_variables', {
       .string()
       .optional()
       .describe(
-        'Guidance for no matches, partial-term matches, continuation, the final page or an offset past the end. For a code the dataset does not publish, names the confirmed sibling dataset or census_get_variable for an attribute column; for a table cut inside its code tier, names the last code shown and the next offset. A limit above 3,000 served at 3,000 is said so ahead of the paging guidance. On a dictionary that gives no variable a concept of its own (pep/charv 2025), every notice, with matches or without, ends by saying keywords match labels alone, and names the nearest vintage of the dataset known to publish concepts, when there is one.',
+        'Guidance for no matches (naming the filter dimensions a category such as an industry or owner group is a code of, where the dataset has any), partial-term matches, continuation, the final page or an offset past the end. For a code the dataset does not publish, names the confirmed sibling dataset or census_get_variable for an attribute column; for a table cut inside its code tier, names the last code shown and the next offset. A limit above 3,000 served at 3,000 is said so ahead of the paging guidance. On a dictionary that gives no variable a concept of its own (pep/charv 2025), every notice, with matches or without, ends by saying keywords match labels alone, and names the nearest vintage of the dataset known to publish concepts, when there is one.',
       ),
   },
   // The notice quotes the query.
@@ -200,7 +216,7 @@ export const censusSearchVariables = tool('census_search_variables', {
     {
       reason: 'upstream_error',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Census API answered the dataset's variables.json with an HTTP error, after any retries a transient status earns. A request the Census API refused outright, rather than failing transiently, is marked not retryable.",
+      when: "The Census API answered the dataset's variables.json with an HTTP error, after any retries a transient status earns. A request the Census API refused outright, rather than failing transiently, is marked not retryable. Also raised when the file of an eits/* dataset fails to download or cannot be read.",
       retryable: true,
       thrownBy: 'service',
       recovery:
@@ -210,7 +226,7 @@ export const censusSearchVariables = tool('census_search_variables', {
 
   async handler(input, ctx) {
     const dataset = resolveDataset(input.dataset, 'acs/acs5');
-    const year = input.year ?? latestYearOf(dataset);
+    const year = input.year ?? (await defaultYearOf(dataset, ctx));
     const { limit, clampNotice } = LIMIT.apply(ctx, input.limit);
     const offset = input.offset ?? 0;
 
@@ -259,15 +275,10 @@ export const censusSearchVariables = tool('census_search_variables', {
         ),
       );
     } else if (totalMatches === 0) {
-      ctx.enrich.notice(
-        withLabels(
-          `${clamp}${
-            codeMiss
-              ? codeMissNotice(input.query, codeMiss, { dataset, year })
-              : `No variables matched "${input.query}". Try broader keywords or a different dataset.`
-          }`,
-        ),
-      );
+      const miss = codeMiss
+        ? codeMissNotice(input.query, codeMiss, { dataset, year })
+        : `No variables matched "${input.query}". Try broader keywords or a different dataset.${describeCategories(await service.getFilterDimensions(dataset, year, ctx), { dataset, year })}`;
+      ctx.enrich.notice(withLabels(`${clamp}${miss}`));
     } else if (truncated) {
       const shown = `${matches} variables matched — ${(totalMatches - variables.length).toLocaleString('en-US')} not shown`;
       // A table cut inside its code tier: words added to the code drop it, so narrowing cannot help.

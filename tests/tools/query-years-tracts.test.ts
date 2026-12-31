@@ -5,7 +5,7 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { censusQueryData } from '@/mcp-server/tools/definitions/census-query-data.tool.js';
-import { conceptKey } from '@/mcp-server/tools/query-vintages.js';
+import { conceptKey } from '@/mcp-server/tools/vintage-changes.js';
 import { initCensusApiService } from '@/services/census-api/census-api-service.js';
 import { initVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
 import { readVariableLabels } from '../helpers/variable-labels-readback.js';
@@ -322,7 +322,7 @@ beforeEach(() => {
           }),
           SAEMHI_PT: { label: 'Income', predicateType: 'int' },
           B19013_001E: {
-            label: `Income (in ${year} inflation-adjusted dollars)`,
+            label: `Median income (in ${year} inflation-adjusted dollars)`,
             concept:
               year === 2024
                 ? `Median Household Income in the Past 12 Months (in ${year} Inflation-Adjusted Dollars)`
@@ -452,7 +452,8 @@ beforeEach(() => {
         ['King', '1500', '2020', '7', 'July', '53', '033'],
         ['King', '1400', '2020', '4', 'April', '53', '033'],
       ]);
-    if (year === 2017)
+    const sent = (url.searchParams.get('get') ?? '').split(',');
+    if (year === 2017 && sent.includes('S2701_C05_001E'))
       return new Response("error: unknown variable 'S2701_C05_001E'", { status: 400 });
     if (year === 2015) return new Response(null, { status: 403 });
     if (year === 2019) return new Response(null, { status: 204 });
@@ -482,11 +483,17 @@ beforeEach(() => {
         ['NAME', `${table}_C01_001E`, `${table}_C01_001M`, 'state', 'county'],
         ['King County, Washington', year === 2014 ? '1000' : '1200', '50', '53', '033'],
       ]);
-    if (url.pathname.endsWith('/subject'))
+    if (url.pathname.endsWith('/subject')) {
+      const cells: Record<string, string> = {
+        S2701_C05_001E: year === 2014 ? '88.9' : '5.2',
+        S1701_C03_001E: '13.4',
+      };
+      const codes = sent.filter((code) => code !== 'NAME');
       return Response.json([
-        ['NAME', ...survey.variables, 'state', 'county'],
-        ['King', year === 2014 ? '88.9' : '5.2', '13.4', '53', '033'],
+        ['NAME', ...codes, 'state', 'county'],
+        ['King', ...codes.map((code) => cells[code] ?? null), '53', '033'],
       ]);
+    }
     return Response.json([
       ['NAME', 'B01003_001E', 'state', 'county', 'tract'],
       ['Seattle', '3104', '53', '033', year >= 2020 ? '007101' : '007100'],
@@ -621,6 +628,7 @@ it('preserves rows across more than one batch, with a single clamp and offset', 
 it('keeps estimates beside gaps, including past the end', async () => {
   const r = await runToolContract(censusQueryData, {
     ...survey,
+    variables: ['S2701_C05_001E'],
     years: [2001, 2017, 2019, 2024],
     offset: 1,
   });
@@ -713,20 +721,41 @@ it('keeps repeated records and the estimate year independent of the vintage', as
   expect(text(r)).toContain('2020');
 });
 it('preserves every reason and year if no year succeeds', async () => {
-  const r = await runToolContract(censusQueryData, { ...survey, years: [2001, 2017, 2019] });
+  const r = await runToolContract(censusQueryData, {
+    ...survey,
+    variables: ['S2701_C05_001E'],
+    years: [2001, 2017, 2019],
+  });
   expect(r.structuredContent).toMatchObject({ error: { data: { reason: 'variable_not_found' } } });
   for (const year of [2001, 2017, 2019]) expect(text(r)).toContain(String(year));
 });
-it('ignores changes in the inflation dollar year', async () => {
-  const r = await runToolContract(censusQueryData, {
+it("says which codes are in each year's own dollars, whatever the page (#202)", async () => {
+  const input = { ...tract, variables: ['B19013_001E'], years: [2018, 2020, 2024], limit: 1 };
+  const label = (year: number) => `Median income (in ${year} inflation-adjusted dollars)`;
+  for (const offset of [0, 2, 3]) {
+    const r = await runToolContract(censusQueryData, { ...input, offset });
+    expect(r.structuredContent).toMatchObject({
+      variable_labels: { B19013_001E: label(2024) },
+      variable_labels_by_year: {
+        B19013_001E: { 2018: label(2018), 2020: label(2020), 2024: label(2024) },
+      },
+      notice: expect.stringContaining(
+        "Dollar amounts and income brackets are in each year's own dollars for B19013_001E (2018, 2020, 2024), so changes between years include inflation.",
+      ),
+    });
+    expect((r.structuredContent as { notice: string }).notice).not.toContain('differ by year');
+    const rendered = text(r);
+    expect(rendered).toContain("in each year's own dollars for B19013_001E (2018, 2020, 2024)");
+    for (const year of [2018, 2020, 2024])
+      expect(rendered).toContain(`- **B19013_001E (${year}):** ${label(year)}`);
+  }
+  const single = await runToolContract(censusQueryData, {
     ...tract,
     variables: ['B19013_001E'],
-    years: [2018, 2024],
+    year: 2024,
   });
-  expect(r.structuredContent).toMatchObject({
-    variable_labels: { B19013_001E: 'Income (in 2024 inflation-adjusted dollars)' },
-  });
-  expect(r.structuredContent).not.toHaveProperty('variable_labels_by_year');
+  expect(single.structuredContent).not.toHaveProperty('notice');
+  expect(single.structuredContent).not.toHaveProperty('variable_labels_by_year');
 });
 it.each([
   [{ years: [] }, 'invalid_arguments'],
@@ -737,11 +766,17 @@ it.each([
   ],
   [{ years: [2001] }, 'year_not_available'],
   [{ years: [2019] }, 'no_data'],
-  [{ years: [2017] }, 'variable_not_found'],
+  [{ years: [2017], variables: ['S2701_C05_001E'] }, 'variable_not_found'],
   [{ years: [2014, 2015] }, 'upstream_error'],
   [{ years: [2014, 2018], predicates: { BAD: '1' } }, 'predicate_not_supported'],
 ] as const)('retains typed errors on %j', async (args, reason) => {
-  const r = await runToolContract(censusQueryData, { ...survey, ...args, years: [...args.years] });
+  const variables = 'variables' in args ? [...args.variables] : survey.variables;
+  const r = await runToolContract(censusQueryData, {
+    ...survey,
+    ...args,
+    variables,
+    years: [...args.years],
+  });
   expect(r.structuredContent).toMatchObject({ error: { data: { reason } } });
   expect(text(r)).toContain(reason);
 });
@@ -919,15 +954,16 @@ it('names requested codes beside a group, and the columns of one with few change
   expect(notice).not.toContain('columns of');
 });
 
-it('counts relabelled columns under the years that publish them (#179)', async () => {
+it('counts relabelled columns once, under every year one of them changed (#208)', async () => {
   const r = await runToolContract(censusQueryData, {
     ...subjectYears,
     years: [2012, 2014, 2024],
     group: 'S2704',
   });
+  // Four of the twelve start in 2012 and the rest in 2014.
   expect(r.structuredContent).toMatchObject({
     notice: expect.stringContaining(
-      'Labels differ by year for 4 columns of S2704 (2012, 2014, 2024); 8 columns of S2704 (2014, 2024).',
+      'Labels differ by year for 12 columns of S2704 (2012, 2014, 2024). Check',
     ),
   });
 });
@@ -941,15 +977,19 @@ it('compares the titles of a group whose column codes carry the year (#179)', as
   };
   const r = await runToolContract(censusQueryData, { ...input, years: [2012, 2018, 2024] });
   expect(r.structuredContent).toMatchObject({
-    variable_concepts_by_year: {
-      CP03: {
-        2012: 'SELECTED ECONOMIC CHARACTERISTICS',
-        2018: 'Comparative Economic Characteristics',
-        2024: 'Comparative Economic Characteristics',
-      },
-    },
-    notice: expect.stringContaining('Table titles differ by year for CP03 (2012, 2018, 2024).'),
+    notice: expect.stringContaining(
+      'Table titles differ by year for CP03 (2012, 2018). Each holds until the next year listed. Check',
+    ),
   });
+  expect(
+    (r.structuredContent as { variable_concepts_by_year: unknown }).variable_concepts_by_year,
+  ).toEqual({
+    CP03: {
+      2012: 'SELECTED ECONOMIC CHARACTERISTICS',
+      2018: 'Comparative Economic Characteristics',
+    },
+  });
+  expect(text(r)).not.toContain('CP03 (2024)');
   expect(r.structuredContent).not.toHaveProperty('variable_labels_by_year');
 
   const same = await runToolContract(censusQueryData, { ...input, years: [2018, 2024] });
@@ -1131,6 +1171,9 @@ it('keeps conceptKey normalization linear across large inputs', () => {
 
 const PREDICATE_RECOVERY =
   'Remove the unrecognized key. Call census_search_variables on this dataset and year for the codes it does define — predicate names are vintage-specific, so NAICS2017 and NAICS2022 belong to different years.';
+/** A `NAICS…` key the vintage lacks is answered with its own industry column (#209). */
+const INDUSTRY_RECOVERY =
+  "cbp names its industry column NAICS2012. Use that name, or NAICS, which reads as each year's own column when the call names no other NAICS column.";
 const GEOGRAPHY_RECOVERY =
   'Call census_list_geographies to see supported geography levels for this dataset.';
 
@@ -1141,7 +1184,7 @@ it('keeps scalar, single-year years[], and timeseries notices/hints intact (char
     geography_level: 'county',
     geography_fips: '53033',
     variables: ['ESTAB'],
-    predicates: { NAICS2017: '72' },
+    predicates: { BAD: '1' },
   });
   expect(singleYearPredicate.structuredContent).toMatchObject({
     error: {
@@ -1195,9 +1238,9 @@ it('falls back to declared errors[] recovery for predicate_not_supported and geo
   });
   expect(partialPredicateNotice).toContain('NAICS2017 is not a variable in cbp (2015).');
   expect(partialPredicateNotice).toContain('NAICS2017 is not a variable in cbp (2016).');
-  expect(partialPredicateNotice).toContain(`For 2015-2016: ${PREDICATE_RECOVERY}`);
-  expect(partialPredicateNotice.match(/Remove the unrecognized key/g)).toHaveLength(1);
-  expect(text(partialPredicate)).toContain(`For 2015-2016: ${PREDICATE_RECOVERY}`);
+  expect(partialPredicateNotice).toContain(`For 2015-2016: ${INDUSTRY_RECOVERY}`);
+  expect(partialPredicateNotice.match(/names its industry column/g)).toHaveLength(1);
+  expect(text(partialPredicate)).toContain(`For 2015-2016: ${INDUSTRY_RECOVERY}`);
   expect(dataCalls).toHaveLength(1);
 
   // Uniform multi-year all-fail keeps predicate_not_supported reason and collapses the declared hint.
@@ -1234,9 +1277,9 @@ it('falls back to declared errors[] recovery for predicate_not_supported and geo
   expect(mixedAllFail.structuredContent).toMatchObject({
     error: { data: { reason: 'predicate_not_supported' } },
   });
-  expect(mixedHint).toContain(`For 2016: ${PREDICATE_RECOVERY}`);
+  expect(mixedHint).toContain(`For 2016: ${INDUSTRY_RECOVERY}`);
   expect(mixedHint).toContain('For 2018:');
-  expect(text(mixedAllFail)).toContain(`For 2016: ${PREDICATE_RECOVERY}`);
+  expect(text(mixedAllFail)).toContain(`For 2016: ${INDUSTRY_RECOVERY}`);
   expect(text(mixedAllFail)).toContain('For 2018:');
 
   // Partial-success API geography_not_supported (>12 levels, no levels listed in message).
@@ -1364,7 +1407,9 @@ it('groups repeated per-vintage notices per item while preserving data years and
     variables: ['POP'],
   });
   const pepNotice = (pepCharv.structuredContent as { notice?: string }).notice ?? '';
-  expect(pepNotice).toContain('2023: pep/charv filters on dimensions this query left unset');
+  expect(pepNotice).toContain(
+    '2023: The 2025 release revises these estimates. Use year 2025 for the revised series. pep/charv filters on dimensions this query left unset',
+  );
   expect(pepNotice).toContain('{"YEAR": "2023"}');
   expect(pepNotice).toContain('2025: pep/charv filters on dimensions this query left unset');
   expect(pepNotice).toContain('{"YEAR": "2025"}');
@@ -1411,7 +1456,7 @@ it('groups repeated per-vintage notices per item while preserving data years and
   });
   const combinedNotice = (combined.structuredContent as { notice?: string }).notice ?? '';
   expect(combinedNotice).toContain('NAICS2017 is not a variable in cbp (2016).');
-  expect(combinedNotice).toContain(`For 2016: ${PREDICATE_RECOVERY}`);
+  expect(combinedNotice).toContain(`For 2016: ${INDUSTRY_RECOVERY}`);
   expect(combinedNotice).toContain('2018, 2021: cbp filters on dimensions this query left unset');
   expect(combinedNotice.match(/filters on dimensions this query left unset/g)).toHaveLength(1);
 });

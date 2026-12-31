@@ -11,6 +11,7 @@ import {
 } from '@/services/census-api/census-api-service.js';
 import type { CensusRequestContext } from '@/services/census-api/census-request.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import { isFileDataset } from '@/services/census-files/census-files.js';
 import { getVariableCacheService } from '@/services/variable-cache/variable-cache-service.js';
 
 /** One parent GEO_ID with its vintage variant and one seven-character child summary identifier. */
@@ -165,7 +166,11 @@ export async function resolveUcgidLevel(
       reason: 'ucgid_not_supported',
       dataset,
       year,
-      recovery: { hint: ucgidScopeErrors[1].recovery },
+      recovery: {
+        hint: isFileDataset(dataset)
+          ? `Use geography_level and the standard geography inputs. No year of ${dataset} takes ucgid.`
+          : ucgidScopeErrors[1].recovery,
+      },
     });
   }
 

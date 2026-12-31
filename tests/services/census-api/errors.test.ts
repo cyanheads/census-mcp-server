@@ -171,4 +171,27 @@ describe('levelNotSupportedMessage', () => {
       `Geography level "tract" does not exist in bps (1989). Available levels: state, place, ${CBSA}.`,
     );
   });
+
+  it.each([
+    ['counties', 'pep/components', 2026, 'Use year 2025 or omit year'],
+    ['msa', 'pep/components', 2026, 'Use year 2025 or omit year'],
+    ['nation', 'pep/components', 2025, 'Use year 2026 or omit year'],
+    ['states', 'pep/subcounty', 2025, 'Use year 2010 or 2020'],
+    ['counties', 'bps', 1989, 'County permit files start in 1990'],
+  ])(
+    'gives %j on %s %i the release advice its published name gets',
+    (level, dataset, year, advice) => {
+      const message = levelNotSupportedMessage(level, dataset, year, ['place']);
+      expect(message).toContain(
+        `Geography level "${level}" does not exist in ${dataset} (${year}). `,
+      );
+      expect(message).toContain(advice);
+    },
+  );
+
+  it('gives no release advice to an alias of a level no release publishes', () => {
+    expect(levelNotSupportedMessage('zcta', 'pep/components', 2026, ['us', 'region'])).toBe(
+      'Geography level "zcta" does not exist in pep/components (2026). Available levels: us, region.',
+    );
+  });
 });

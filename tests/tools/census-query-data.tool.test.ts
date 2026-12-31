@@ -68,6 +68,8 @@ beforeEach(async () => {
   vi.mocked(getCensusApiService).mockReturnValue({
     queryData: mockQueryData,
     checkGeography: mockCheckGeography,
+    // No geography metadata, so a level is read as typed.
+    fetchGeographyLevels: vi.fn(async () => []),
   } as never);
 
   // Default: the level and its parents are valid for the dataset.

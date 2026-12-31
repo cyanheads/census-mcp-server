@@ -12,12 +12,14 @@ import {
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { censusCallContext } from '@/services/census-api/census-request.js';
+import { resetIndicatorFiles } from '@/services/census-files/indicator-store.js';
 import type { CensusVariable, RawVariablesJson } from '@/services/variable-cache/types.js';
 import {
+  ambiguousRowDetails,
   annotationColumnsFor,
   CONCEPT_VINTAGES,
   DATASET_AVAILABLE_YEARS,
-  DATASET_LATEST_YEARS,
+  defaultYearOf,
   describeAmbiguousRows,
   describeEmptyPredicatedResult,
   describeNaicsSectorRange,
@@ -45,6 +47,7 @@ import {
   everyWordMatcher,
   rankVariables,
 } from '@/services/variable-cache/variable-search.js';
+import { READ_ON, serveIndicators } from '../../helpers/indicator-files.js';
 
 vi.mock('@/config/server-config.js', () => ({
   getDiscoveryConfig: vi.fn(() => ({ variableCacheTtlHours: 24, clampLimits: true })),
@@ -223,7 +226,7 @@ describe('isAcsDataset', () => {
   it('covers every registered dataset — no code falls outside the two branches', () => {
     for (const dataset of KNOWN_DATASETS) {
       expect(typeof isAcsDataset(dataset)).toBe('boolean');
-      expect(DATASET_LATEST_YEARS[dataset]).toBeTypeOf('number');
+      expect(latestYearOf(dataset)).toBeTypeOf('number');
     }
   });
 });
@@ -918,6 +921,36 @@ const charvRecordVariablesJson = {
   },
 };
 
+describe('VariableCacheService.findIndustryColumn (#209)', () => {
+  /** Every NAICS-named entry each dictionary publishes, `required` as served. */
+  const REQUIRED = { required: 'default displayed' };
+  it.each([
+    ['cbp', 2015, { NAICS2012: REQUIRED, NAICS2012_TTL: {} }, 'NAICS2012'],
+    ['cbp', 2023, { NAICS2017: REQUIRED }, 'NAICS2017'],
+    ['nonemp', 2002, { NAICS2002: {}, NAICS_TTL: {} }, 'NAICS2002'],
+    ['ecnbasic', 2012, { NAICS2012: REQUIRED, NAICS2012_TTL: {}, FOOTID_NAICS: {} }, 'NAICS2012'],
+    ['timeseries/bds', 2023, { NAICS: REQUIRED }, 'NAICS'],
+    ['timeseries/bds', 2023, { NAICS: REQUIRED, NAICS2017: {} }, 'NAICS'],
+    ['cbp', 2023, { NAICS2017: REQUIRED, NAICS2022: REQUIRED }, undefined],
+    ['pep/charv', 2025, { AGE: REQUIRED }, undefined],
+  ] as const)('%s %i reads %j as %s', async (dataset, year, entries, column) => {
+    queue({
+      variables: Object.fromEntries(
+        Object.entries({ ESTAB: {}, ...entries }).map(([code, entry]) => [
+          code,
+          { label: code, predicateType: 'string', ...entry },
+        ]),
+      ),
+    });
+    expect(await service.findIndustryColumn(dataset, year, createMockContext())).toBe(column);
+  });
+
+  it('names none on a file dataset, for no request', async () => {
+    expect(await service.findIndustryColumn('bps', 2024, createMockContext())).toBeUndefined();
+    expect(requestedUrls).toEqual([]);
+  });
+});
+
 describe('VariableCacheService.getRecordDimensions', () => {
   it.each([
     ['nonemp', 2002, true, true],
@@ -1609,6 +1642,8 @@ describe('describeEmptyPredicatedResult', () => {
       ['cbp', 2012, 'NAICS2012', '48', '48-49'],
       ['nonemp', 2024, 'NAICS2022', '44', '44-45'],
       ['nonemp', 1997, 'NAICS1997', '33', '31-33'],
+      ['abscs', 2021, 'NAICS2017', '44', '44-45'],
+      ['absnesd', 2023, 'NAICS2022', '48', '48-49'],
       ['timeseries/bds', 1978, 'NAICS', '31', '31-33'],
       ['timeseries/bds', 2023, 'NAICS', '45', '44-45'],
       ['timeseries/bds', 2023, 'NAICS', '49', '48-49'],
@@ -2285,9 +2320,21 @@ describe('resolveDataset (#32)', () => {
     ['acsse', 'acs/acsse'],
     ['CBP', 'cbp'],
     ['ACS/ACS5/PROFILE', 'acs/acs5/profile'],
+    // #213: an indicator program by its short code, and by the Census API's path for it.
+    ['RESCONST', 'eits/resconst'],
+    ['hv', 'eits/hv'],
+    ['timeseries/eits/marts', 'eits/marts'],
+    [' Timeseries/EITS/BFS ', 'eits/bfs'],
   ])('resolves %j to %s', (input, expected) => {
     expect(resolveDataset(input)).toBe(expected);
   });
+
+  it.each(['timeseries/eits', 'timeseries/eits/ftd', 'timeseries/bps', 'eits/timeseries/eits/hv'])(
+    'reads %j as no dataset (#213)',
+    (input) => {
+      expect(rejectionOf(input)).toMatchObject({ data: { reason: 'dataset_not_found' } });
+    },
+  );
 
   it('reads a blank optional dataset as the fallback', () => {
     expect(resolveDataset(undefined, 'acs/acs5')).toBe('acs/acs5');
@@ -2526,7 +2573,7 @@ describe('VariableCacheService — a vintage the dataset does not serve', () => 
 });
 
 /**
- * `KNOWN_DATASETS` and `DATASET_LATEST_YEARS` derive from `DATASET_AVAILABLE_YEARS` rather than
+ * `KNOWN_DATASETS` and `latestYearOf` derive from `DATASET_AVAILABLE_YEARS` rather than
  * standing as their own literals. A wrong maximum would silently redirect every query that omits
  * `year` to a different vintage, so the defaults are pinned rather than recomputed by the test.
  */
@@ -2536,7 +2583,8 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
    * pep/charv 2025 vintage.
    */
   it('defaults each dataset to its newest published vintage', () => {
-    expect(DATASET_LATEST_YEARS).toEqual({
+    const latest = [...KNOWN_DATASETS].filter((dataset) => !dataset.startsWith('eits/'));
+    expect(Object.fromEntries(latest.map((d) => [d, latestYearOf(d)]))).toEqual({
       'acs/acs5': 2024,
       'acs/acs5/profile': 2024,
       'acs/acs5/subject': 2024,
@@ -2558,16 +2606,57 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
       'timeseries/poverty/saipe/schdist': 2025,
       'timeseries/healthins/sahie': 2024,
       'timeseries/bds': 2023,
+      'timeseries/qwi/sa': 2025,
       'dec/dhc': 2020,
       'dec/dp': 2020,
       'dec/sdhc': 2020,
       'dec/ddhca': 2020,
       'dec/ddhcb': 2020,
+      'dec/dpgu': 2020,
+      'dec/dhcgu': 2020,
+      'dec/dpvi': 2020,
+      'dec/dhcvi': 2020,
+      'dec/dpas': 2020,
+      'dec/dhcas': 2020,
+      'dec/dpmp': 2020,
+      'dec/dhcmp': 2020,
       cbp: 2023,
       ecnbasic: 2022,
       nonemp: 2024,
+      abscs: 2024,
+      absnesd: 2024,
       geoinfo: 2025,
     });
+  });
+
+  /** #213: an indicator file gains a year every January, with no restart and no edit here. */
+  it('opens the new year on the indicator files alone, while the server runs', () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-31T23:59:00Z') });
+    try {
+      const first = {
+        'eits/resconst': 1959,
+        'eits/ressales': 1963,
+        'eits/marts': 1992,
+        'eits/hv': 1956,
+        'eits/bfs': 2004,
+      };
+      for (const [dataset, year] of Object.entries(first)) {
+        expect(DATASET_AVAILABLE_YEARS[dataset]?.[0]).toBe(year);
+        expect(DATASET_AVAILABLE_YEARS[dataset]?.at(-1)).toBe(2026);
+        expect(DATASET_AVAILABLE_YEARS[dataset]).toHaveLength(2026 - year + 1);
+      }
+      expect(() => service.validateYear('eits/hv', 2027)).toThrow('cannot be queried for 2027');
+
+      vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+      for (const dataset of Object.keys(first)) {
+        expect(DATASET_AVAILABLE_YEARS[dataset]?.at(-1)).toBe(2027);
+        expect(latestYearOf(dataset)).toBe(2027);
+        expect(() => service.validateYear(dataset, 2027)).not.toThrow();
+      }
+      expect(latestYearOf('bps')).toBe(2026);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   /**
@@ -2660,7 +2749,12 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
     // #146, checked 2026-12-16.
     ['pep/charv', 2023],
     ['pep/charv', 2025],
-  ])('asks the Census API for %s %i (#91, #92, #146)', async (dataset, year) => {
+    // #211, checked 2026-12-31.
+    ['abscs', 2017],
+    ['abscs', 2024],
+    ['absnesd', 2018],
+    ['absnesd', 2024],
+  ])('asks the Census API for %s %i (#91, #92, #146, #211)', async (dataset, year) => {
     await service.checkPredicates({ dataset, year, supplied: [] }, createMockContext());
 
     expect(requestedUrls).toEqual([
@@ -2679,7 +2773,9 @@ describe('dataset registries derived from DATASET_AVAILABLE_YEARS', () => {
     ['pep/charv', 2024],
     ['geoinfo', 2019],
     ['geoinfo', 2026],
-  ])('refuses %s %i before any request (#91, #92)', async (dataset, year) => {
+    ['abscs', 2025],
+    ['absnesd', 2017],
+  ])('refuses %s %i before any request (#91, #92, #211)', async (dataset, year) => {
     await expect(
       service.checkPredicates({ dataset, year, supplied: [] }, createMockContext()),
     ).rejects.toMatchObject({
@@ -3003,6 +3099,39 @@ describe('record-row notices over a wildcarded dimension', () => {
     expect(text).toMatch(
       /^Add the record you want to predicates, e\.g\. \{"NAICS2017": "1009"\} — /,
     );
+  });
+
+  /** #213: periods run oldest first, and the newest is the one a caller ranks. */
+  it('quotes and suggests the newest periods of an indicator file', () => {
+    const months = (count: number) =>
+      Array.from({ length: count }, (_, i) => {
+        const code = `2026-${String(i + 1).padStart(2, '0')}`;
+        return { code, label: `Month ${i + 1}` };
+      });
+    const text = describeAmbiguousRows({ PERIOD: months(11) }, []);
+    expect(text).toMatch(
+      /^Add the record you want to predicates, e\.g\. \{"PERIOD": "2026-11"\} — PERIOD took "2026-11" \(Month 11\), "2026-10" \(Month 10\), /,
+    );
+    expect(text).toContain('"2026-02" (Month 2), and 1 more in the data.');
+    expect(text).not.toContain('"2026-01"');
+    expect(describeAmbiguousRows({ PERIOD: months(2) }, [])).toContain(
+      'e.g. {"PERIOD": "2026-02"} — PERIOD took "2026-02" (Month 2) and "2026-01" (Month 1) in the data.',
+    );
+
+    const details = ambiguousRowDetails({ PERIOD: months(11) });
+    expect(details.recordValueCounts).toEqual({ PERIOD: 11 });
+    expect(details.recordValues.PERIOD?.map(({ code }) => code)).toEqual([
+      '2026-11',
+      '2026-10',
+      '2026-09',
+      '2026-08',
+      '2026-07',
+      '2026-06',
+      '2026-05',
+      '2026-04',
+      '2026-03',
+      '2026-02',
+    ]);
   });
 
   it('describeAmbiguousRows keeps only the steps when nothing in the response separates the rows', () => {
@@ -4748,6 +4877,42 @@ describe('VariableCacheService.findSiblingDatasets (#65)', () => {
     );
     // acs/acs1/profile has no 2020 vintage, so it is never asked.
     expect(probes()).toEqual(['/data/2020/dec/dp/variables/DP1_0001C.json']);
+  });
+
+  it.each([
+    ['P1_001N', 'dec/dpgu', 'dec/dhcgu'],
+    ['PCT12_001N', 'dec/dpvi', 'dec/dhcvi'],
+    ['HBG1_001N', 'dec/dpas', 'dec/dhcas'],
+    ['DP3_0001C', 'dec/dhcmp', 'dec/dpmp'],
+  ])(
+    "sends %s on %s to the Island Area's other file alone (#210)",
+    async (code, dataset, other) => {
+      serve({ [`/data/2020/${other}/variables/${code}.json`]: held(code) });
+
+      await expect(find([code], dataset, 2020)).resolves.toEqual(new Map([[code, other]]));
+      expect(probes()).toEqual([`/data/2020/${other}/variables/${code}.json`]);
+    },
+  );
+
+  it('never asks a dataset of the states for an Island Area code, nor the reverse (#210)', async () => {
+    serve({
+      '/data/2020/acs/acs5/profile/variables/DP2_0001C.json': notHeld(),
+      '/data/2020/dec/dp/variables/DP2_0001C.json': notHeld(),
+    });
+
+    // dec/dp, dec/dhc and the ACS hold codes of these shapes, and no row for Guam.
+    await expect(
+      find(['DP1_0160C', 'B01003_001E', 'S1701_C03_001E', 'DP03_0062E'], 'dec/dpgu', 2020),
+    ).resolves.toEqual(new Map());
+    await expect(find(['P99_001N', 'B01003_001E'], 'dec/dhcgu', 2020)).resolves.toEqual(new Map());
+    expect(requestedUrls).toEqual([]);
+
+    // DP2 is a table of the island profiles alone, so no caller of dec/dhc is sent to one.
+    await expect(find(['DP2_0001C'], 'dec/dhc', 2020)).resolves.toEqual(new Map());
+    expect(probes()).toEqual([
+      '/data/2020/acs/acs5/profile/variables/DP2_0001C.json',
+      '/data/2020/dec/dp/variables/DP2_0001C.json',
+    ]);
   });
 
   it('asks only the candidates listed for the year', async () => {
@@ -7779,5 +7944,152 @@ describe('VariableCacheService — #198 regression tests', () => {
       ctx,
     );
     expect(check.unknown).toEqual(['B07201_003M']);
+  });
+});
+
+/** #213: the dictionary of an indicator dataset is read out of the file that holds its data. */
+describe('indicator file dictionaries', () => {
+  let request: ReturnType<typeof serveIndicators>;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: READ_ON });
+    resetIndicatorFiles();
+    request = serveIndicators();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const search = (dataset: string, query: string, limit = 50) =>
+    service.searchVariables({ dataset, query, limit, year: 2026 }, createMockContext());
+  const codesOf = async (dataset: string, query: string) =>
+    (await search(dataset, query)).variables.map(({ code }) => code);
+
+  it.each([
+    [
+      'eits/resconst',
+      'housing starts',
+      [
+        'ASTARTS_MULTI_SA',
+        'ASTARTS_SINGLE_SA',
+        'ASTARTS_TOTAL_SA',
+        'STARTS_MULTI',
+        'STARTS_SINGLE',
+        'STARTS_TOTAL',
+      ],
+    ],
+    ['eits/marts', 'retail sales', ['44X72_MPCSM', '44X72_MPCSM_SA', '44X72_SM', '44X72_SM_SA']],
+    ['eits/hv', 'homeownership rate', ['RATE_HOR', 'RATE_SAHOR_SA']],
+    ['eits/bfs', 'business applications', ['TOTAL_BA_BA', 'TOTAL_BA_BA_SA']],
+    ['eits/ressales', 'median home price', ['SOLD_MEDIAN']],
+    ['eits/marts', 'grocery stores', ['4451_MPCSM', '4451_MPCSM_SA', '4451_SM', '4451_SM_SA']],
+    ['eits/marts', 'online sales', ['454_MPCSM', '454_MPCSM_SA', '454_SM', '454_SM_SA']],
+    ['eits/marts', 'restaurant sales', ['722_MPCSM', '722_MPCSM_SA', '722_SM', '722_SM_SA']],
+  ])('finds the figures on %s for "%s", ahead of any error', async (dataset, query, figures) => {
+    const found = await codesOf(dataset, query);
+    expect(found.slice(0, figures.length)).toEqual(figures);
+    const isError = found.map((code) => /_E_/.test(code));
+    expect(isError.slice(0, figures.length)).not.toContain(true);
+  });
+
+  it('lists every figure of a topic before its first error', async () => {
+    const found = await codesOf('eits/resconst', 'housing starts');
+    const firstError = found.findIndex((code) => code.includes('_E_'));
+    expect(firstError).toBe(6);
+    expect(found.slice(firstError).every((code) => code.includes('_E_'))).toBe(true);
+  });
+
+  it.each(['44X72_SM_SA', '44x72_sm_sa', '`44X72_SM_SA`'])(
+    'finds a code that starts with a digit from %j',
+    async (query) => {
+      expect(await search('eits/marts', query)).toMatchObject({
+        variables: [{ code: '44X72_SM_SA' }],
+        codeMatches: 1,
+        totalMatches: 1,
+      });
+    },
+  );
+
+  it('still reads a number or a digit-led word as a keyword', async () => {
+    expect((await search('eits/marts', '4451')).codeMatches).toBe(0);
+    expect(await codesOf('eits/marts', '4451')).toHaveLength(8);
+    expect((await search('eits/bfs', '4Q')).codeMiss).toBeUndefined();
+    expect((await search('eits/marts', '44X72_NOPE_SA')).codeMiss).toEqual(undefined);
+    expect((await search('eits/hv', '99_NOPE')).codeMiss).toEqual({
+      kind: 'absent',
+      code: '99_NOPE',
+    });
+  });
+
+  it('declares PERIOD as the dimension that separates rows, and no filter dimension', async () => {
+    const ctx = createMockContext();
+    expect(await service.getRecordDimensions('eits/hv', 2026, ctx)).toEqual([
+      {
+        code: 'PERIOD',
+        label: 'Month (YYYY-MM) or quarter (YYYY-Qn) of the row',
+        labelAttribute: 'PERIOD',
+      },
+    ]);
+    expect(await service.getFilterDimensions('eits/hv', 2026, ctx)).toEqual([]);
+    const period = await service.findVariable('PERIOD', 'eits/hv', 2026, ctx);
+    expect(period && isRecordDimension(period)).toBe(true);
+    expect(period?.codeColumn).toBe(true);
+  });
+
+  it('takes PERIOD as a predicate and refuses any other before a download', async () => {
+    const ctx = createMockContext();
+    await expect(
+      service.checkPredicates({ dataset: 'eits/hv', year: 2026, supplied: ['MONTH'] }, ctx),
+    ).rejects.toMatchObject({
+      message: 'eits/hv accepts only PERIOD in predicates.',
+      data: { reason: 'predicate_not_supported', unknownPredicates: ['MONTH'] },
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(
+      await service.checkPredicates({ dataset: 'eits/hv', year: 2026, supplied: ['PERIOD'] }, ctx),
+    ).toEqual({ filterDimensions: [], unset: [], unknown: [] });
+  });
+
+  it('answers lookups in any case, reports a miss, and has no table groups', async () => {
+    const ctx = createMockContext();
+    const lookup = (codes: string[]) => service.getVariablesByCode(codes, 'eits/hv', 2026, ctx);
+    await expect(lookup(['rate_hor', 'NOPE'])).rejects.toMatchObject({
+      message: 'Variable codes not found in eits/hv (2026): NOPE',
+      data: {
+        reason: 'variable_not_found',
+        recovery: {
+          hint: 'Use census_search_variables to find valid codes for this dataset and year.',
+        },
+      },
+    });
+    expect((await lookup(['rate_hor'])).variables).toEqual([
+      {
+        code: 'RATE_HOR',
+        label: 'Rate — Homeownership Rate (percent, not seasonally adjusted)',
+        concept: 'Homeownership and vacancy rates',
+        predicateType: 'float',
+      },
+    ]);
+    await expect(service.resolveGroup('RATE', 'eits/hv', 2026, ctx)).rejects.toMatchObject({
+      message: 'eits/hv has individual columns and no table groups.',
+      data: { reason: 'variable_not_found' },
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('defaults to the year of the newest period, which is not yet the calendar’s in January', async () => {
+    const ctx = createMockContext();
+    vi.setSystemTime(new Date('2027-01-15T12:00:00Z'));
+    expect(latestYearOf('eits/hv')).toBe(2027);
+    expect(await defaultYearOf('eits/hv', ctx)).toBe(2026);
+    expect(await defaultYearOf('acs/acs1', ctx)).toBe(2025);
+    // The dictionary is the file's, so a year without data still has it.
+    expect(await service.findVariable('RATE_HOR', 'eits/hv', 2027, ctx)).toBeDefined();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a failed download as one', async () => {
+    request.mockResolvedValue(new Response('Not found', { status: 404 }));
+    await expect(search('eits/hv', 'rate')).rejects.toMatchObject({
+      data: { reason: 'upstream_error', retryable: false },
+    });
   });
 });

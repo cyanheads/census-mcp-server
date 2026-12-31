@@ -29,15 +29,29 @@ import {
   withCensusRetry,
 } from '@/services/census-api/census-request.js';
 import { censusHttpError, yearNotAvailable } from '@/services/census-api/errors.js';
+import { readGeographyLevel } from '@/services/census-api/geography-level.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
 import {
   fileLevels,
   fileVariables,
   isFileDataset,
   populationColumnHint,
+  type YearlyDataset,
 } from '@/services/census-files/census-files.js';
+import type { IndicatorFile } from '@/services/census-files/indicator-file.js';
+import { loadIndicatorFile } from '@/services/census-files/indicator-store.js';
+import { PERIOD, PERIOD_VARIABLE } from '@/services/census-files/indicator-variables.js';
+import { checkIndicatorPredicates } from '@/services/census-files/indicator-years.js';
+import { indicatorYears, isIndicatorDataset } from '@/services/census-files/indicators.js';
 import { POPULATION_FILES } from '@/services/census-files/population.js';
-import { censusDatasetUrl, isEstimateSeries } from './estimate-series.js';
+import {
+  describeWorkforceDefaults,
+  describeWorkforceRows,
+  offersCategories,
+  readQuarters,
+  TIME_COLUMNS,
+} from '@/services/workforce/workforce-dimensions.js';
+import { censusDatasetUrl, isEstimateSeries, isWorkforceDataset } from './estimate-series.js';
 import type {
   CensusGroup,
   CensusVariable,
@@ -67,8 +81,10 @@ const annual = (first: number, last: number) =>
 
 /**
  * Vintages each dataset can be queried for, and the only place they are written down —
- * `KNOWN_DATASETS`, `DATASET_LATEST_YEARS`, and the `available_years` census_list_datasets
+ * `KNOWN_DATASETS`, `latestYearOf`, and the `available_years` census_list_datasets
  * advertises all derive from it, so a caller cannot be pointed at a year the query path refuses.
+ * The `eits/*` lists run to the current year and are worked out on each read, so nothing may keep
+ * a copy.
  *
  * The list is what a query here can answer with, which is narrower than what the Census API
  * hosts, for three separate reasons. A vintage can be absent upstream: `pep/charv` publishes the
@@ -118,6 +134,21 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
   'pep/subcounty': [...POPULATION_FILES['pep/subcounty'].keys()],
   'pep/components': [...POPULATION_FILES['pep/components'].keys()],
   bps: annual(1980, 2026),
+  get 'eits/resconst'() {
+    return indicatorYears('eits/resconst');
+  },
+  get 'eits/ressales'() {
+    return indicatorYears('eits/ressales');
+  },
+  get 'eits/marts'() {
+    return indicatorYears('eits/marts');
+  },
+  get 'eits/hv'() {
+    return indicatorYears('eits/hv');
+  },
+  get 'eits/bfs'() {
+    return indicatorYears('eits/bfs');
+  },
   'dec/pl': [2000, 2010, 2020],
   'dec/sf1': [2000, 2010],
   'dec/sf3': [2000],
@@ -126,18 +157,30 @@ export const DATASET_AVAILABLE_YEARS: Record<string, number[]> = {
   'dec/sdhc': [2020],
   'dec/ddhca': [2020],
   'dec/ddhcb': [2020],
+  'dec/dpgu': [2020],
+  'dec/dhcgu': [2020],
+  'dec/dpvi': [2020],
+  'dec/dhcvi': [2020],
+  'dec/dpas': [2020],
+  'dec/dhcas': [2020],
+  'dec/dpmp': [2020],
+  'dec/dhcmp': [2020],
   cbp: [2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023],
   ecnbasic: [2012, 2017, 2022],
   nonemp: [
     1997, 1998, 1999, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2012, 2013, 2014, 2015, 2016,
     2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
   ],
+  abscs: annual(2017, 2024),
+  absnesd: annual(2018, 2024),
   geoinfo: [2020, 2021, 2022, 2023, 2024, 2025],
   // Years returned by selecting YEAR without a filter. Both SAIPE dictionaries stop at 2021.
   'timeseries/poverty/saipe': [1989, 1993, ...annual(1995, 2025)],
   'timeseries/poverty/saipe/schdist': [1995, 1997, ...annual(1999, 2025)],
   'timeseries/healthins/sahie': annual(2006, 2024),
   'timeseries/bds': annual(1978, 2023),
+  // 2026-Q1 holds beginning-of-quarter employment alone, which repeats the end of 2025-Q4.
+  'timeseries/qwi/sa': annual(1990, 2025),
 };
 
 /** Known dataset codes for validation. */
@@ -157,7 +200,8 @@ const DATASET_RECOVERY = {
  * segment of exactly one two-segment code (`acs5` is `acs/acs5`, `pl` is `dec/pl`). A third segment
  * (`profile`, `subject`) never resolves, because it is or can become shared — acs/acs5/subject
  * stopped being the only `subject` when acs/acs1/subject was added — so its recovery names the
- * codes that end in it instead.
+ * codes that end in it instead. The Census API's path for an indicator program
+ * (`timeseries/eits/resconst`) resolves to its file here, which holds the same series.
  */
 export function resolveDataset(input: string | undefined, fallback?: string): string {
   const trimmed = input?.trim() ?? '';
@@ -172,6 +216,8 @@ export function resolveDataset(input: string | undefined, fallback?: string): st
 
   const code = trimmed.toLowerCase();
   if (KNOWN_DATASETS.has(code)) return code;
+  const program = code.replace(/^timeseries\/(?=eits\/)/, '');
+  if (isIndicatorDataset(program)) return program;
 
   if (!code.includes('/')) {
     const segments = [...KNOWN_DATASETS].map((known) => known.split('/'));
@@ -200,26 +246,73 @@ export function resolveDataset(input: string | undefined, fallback?: string): st
   });
 }
 
-/** Map of dataset to latest available year. */
-export const DATASET_LATEST_YEARS: Record<string, number> = Object.fromEntries(
-  Object.entries(DATASET_AVAILABLE_YEARS).map(([dataset, years]) => [dataset, Math.max(...years)]),
-);
-
 /**
  * The vintage a call that omits `year` reads: the dataset's newest. Every registered dataset has
  * one, and `resolveDataset` rejects an unregistered code before any handler reads this, so a
- * miss is a programmer error rather than a caller's.
+ * miss is a programmer error rather than a caller's. On `eits/*` it is the current year, which can
+ * have no data yet: `defaultYearOf` gives the year such a call reads.
  */
 export function latestYearOf(dataset: string): number {
-  const year = DATASET_LATEST_YEARS[dataset];
-  if (year === undefined) throw new Error(`No vintage is registered for dataset "${dataset}".`);
-  return year;
+  const years = DATASET_AVAILABLE_YEARS[dataset];
+  if (years === undefined) throw new Error(`No vintage is registered for dataset "${dataset}".`);
+  return Math.max(...years);
+}
+
+/**
+ * The year a call that omits `year` reads on any dataset: `latestYearOf`, or on `eits/*` the year of
+ * the newest period in the file, which this downloads when it is not held.
+ */
+export async function defaultYearOf(dataset: string, ctx: Context): Promise<number> {
+  return isIndicatorDataset(dataset)
+    ? (await loadIndicatorFile(dataset, ctx)).newest.year
+    : latestYearOf(dataset);
+}
+
+/**
+ * The year a Quarterly Workforce Indicators call reads. The request sends it as `time`, which
+ * cannot be combined with a `year` predicate, so the predicate is taken out of the map and any
+ * `quarter` beside it is put in the published form. Both keys are matched in any case.
+ */
+function selectWorkforceYear(
+  dataset: string,
+  year: number | undefined,
+  predicates: Record<string, string | string[]>,
+): number {
+  for (const [key, value] of Object.entries(predicates)) {
+    if (key.toUpperCase() !== 'QUARTER') continue;
+    const quarters = readQuarters(value, dataset);
+    if (quarters === undefined) delete predicates[key];
+    else predicates[key] = quarters;
+  }
+  const yearKey = Object.keys(predicates).find((key) => key.toUpperCase() === 'YEAR');
+  if (yearKey === undefined) return year ?? latestYearOf(dataset);
+  const selected = predicates[yearKey];
+  if (year !== undefined || typeof selected !== 'string' || !/^\d{4}$/.test(selected)) {
+    throw validationError(
+      year !== undefined
+        ? 'The year input conflicts with predicates.year.'
+        : 'predicates.year takes one four-digit year.',
+      {
+        reason: 'invalid_year_selector',
+        dataset,
+        recovery: {
+          hint: 'Remove year from predicates and use the year input, or years in census_query_data for several.',
+        },
+      },
+    );
+  }
+  const available = DATASET_AVAILABLE_YEARS[dataset];
+  if (!available?.includes(Number(selected)))
+    throw yearNotAvailable(dataset, Number(selected), available);
+  delete predicates[yearKey];
+  return Number(selected);
 }
 
 /**
  * Set YEAR on the normalized predicate map for an annual series. Selecting YEAR without
  * filtering it requests every estimate. The newest requested year scopes shared metadata.
- * Vintage-based products such as pep/charv keep their independent YEAR predicate.
+ * Vintage-based products such as pep/charv keep their independent YEAR predicate, and a quarterly
+ * series gives its year up to `time` (`selectWorkforceYear`).
  */
 export function selectDataYear(
   dataset: string,
@@ -229,13 +322,14 @@ export function selectDataYear(
   geographyLevel?: string,
 ): number {
   if (dataset === 'pep/components' && year === undefined) {
-    const level = geographyLevel?.trim().toLowerCase();
     return (
-      DATASET_AVAILABLE_YEARS[dataset]?.findLast((release) =>
-        fileLevels(dataset, release).some((entry) => entry.name === level),
-      ) ?? latestYearOf(dataset)
+      DATASET_AVAILABLE_YEARS[dataset]?.findLast((release) => {
+        const names = fileLevels(dataset, release).map((entry) => entry.name);
+        return names.includes(readGeographyLevel(geographyLevel ?? '', names).level);
+      }) ?? latestYearOf(dataset)
     );
   }
+  if (isWorkforceDataset(dataset)) return selectWorkforceYear(dataset, year, predicates);
   if (!isEstimateSeries(dataset)) return year ?? latestYearOf(dataset);
   const selected = predicates.YEAR;
   if (selected === undefined) {
@@ -542,7 +636,8 @@ function stateOfRow(level: string, row: CensusDataRow): string | undefined {
  * lives in the subject tables, `S0201` alone in `acs/acs1/spp`, `DP1` in `dec/dp`. A prefix counts
  * only when a digit follows it, so `SEX`, `STATE`, and `CPOP` match no row and `CP03` is never read
  * as a `C` table. Decennial `P`/`H` tables sit in several `dec/*` datasets at once and the
- * business and estimate datasets carry no table prefix, so neither has a row.
+ * business and estimate datasets carry no table prefix, so neither has a row. The Island Areas
+ * profiles stay out of the `DP` row: each covers one area, and reads the same code as another line.
  */
 const SIBLING_CANDIDATES: ReadonlyArray<readonly [prefix: string, datasets: readonly string[]]> = [
   ['CP', ['acs/acs5/cprofile', 'acs/acs1/cprofile']],
@@ -551,6 +646,18 @@ const SIBLING_CANDIDATES: ReadonlyArray<readonly [prefix: string, datasets: read
   ['C', ['acs/acs5', 'acs/acs1']],
   ['S', ['acs/acs5/subject', 'acs/acs1/subject', 'acs/acs1/spp']],
   ['K', ['acs/acsse']],
+];
+
+/**
+ * The two 2020 files of each Island Area, its profile (`DP` lines) and its detailed tables. A code
+ * one of them lacks is looked for in the other alone: a dataset that publishes the code for the
+ * states has no row for the area.
+ */
+const ISLAND_AREA_FILES: ReadonlyArray<readonly [profile: string, tables: string]> = [
+  ['dec/dpgu', 'dec/dhcgu'],
+  ['dec/dpvi', 'dec/dhcvi'],
+  ['dec/dpas', 'dec/dhcas'],
+  ['dec/dpmp', 'dec/dhcmp'],
 ];
 
 /** Most tables one failed lookup probes siblings for. */
@@ -586,9 +693,16 @@ function publishedSpelling(code: string): string {
  * The datasets to probe for a code missing from `dataset`, in order: the requested dataset left
  * out, only those listed for `year`, and the requested survey's own datasets first. Text holding a
  * character no column or table ID holds (`CODE_CHARACTERS`) has none, since no dataset publishes it.
+ * An Island Area file has one, the area's other file, for a code shaped like that file's tables.
  */
 function siblingCandidates(code: string, dataset: string, year: number): string[] {
   if (!CODE_CHARACTERS.test(code)) return [];
+  const area = ISLAND_AREA_FILES.find((files) => files.includes(dataset));
+  if (area) {
+    const [profile, tables] = area;
+    if (dataset === tables) return /^DP\d/.test(code) ? [profile] : [];
+    return /^(?:P|H|PCT|HCT|PBG|HBG)\d/.test(code) ? [tables] : [];
+  }
   const row = SIBLING_CANDIDATES.find(
     ([prefix]) => code.startsWith(prefix) && /\d/.test(code.charAt(prefix.length)),
   );
@@ -638,7 +752,7 @@ export function recordLabelColumnsFor(dimensions: RecordDimension[]): Record<str
 
 /**
  * Map each requested measure that publishes a flag column to that column. A withheld business
- * value holds `0`, so the flag is what the response needs to read the number at all.
+ * value holds `0` or null, so the flag is what the response needs to read the number at all.
  */
 export function flagColumnsFor(
   codes: readonly string[],
@@ -655,9 +769,9 @@ export function flagColumnsFor(
 /**
  * The columns a share of `numerator` over `denominator` reads (`QueryColumns.shareColumns`): the
  * denominator, then each part's margin of error where it publishes one (ACS, the comparison profiles
- * and the B98 and B99 tables excepted), then each part's flag column (cbp, ecnbasic, nonemp). A
- * margin derives the share's own, and a flag is what tells a withheld part, which holds `0`, from a
- * real zero.
+ * and the B98 and B99 tables excepted), then each part's flag column (the business datasets). A
+ * margin derives the share's own, and a flag is what tells a withheld part, which holds `0` or null,
+ * from a real zero or an empty cell.
  */
 export function shareColumnsFor(
   numerator: string,
@@ -801,11 +915,24 @@ export function wildcardColumnsFor(
  */
 const QUOTED_VALUE_LIMIT = 10;
 
+/**
+ * Each record column's values, a file's periods turned newest first: a caller ranks the newest, and
+ * the texts below quote and suggest from the front.
+ */
+function newestPeriodFirst(
+  observed: Record<string, Array<{ code: string; label: string }>>,
+): Array<[string, Array<{ code: string; label: string }>]> {
+  return Object.entries(observed).map(([code, values]) => [
+    code,
+    code === PERIOD ? values.toReversed() : values,
+  ]);
+}
+
 /** Keep comparison errors proportional to the number of dimensions, even for whole industries. */
 export function ambiguousRowDetails(
   observed: Record<string, Array<{ code: string; label: string }>>,
 ) {
-  const entries = Object.entries(observed);
+  const entries = newestPeriodFirst(observed);
   return {
     recordValues: Object.fromEntries(
       entries.map(([code, values]) => [code, values.slice(0, QUOTED_VALUE_LIMIT)]),
@@ -834,11 +961,12 @@ function splittingRecordColumns(
 ):
   | { entries: Array<[string, Array<{ code: string; label: string }>]>; example: string }
   | undefined {
-  const entries = Object.entries(observed).filter(([, values]) => values.length > 1);
+  const entries = newestPeriodFirst(observed).filter(([, values]) => values.length > 1);
   const first = entries[0];
   if (!first) return;
-  const example = first[1].slice(0, QUOTED_VALUE_LIMIT).at(-1)?.code ?? '';
-  return { entries, example: `{"${first[0]}": "${example}"}` };
+  const [column, values] = first;
+  const example = column === PERIOD ? values[0] : values.slice(0, QUOTED_VALUE_LIMIT).at(-1);
+  return { entries, example: `{"${column}": "${example?.code ?? ''}"}` };
 }
 
 /**
@@ -869,6 +997,10 @@ export function describeRecordRows(
   requested: readonly string[] = [],
   uneven = false,
 ): string {
+  const quarterly = isWorkforceDataset(dataset)
+    ? describeWorkforceRows(observed, listedPredicates)
+    : undefined;
+  if (quarterly) return quarterly;
   const rows = `${uneven ? 'up to ' : ''}${rowsPerGeography.toLocaleString('en-US')}`;
   const brokenDown = (code: string) => wildcards.includes(code) || requested.includes(code);
   const breakdowns = Object.entries(observed)
@@ -979,6 +1111,12 @@ export function describeUnsetPredicates(
   year: number,
   applied: Record<string, string> = {},
 ): string {
+  if (isWorkforceDataset(dataset))
+    return describeWorkforceDefaults(
+      { dataset, year },
+      unset.map(({ code }) => code),
+      applied,
+    );
   const named = unset
     .map((p) => {
       const label = applied[p.code];
@@ -1048,10 +1186,11 @@ export function knownAppliedFilterDefaults(
 
 /**
  * The two-digit NAICS codes the business datasets publish only inside a sector range. `cbp`,
- * `ecnbasic`, and `nonemp` publish manufacturing, retail trade, and transportation and warehousing
- * as `31-33`, `44-45`, and `48-49` under every NAICS revision they declare, and answer `31`, `32`,
- * `33`, `44`, `45`, `48`, and `49` with no row (api.census.gov: `cbp` 2012–2023, `ecnbasic` 2012,
- * 2017, and 2022, `nonemp` 1997, 2012, and 2024). Keyed by caller-supplied value.
+ * `ecnbasic`, `nonemp`, `abscs`, and `absnesd` publish manufacturing, retail trade, and
+ * transportation and warehousing as `31-33`, `44-45`, and `48-49` under every NAICS revision they
+ * declare, and answer `31`, `32`, `33`, `44`, `45`, `48`, and `49` with no row (api.census.gov:
+ * `cbp` 2012–2023, `ecnbasic` 2012, 2017, and 2022, `nonemp` 1997, 2012, and 2024, `abscs` 2020,
+ * 2021, and 2023, `absnesd` 2023). Keyed by caller-supplied value.
  */
 const NAICS_SECTOR_RANGES: ReadonlyMap<string, string> = new Map([
   ['31', '31-33'],
@@ -1068,7 +1207,10 @@ const NAICS_RANGE_DATASETS: ReadonlySet<string> = new Set([
   'cbp',
   'ecnbasic',
   'nonemp',
+  'abscs',
+  'absnesd',
   'timeseries/bds',
+  'timeseries/qwi/sa',
 ]);
 
 /**
@@ -1207,9 +1349,10 @@ function describePredicateRange(
   dimension: string,
   value: string,
 ): string {
-  return NAICS_DIMENSION.test(dimension)
-    ? describeNaicsSectorRange(dataset, year, dimension, value)
-    : '';
+  const industry = isWorkforceDataset(dataset)
+    ? dimension === 'industry'
+    : NAICS_DIMENSION.test(dimension);
+  return industry ? describeNaicsSectorRange(dataset, year, dimension, value) : '';
 }
 
 /**
@@ -1258,6 +1401,9 @@ export function describeUnmatchedPredicateValues(
 
   const quote = (value: { dimension: string; code: string }) =>
     `${value.dimension} "${value.code}"`;
+  // The workforce query itself says which of its publication rules a listed value met.
+  if (isWorkforceDataset(dataset))
+    return `No row came back for ${unmatched.length} of the ${listed.length} listed predicate values: ${listCodes(unmatched.map(quote))}. A quarter outside the range the state publishes, or a category unpublished for the geography or beside the other predicates, has no row.`;
   const ranges = unmatched.map((value) =>
     describePredicateRange(dataset, year, value.dimension, value.code),
   );
@@ -1330,6 +1476,8 @@ const VAR_FLAG_STD_ATTR_EA = 1 << 10;
 const VAR_FLAG_STD_ATTR_EAMMA = 1 << 11;
 /** `attributes` is literally `[`${stem}M`, `${stem}MA`, `${stem}EA`]` (older ACS subject / 2005 vintages). */
 const VAR_FLAG_STD_ATTR_MMAEA = 1 << 12;
+/** A status column `s<code>` sits beside the measure (Quarterly Workforce Indicators). */
+const VAR_FLAG_HAS_STATUS = 1 << 13;
 const VAR_FLAG_STD_ATTR_WITH_MOE = VAR_FLAG_STD_ATTR_EAMMA | VAR_FLAG_STD_ATTR_MMAEA;
 const VAR_FLAG_STD_ATTR_ANY = VAR_FLAG_STD_ATTR_EA | VAR_FLAG_STD_ATTR_WITH_MOE;
 
@@ -1357,7 +1505,8 @@ interface CacheEntry {
   /**
    * Non-standard `attributes` lists, in the order listed — `GEO_ID` → `["NAME"]`,
    * `CP03_2019_001E` → `["CP03_2019_001EA", "CP03_2024to2019_001SS"]`, business-dataset flags,
-   * and any list whose order or members differ from standard ACS `[EA]` / `[EA, M, MA]`.
+   * and any list whose order or members differ from standard ACS `[EA]` / `[EA, M, MA]` /
+   * `[M, MA, EA]`.
    */
   attributeLists: Map<string, string[]>;
   /**
@@ -1375,8 +1524,8 @@ interface CacheEntry {
   groups: string[];
   /**
    * The dataset's spelling of each column name that is not all uppercase, keyed by its uppercase
-   * form. Only the comparison profiles have any (`CP03_2024to2019_062SS`), and upstream rejects
-   * the uppercased spelling.
+   * form. Only the comparison profiles (`CP03_2024to2019_062SS`) and the Quarterly Workforce
+   * Indicators (`EmpEnd`, `industry`) have any, and upstream rejects the uppercased spelling.
    */
   spellings: Map<string, string>;
   supportsUcgid: boolean;
@@ -1390,8 +1539,6 @@ interface CacheEntry {
   /** Raw variables only (no synthesized ACS `M` entries); `getVariable` hydrates/synthesizes on demand. */
   variables: Map<string, StoredVariable>;
 }
-
-type FileDataset = Parameters<typeof fileVariables>[0];
 
 function poolIndex(pool: string[], index: Map<string, number>, value: string): number {
   let id = index.get(value);
@@ -1444,6 +1591,7 @@ function hydrateVariable(entry: CacheEntry, code: string, stored: StoredVariable
   if (stored.labelAttribute !== undefined) variable.labelAttribute = stored.labelAttribute;
   if ((flags & VAR_FLAG_HAS_ANNOTATION) !== 0) variable.annotationAttribute = `${code}A`;
   if ((flags & VAR_FLAG_HAS_FLAG) !== 0) variable.flagAttribute = `${code}_F`;
+  if ((flags & VAR_FLAG_HAS_STATUS) !== 0) variable.flagAttribute = `s${code}`;
   if ((flags & VAR_FLAG_HAS_MOE) !== 0) variable.moeCode = `${code.slice(0, -1)}M`;
   if ((flags & VAR_FLAG_EXPLICIT_MOE) !== 0) {
     const estimateCode = `${code.slice(0, -1)}E`;
@@ -1612,15 +1760,18 @@ function buildLocalEntry(localVars: readonly CensusVariable[]): CacheEntry {
   };
 }
 
-/** A lookup keeps the original failure and its sibling hints when no partial result is available. */
-function missingVariablesError(
-  missing: string[],
+/**
+ * The next step for codes a vintage lacks: the release or level that has a population column, the
+ * sibling dataset a probe confirmed (`holders`), and `search`, a sentence naming the tool that
+ * finds a code, for the rest.
+ */
+export function describeMissingCodes(
+  missing: readonly string[],
   holders: ReadonlyMap<string, string>,
-  dataset: string,
-  year: number,
-) {
-  const search = 'census_search_variables to find valid codes for this dataset and year.';
-  const elsewhere = populationColumnHint(dataset, year, missing);
+  scope: { dataset: string; year: number; level?: string; search: string },
+): string {
+  const { dataset, year, level, search } = scope;
+  const elsewhere = populationColumnHint(dataset, year, missing, level);
   // One probe runs per table, so a code whose table a probe placed in a sibling is pointed
   // there too — never back at the dataset that cannot hold it. Text no column holds is in no
   // table, so it keeps the search hint.
@@ -1649,17 +1800,42 @@ function missingVariablesError(
       ? []
       : [
           unplaced.length === missing.length
-            ? `Use ${search}`
-            : `For ${listCodes(unplaced)}, use ${search}`,
+            ? search
+            : `For ${listCodes(unplaced)}, ${search.charAt(0).toLowerCase()}${search.slice(1)}`,
         ]),
   ];
+  return hints.join(' ');
+}
+
+/** A lookup keeps the original failure and its sibling hints when no partial result is available. */
+function missingVariablesError(
+  missing: string[],
+  holders: ReadonlyMap<string, string>,
+  dataset: string,
+  year: number,
+) {
   return notFound(`Variable codes not found in ${dataset} (${year}): ${missing.join(', ')}`, {
     reason: 'variable_not_found',
     missingCodes: missing,
     dataset,
     year,
-    recovery: { hint: hints.join(' ') },
+    recovery: {
+      hint: describeMissingCodes(missing, holders, {
+        dataset,
+        year,
+        search: 'Use census_search_variables to find valid codes for this dataset and year.',
+      }),
+    },
   });
+}
+
+/** The next step for a table a dataset lacks; `sibling` is the dataset a probe confirmed holds it. */
+export function describeMissingTable(id: string, dataset: string, sibling?: string): string {
+  if (isFileDataset(dataset))
+    return 'Omit group and use census_search_variables to choose individual columns.';
+  return sibling
+    ? describeSiblingHolders(new Map([[id, sibling]]))
+    : "Call census_search_variables with words from the table's subject: a table ID is the part of a variable code before its underscore (B01001 for B01001_001E).";
 }
 
 /** The entry's spelling of a code given in any case, or the code uppercased when it lists none. */
@@ -1747,6 +1923,9 @@ export class VariableCacheService {
    */
   private readonly localEntries = new Map<string, CacheEntry>();
 
+  /** Dictionaries read from indicator files, each let go with the file it describes. */
+  private readonly indicatorEntries = new WeakMap<IndicatorFile, CacheEntry>();
+
   /** Whether the dataset's raw variables metadata declares the geography predicate. */
   async supportsUcgid(dataset: string, year: number, ctx: Context): Promise<boolean> {
     return (await this.getEntry(dataset, year, ctx)).supportsUcgid;
@@ -1814,15 +1993,46 @@ export class VariableCacheService {
   }
 
   /**
-   * The table `id` names, with every column `group(<ID>)` returns (`CensusGroup`). The ID is
-   * matched regardless of case and surrounding space against the tables variables.json files its
-   * columns under, and comes back in the dataset's spelling, which the Census API matches exactly.
-   * Reads the cached variables.json, so a known table spends no request.
-   *
-   * A table the dataset files no column under is `variable_not_found`, thrown before any data
-   * request goes out — the Census API would answer it with a 400. Its recovery names the sibling
-   * dataset that publishes the table when a `groups/<ID>.json` probe confirms one
-   * (`findSiblingDatasets`): an `S` table asked of acs/acs5 is in acs/acs5/subject.
+   * A predicate map with each key in the dataset's own spelling, matched as `resolveSpellings`
+   * matches a code. The Quarterly Workforce Indicators publish lowercase dimensions and reject
+   * `INDUSTRY`. A key the dataset does not list comes back uppercased.
+   */
+  async resolvePredicates<T>(
+    predicates: Readonly<Record<string, T>>,
+    dataset: string,
+    year: number,
+    ctx: Context,
+  ): Promise<Record<string, T>> {
+    const entry = await this.getEntry(dataset, year, ctx);
+    const resolved: Record<string, T> = Object.create(null);
+    for (const [key, value] of Object.entries(predicates)) resolved[spellingIn(entry, key)] = value;
+    return resolved;
+  }
+
+  /**
+   * Which of `codes` (as `resolveSpellings` returns them) the dataset lists neither as a variable
+   * nor inside a variable's `attributes`. The Census API answers every column in either list and
+   * rejects the rest. Reads the cached variables.json.
+   */
+  async unlistedCodes(
+    codes: readonly string[],
+    dataset: string,
+    year: number,
+    ctx: Context,
+  ): Promise<Set<string>> {
+    const entry = await this.getEntry(dataset, year, ctx);
+    return new Set(
+      codes.filter((code) => !hasVariable(entry, code) && !hasAttributeName(entry, code)),
+    );
+  }
+
+  /**
+   * The table `id` names (`findGroup`). A table the dataset files no column under is
+   * `variable_not_found`, thrown before any data request goes out — the Census API would answer it
+   * with a 400. Its recovery names the sibling dataset that publishes the table when a
+   * `groups/<ID>.json` probe confirms one (`findSiblingDatasets`): an `S` table asked of acs/acs5 is
+   * in acs/acs5/subject. The error of a file dataset carries no `year`, since it has no table in any,
+   * so a call over several years stops at the first.
    */
   async resolveGroup(
     id: string,
@@ -1830,39 +2040,43 @@ export class VariableCacheService {
     year: number,
     ctx: Context,
   ): Promise<CensusGroup> {
-    const entry = await this.getEntry(dataset, year, ctx);
+    const group = await this.findGroup(id, dataset, year, ctx);
+    if (group) return group;
     const wanted = id.trim().toUpperCase();
     if (isFileDataset(dataset))
       throw notFound(`${dataset} has individual columns and no table groups.`, {
         reason: 'variable_not_found',
         group: wanted,
         dataset,
-        year,
-        recovery: {
-          hint: 'Omit group and use census_search_variables to choose individual columns.',
-        },
+        recovery: { hint: describeMissingTable(wanted, dataset) },
       });
-    const table = tablesOf(entry).get(wanted);
-    if (!table) {
-      const sibling = (await this.findSiblingDatasets([wanted], dataset, year, ctx, 'groups')).get(
-        wanted,
-      );
-      throw notFound(
-        `Table ${wanted} not found in ${dataset} (${year}).`,
-        {
-          reason: 'variable_not_found',
-          group: wanted,
-          dataset,
-          year,
-          recovery: {
-            hint: sibling
-              ? describeSiblingHolders(new Map([[wanted, sibling]]))
-              : "Call census_search_variables with words from the table's subject: a table ID is the part of a variable code before its underscore (B01001 for B01001_001E).",
-          },
-        },
-        { literals: sibling ? [sibling] : ['B01001', 'B01001_001E'] },
-      );
-    }
+    const data = { reason: 'variable_not_found', group: wanted, dataset, year };
+    const sibling = (await this.findSiblingDatasets([wanted], dataset, year, ctx, 'groups')).get(
+      wanted,
+    );
+    throw notFound(
+      `Table ${wanted} not found in ${dataset} (${year}).`,
+      { ...data, recovery: { hint: describeMissingTable(wanted, dataset, sibling) } },
+      { literals: sibling ? [sibling] : ['B01001', 'B01001_001E'] },
+    );
+  }
+
+  /**
+   * The table `id` names, with every column `group(<ID>)` returns (`CensusGroup`), or undefined when
+   * the dataset files no column under it. The ID is matched regardless of case and surrounding space
+   * against the tables variables.json files its columns under, and comes back in the dataset's
+   * spelling, which the Census API matches exactly. Reads the cached variables.json, so it spends no
+   * request.
+   */
+  async findGroup(
+    id: string,
+    dataset: string,
+    year: number,
+    ctx: Context,
+  ): Promise<CensusGroup | undefined> {
+    const entry = await this.getEntry(dataset, year, ctx);
+    const table = isFileDataset(dataset) ? undefined : tablesOf(entry).get(id.trim().toUpperCase());
+    if (!table) return;
 
     // Each column is followed by its attributes, as the Census API lays a group out; a column
     // already placed — an ACS margin of error is both an attribute and a synthesized entry — stays
@@ -2088,7 +2302,9 @@ export class VariableCacheService {
     params: { dataset: string; year: number; supplied: string[] },
     ctx: Context,
   ): Promise<PredicateCheck> {
-    if (isFileDataset(params.dataset) && params.supplied.length > 0)
+    if (isIndicatorDataset(params.dataset))
+      checkIndicatorPredicates(params.dataset, params.supplied);
+    else if (isFileDataset(params.dataset) && params.supplied.length > 0)
       throw validationError(`${params.dataset} does not support predicates.`, {
         reason: 'predicate_not_supported',
         unknownPredicates: params.supplied,
@@ -2104,7 +2320,9 @@ export class VariableCacheService {
       const variable = hydrateVariable(entry, code, stored);
       if (!isFilterDimension(variable)) continue;
       filterDimensions.push(code);
-      if (!supplied.has(code)) {
+      // Naming a dimension published at one value would offer a choice the dataset lacks.
+      const fixed = isWorkforceDataset(params.dataset) && !offersCategories(code);
+      if (!supplied.has(code) && !fixed) {
         unset.push({
           code,
           label: variable.label,
@@ -2143,7 +2361,10 @@ export class VariableCacheService {
     return found;
   }
 
-  /** Look up one variable, returning undefined rather than throwing when it is not defined. */
+  /**
+   * Look up one variable in any case, returning undefined rather than throwing when it is not
+   * defined. Its `code` is the dataset's own spelling.
+   */
   async findVariable(
     code: string,
     dataset: string,
@@ -2151,7 +2372,27 @@ export class VariableCacheService {
     ctx: Context,
   ): Promise<CensusVariable | undefined> {
     const entry = await this.getEntry(dataset, year, ctx);
-    return getVariable(entry, code);
+    return getVariable(entry, spellingIn(entry, code));
+  }
+
+  /**
+   * The vintage's industry column: `NAICS` where its variables.json publishes that name, else the
+   * one code there naming a NAICS revision (`NAICS2017`). The Census renames the column at each
+   * revision, so the dictionary is the authority rather than a list of datasets and years. Whether
+   * it is marked required says nothing: `nonemp` 2002 leaves `NAICS2002` unmarked. Undefined when
+   * the dictionary names none, or several revisions and no way to choose. The Quarterly Workforce
+   * Indicators hold NAICS codes in `industry`, so that is theirs.
+   */
+  async findIndustryColumn(
+    dataset: string,
+    year: number,
+    ctx: Context,
+  ): Promise<string | undefined> {
+    if (isWorkforceDataset(dataset)) return 'industry';
+    const entry = await this.getEntry(dataset, year, ctx);
+    const columns = [...entry.variables.keys()].filter((code) => NAICS_DIMENSION.test(code));
+    if (columns.includes('NAICS')) return 'NAICS';
+    return columns.length === 1 ? columns[0] : undefined;
   }
 
   /**
@@ -2228,8 +2469,10 @@ export class VariableCacheService {
   ): Promise<RecordDimension[]> {
     const entry = await this.getEntry(dataset, year, ctx);
     const dimensions: RecordDimension[] = [];
+    // Every workforce row echoes its year and quarter in `time`, so neither is requested.
+    const echoed = isWorkforceDataset(dataset) ? TIME_COLUMNS : new Set<string>();
     for (const [code, stored] of entry.variables) {
-      if (stored.labelAttribute === undefined) continue;
+      if (stored.labelAttribute === undefined || echoed.has(code)) continue;
       const variable = hydrateVariable(entry, code, stored);
       if (isRecordDimension(variable)) {
         dimensions.push({
@@ -2536,7 +2779,7 @@ export class VariableCacheService {
   }
 
   /** Serve an immutable local file-dataset descriptor outside the downloaded-dictionary LRU. */
-  private getFileEntry(dataset: FileDataset, year: number): CacheEntry {
+  private getFileEntry(dataset: YearlyDataset, year: number): CacheEntry {
     const localKey = dataset === 'bps' ? 'bps' : `${dataset}:${year}`;
     const existing = this.localEntries.get(localKey);
     if (existing) return existing;
@@ -2545,12 +2788,24 @@ export class VariableCacheService {
     return entry;
   }
 
+  /** The dictionary an indicator file carries, the same for every year of it. */
+  private getIndicatorEntry(file: IndicatorFile): CacheEntry {
+    const existing = this.indicatorEntries.get(file);
+    if (existing) return existing;
+    const entry = buildLocalEntry([PERIOD_VARIABLE, ...file.variables]);
+    this.indicatorEntries.set(file, entry);
+    return entry;
+  }
+
   /** Get or fetch the cache entry for a dataset+year. Cached in-memory with TTL. */
   private async getEntry(dataset: string, year: number, ctx: Context): Promise<CacheEntry> {
     this.validateDataset(dataset);
     this.validateYear(dataset, year);
 
-    if (isFileDataset(dataset)) return this.getFileEntry(dataset, year);
+    if (isFileDataset(dataset))
+      return isIndicatorDataset(dataset)
+        ? this.getIndicatorEntry(await loadIndicatorFile(dataset, ctx))
+        : this.getFileEntry(dataset, year);
 
     const cacheKey = censusDatasetUrl(dataset, year);
     const existing = this.cache.get(cacheKey);
@@ -2588,6 +2843,7 @@ export class VariableCacheService {
     // The E/M suffix convention is an ACS table convention, not a Census-wide one — inferring
     // it elsewhere, or on the ACS comparison profiles, invents codes the dataset does not have.
     const inferMargins = publishesMarginsOfError(dataset);
+    const workforce = isWorkforceDataset(dataset);
 
     for (const [code, entry] of Object.entries(rawVars)) {
       if (code === 'for' || code === 'in' || code === 'ucgid' || code === 'time') continue;
@@ -2601,7 +2857,7 @@ export class VariableCacheService {
 
       // `attributes` is a comma-separated list mixing flag columns with the label column
       // (e.g. "NAICS2017_F,NAICS2017_LABEL,NAICS2017_F"). Standard uppercase ACS patterns
-      // (`[EA]` and `[EA, M, MA]`) pack into `flags` instead of duplicating ~110k strings.
+      // (`[EA]`, `[EA, M, MA]`, `[M, MA, EA]`) pack into `flags` instead of duplicating ~110k strings.
       const attributes =
         entry.attributes
           ?.split(',')
@@ -2629,6 +2885,7 @@ export class VariableCacheService {
 
       // YEAR labels itself. SAHIE publishes each category label as a standalone column.
       if (isEstimateSeries(dataset) && code === 'YEAR') labelAttribute = code;
+      if (workforce && TIME_COLUMNS.has(code)) labelAttribute = code;
       if (dataset === 'timeseries/healthins/sahie' && code.endsWith('CAT')) {
         const description = `${code.slice(0, -3)}_DESC`;
         if (Object.hasOwn(rawVars, description)) labelAttribute = description;
@@ -2666,6 +2923,9 @@ export class VariableCacheService {
       ) {
         flags |= VAR_FLAG_HAS_FLAG;
       }
+      // The Quarterly Workforce Indicators publish the status as a variable of its own.
+      const hasStatus = workforce && Object.hasOwn(rawVars, `s${code}`);
+      if (hasStatus) flags |= VAR_FLAG_HAS_STATUS;
 
       // Infer E↔M sibling codes by suffix pattern: ACS variables.json omits M-suffix (MOE)
       // variables, but the data API serves one for each estimate that lists it in `attributes`.
@@ -2700,7 +2960,9 @@ export class VariableCacheService {
 
       variables.set(code, stored);
       const upper = code.toUpperCase();
-      if (upper !== code) spellings.set(upper, code);
+      // Three pairs of workforce measures differ in case alone (`HirAs`, `HirAS`) and return the
+      // same value. Either spelling reads as the one with a status column.
+      if (upper !== code && (hasStatus || !spellings.has(upper))) spellings.set(upper, code);
     }
 
     // Mark estimates whose M sibling is absent from variables.json for on-demand synthesis.

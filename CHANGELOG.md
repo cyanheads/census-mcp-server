@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-12-31
+
+New datasets for business owners, quarterly jobs and pay, economic indicators and the 2020 Island Areas censuses. Queries across years return the codes each vintage publishes, and place lookups refuse or flag matches inside longer words.
+
 ## [0.11.1](changelog/0.11.x/0.11.1.md) — 2026-12-29
 
 Compact dictionary cache, multi-year notices and file-dataset hints

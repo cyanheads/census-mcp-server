@@ -68,7 +68,7 @@ export function indicatorUrl(dataset: IndicatorDataset): string {
 
 /**
  * The first year with data through the current one, so a new year opens with no edit here. The
- * current year can hold no period yet: `newestYear` says which one a file reaches.
+ * current year can hold no period yet: `defaultYearOf` says which one a file reaches.
  */
 export function indicatorYears(dataset: IndicatorDataset): number[] {
   const first = Math.min(...Object.values(PROGRAMS[dataset].since));

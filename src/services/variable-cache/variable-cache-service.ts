@@ -681,9 +681,9 @@ function tableOfCode(code: string): string {
 }
 
 /**
- * A code as the per-variable endpoint spells it. That endpoint matches case, and every column is
- * uppercase except the comparison profiles' significance columns (`CP03_2024to2019_062SS`), so the
- * uppercased form a missing code arrives in would 404 in the very dataset that publishes it.
+ * A code as the per-variable endpoint spells it. That endpoint matches case, so the uppercased form
+ * a missing code arrives in would 404 for the comparison profiles' significance columns
+ * (`CP03_2024to2019_062SS`) in the very dataset that publishes them.
  */
 function publishedSpelling(code: string): string {
   return code.replace(/^(CP\d{2}(?:PR)?_\d{4})TO(\d{4}_\d+SS)$/, '$1to$2');
@@ -1977,10 +1977,11 @@ export class VariableCacheService {
 
   /**
    * The dataset's own spelling of each code, matched regardless of case. Every column is uppercase
-   * except the comparison profiles' significance columns (`CP03_2024to2019_062SS`), whose
-   * uppercased form the Census API rejects. A code the dataset does not list comes back
-   * uppercased, so a rejection names it the way it names the caller's other codes. Reads the
-   * cached variables.json, so it spends a request only when nothing has loaded it yet.
+   * except the comparison profiles' significance columns (`CP03_2024to2019_062SS`) and the
+   * Quarterly Workforce Indicators (`EmpEnd`, `industry`), whose uppercased forms the Census API
+   * rejects. A code the dataset does not list comes back uppercased, so a rejection names it the
+   * way it names the caller's other codes. Reads the cached variables.json, so it spends a request
+   * only when nothing has loaded it yet.
    */
   async resolveSpellings(
     codes: readonly string[],

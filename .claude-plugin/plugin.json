@@ -25,7 +25,7 @@
     "CENSUS_API_KEY": {
       "type": "string",
       "title": "Census API key",
-      "description": "Census Bureau API key from api.census.gov/data/key_signup.html. Required for census_query_data and census_compare_geographies except on pep/subcounty, pep/components and bps. Live census_list_predicate_values checks need a key. Variable search and geography resolution work without one.",
+      "description": "Census Bureau API key from api.census.gov/data/key_signup.html. Required for census_query_data and census_compare_geographies except on pep/subcounty, pep/components, bps and eits/*. Live census_list_predicate_values checks need a key. Variable search and geography resolution work without one.",
       "sensitive": true,
       "default": ""
     }

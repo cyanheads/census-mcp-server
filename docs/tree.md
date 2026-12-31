@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 17:50:46
+Generated on: 2026-12-31 09:27:05
 
 ```text
 census-mcp-server/
@@ -177,6 +177,8 @@ census-mcp-server/
 │   │       ├── file-sources.ts
 │   │       ├── geography-recovery.ts
 │   │       ├── geoid-layout.ts
+│   │       ├── indicator-scope.ts
+│   │       ├── missing-codes.ts
 │   │       ├── notice-trailer.ts
 │   │       ├── query-predicate-schema.ts
 │   │       ├── query-row-order.ts
@@ -185,39 +187,70 @@ census-mcp-server/
 │   │       ├── share-estimate.ts
 │   │       ├── territory-coverage.ts
 │   │       ├── ucgid-scope.ts
-│   │       └── variable-entry.ts
+│   │       ├── variable-entry.ts
+│   │       ├── vintage-changes.ts
+│   │       └── vintage-inputs.ts
 │   ├── services/
 │   │   ├── census-api/
 │   │   │   ├── census-api-service.ts
 │   │   │   ├── census-request.ts
 │   │   │   ├── errors.ts
+│   │   │   ├── geography-level.ts
 │   │   │   └── types.ts
 │   │   ├── census-files/
 │   │   │   ├── census-files.ts
+│   │   │   ├── file-download.ts
 │   │   │   ├── file-row.ts
 │   │   │   ├── file-source.ts
+│   │   │   ├── indicator-file.ts
+│   │   │   ├── indicator-periods.ts
+│   │   │   ├── indicator-query.ts
+│   │   │   ├── indicator-rows.ts
+│   │   │   ├── indicator-store.ts
+│   │   │   ├── indicator-variables.ts
+│   │   │   ├── indicator-years.ts
+│   │   │   ├── indicators.ts
 │   │   │   ├── permits.ts
-│   │   │   └── population.ts
+│   │   │   ├── population.ts
+│   │   │   └── zip-entry.ts
 │   │   ├── geography/
 │   │   │   ├── geography-service.ts
+│   │   │   ├── name-folding.ts
+│   │   │   ├── name-words.ts
+│   │   │   ├── place-aliases.ts
 │   │   │   ├── tract-border-files.ts
 │   │   │   ├── tract-relationships.ts
 │   │   │   ├── types.ts
 │   │   │   └── us-states.ts
-│   │   └── variable-cache/
-│   │       ├── estimate-series.ts
-│   │       ├── types.ts
-│   │       ├── variable-cache-service.ts
-│   │       └── variable-search.ts
+│   │   ├── variable-cache/
+│   │   │   ├── estimate-series.ts
+│   │   │   ├── types.ts
+│   │   │   ├── variable-cache-service.ts
+│   │   │   └── variable-search.ts
+│   │   └── workforce/
+│   │       ├── lehd-labels.ts
+│   │       ├── lookup-cache.ts
+│   │       ├── workforce-dimensions.ts
+│   │       ├── workforce-queries.ts
+│   │       └── workforce-status.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
-│   │   └── dec-ddhcb-2020-popgroup.json
+│   │   ├── eits/
+│   │   │   ├── BFS-mf.csv
+│   │   │   ├── HV-mf.csv
+│   │   │   ├── MARTS-mf.csv
+│   │   │   ├── RESCONST-mf.csv
+│   │   │   └── RESSALES-mf.csv
+│   │   ├── dec-ddhcb-2020-popgroup.json
+│   │   └── qwi-upstream.json
 │   ├── helpers/
+│   │   ├── indicator-files.ts
 │   │   ├── markdown-readback.ts
-│   │   └── variable-labels-readback.ts
+│   │   ├── variable-labels-readback.ts
+│   │   └── workforce-upstream.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
@@ -225,21 +258,44 @@ census-mcp-server/
 │   ├── services/
 │   │   ├── census-api/
 │   │   │   ├── census-api-service.test.ts
-│   │   │   └── errors.test.ts
+│   │   │   ├── errors.test.ts
+│   │   │   └── geography-level.test.ts
+│   │   ├── census-files/
+│   │   │   ├── file-download.test.ts
+│   │   │   ├── indicator-file.test.ts
+│   │   │   ├── indicator-periods.test.ts
+│   │   │   ├── indicator-query.test.ts
+│   │   │   ├── indicator-rows.test.ts
+│   │   │   ├── indicator-store.test.ts
+│   │   │   ├── indicator-variables.test.ts
+│   │   │   ├── indicator-years.test.ts
+│   │   │   ├── indicators.test.ts
+│   │   │   └── zip-entry.test.ts
 │   │   ├── geography/
 │   │   │   ├── geography-service.test.ts
+│   │   │   ├── name-folding.test.ts
+│   │   │   ├── name-words.test.ts
+│   │   │   ├── place-aliases.test.ts
 │   │   │   ├── tract-relationships.test.ts
 │   │   │   └── us-states.test.ts
-│   │   └── variable-cache/
-│   │       └── variable-cache-service.test.ts
+│   │   ├── variable-cache/
+│   │   │   └── variable-cache-service.test.ts
+│   │   └── workforce/
+│   │       ├── workforce-dictionary.test.ts
+│   │       ├── workforce-dimensions.test.ts
+│   │       ├── workforce-queries.test.ts
+│   │       └── workforce-status.test.ts
 │   ├── tools/
 │   │   ├── boundary-vintage.test.ts
 │   │   ├── census-bds.test.ts
+│   │   ├── census-business-owners.test.ts
 │   │   ├── census-compare-geographies.tool.test.ts
 │   │   ├── census-data-tools.contract.test.ts
 │   │   ├── census-estimate-series.test.ts
 │   │   ├── census-files.test.ts
 │   │   ├── census-get-variable.tool.test.ts
+│   │   ├── census-indicators.test.ts
+│   │   ├── census-island-areas.test.ts
 │   │   ├── census-list-datasets.tool.test.ts
 │   │   ├── census-list-geographies.tool.test.ts
 │   │   ├── census-list-predicate-values.tool.test.ts
@@ -248,8 +304,12 @@ census-mcp-server/
 │   │   ├── census-search-variables.tool.test.ts
 │   │   ├── census-summary-files.test.ts
 │   │   ├── census-variable-tools.contract.test.ts
+│   │   ├── census-workforce.test.ts
+│   │   ├── comparison-subset.test.ts
 │   │   ├── count-limit.test.ts
+│   │   ├── file-sources.test.ts
 │   │   ├── geoid-layout.test.ts
+│   │   ├── missing-codes.test.ts
 │   │   ├── notice-trailer.test.ts
 │   │   ├── population-releases.test.ts
 │   │   ├── query-predicate-schema.test.ts
@@ -258,7 +318,9 @@ census-mcp-server/
 │   │   ├── share-estimate.test.ts
 │   │   ├── territory-coverage.test.ts
 │   │   ├── tool-input-contract.test.ts
-│   │   └── variable-entry.test.ts
+│   │   ├── variable-entry.test.ts
+│   │   ├── vintage-changes.test.ts
+│   │   └── vintage-inputs.test.ts
 │   └── index.test.ts
 ├── .dockerignore
 ├── .env.example

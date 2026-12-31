@@ -3,6 +3,13 @@
  * @module mcp-server/tools/comparison-subset
  */
 import type { CensusDataRow } from '@/services/census-api/types.js';
+import {
+  apSegmentState,
+  foldAlike,
+  plainMarks,
+  spelledOutSaints,
+  undotted,
+} from '@/services/geography/name-folding.js';
 import { currentPostalCode, US_STATES } from '@/services/geography/us-states.js';
 import { listedForm, type Vintage } from './geoid-layout.js';
 
@@ -12,6 +19,14 @@ const collapse = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase(
 
 /** Some files publish a postal suffix after a comma ("Seattle, WA"), others after spaces ("Abilene  TX"). */
 const nameKey = (name: string) => collapse(name).replace(/[,;] ?([a-z]{2})$/, ' $1');
+
+/**
+ * A name as the spellings of it that read alike: accents dropped, an apostrophe of any style the same
+ * as none, a hyphen or dash the same as a space, "St" and "St." the same as "Saint", and the semicolons
+ * tract names use from 2022 the same as the commas they used before.
+ */
+const foldedKey = (name: string) =>
+  nameKey(spelledOutSaints(foldAlike(plainMarks(name))).replaceAll(';', ','));
 
 /** Try the final token only after a literal match, so a published name ending in UT wins. */
 function expandPostalCode(name: string) {
@@ -27,7 +42,51 @@ function expandPostalCode(name: string) {
   return `${/[,;]$/.test(prefix) ? prefix.slice(0, -1).trimEnd() : prefix}${separator} ${state}`;
 }
 
-/** Preserve every earlier code match, including multi-office place codes and legacy tracts. */
+/**
+ * The name with an AP abbreviation after its last comma or semicolon ("Wash.", "W. Va.") written as
+ * that state's postal code, and a postal code at its end written without its periods ("N.Y.").
+ */
+function withPostalCode(name: string) {
+  const at = Math.max(name.lastIndexOf(','), name.lastIndexOf(';')) + 1;
+  const segment = name.slice(at).trim();
+  const written = apSegmentState(segment) ?? undotted(segment);
+  return written === segment ? undefined : `${name.slice(0, at)} ${written}`;
+}
+
+/**
+ * An entry as each name it can stand for: as given, then with its state's abbreviation read, then both
+ * again without a period that ends the entry ("Kings County, NY."). A region or division also reads
+ * without that word ("South" for South Region).
+ */
+const readingsOf = (given: string, level: string) => {
+  const whole = given.trim();
+  const entries = [whole, ...(whole.endsWith('.') ? [whole.slice(0, -1)] : [])];
+  if (level === 'region' || level === 'division')
+    entries.push(...entries.map((entry) => `${entry} ${level}`));
+  return entries
+    .flatMap((entry) => [entry, withPostalCode(entry)])
+    .flatMap((name) =>
+      name === undefined ? [] : [name, expandPostalCode(collapse(name)) ?? name],
+    );
+};
+
+/** Rows by the key a name is compared in, looked up by the first of an entry's readings that hits. */
+function rowsByName(rows: CensusDataRow[], key: (name: string) => string) {
+  const byKey = Map.groupBy(rows, (row) => key(row.geographyName));
+  return (readings: string[]) => {
+    for (const reading of readings) {
+      const matches = byKey.get(key(reading));
+      if (matches) return matches;
+    }
+    return;
+  };
+}
+
+/**
+ * Preserve every earlier code match, including multi-office place codes and legacy tracts. An entry
+ * no code matches is compared with the names as published, then with both sides folded
+ * ({@link foldedKey}), so a name the Census publishes always wins over one it only reads like.
+ */
 export function comparisonSubset(
   rows: CensusDataRow[],
   entries: string[],
@@ -56,10 +115,15 @@ export function comparisonSubset(
   const ambiguousNames: string[] = [];
   const remaining = requested.filter(({ form }) => !matched.has(form));
   if (remaining.length) {
-    const names = Map.groupBy(rows, (row) => nameKey(row.geographyName));
+    const published = rowsByName(rows, nameKey);
+    let folded: typeof published | undefined;
     for (const { given } of remaining) {
-      const expanded = expandPostalCode(collapse(given));
-      const matches = names.get(nameKey(given)) ?? (expanded && names.get(expanded));
+      const readings = readingsOf(given, level);
+      let matches = published(readings);
+      if (!matches) {
+        folded ??= rowsByName(rows, foldedKey);
+        matches = folded(readings);
+      }
       if (!matches) {
         unmatched.push(given);
         continue;

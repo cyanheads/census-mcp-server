@@ -135,7 +135,7 @@ const DATASETS = [
     datasetId: 'eits/resconst',
     name: 'New Residential Construction',
     description:
-      'Census Bureau file, no API key. Monthly housing starts, building permits, homes under construction and housing completions, from 1959, for the US and four regions. Codes starting with A (ASTARTS_TOTAL_SA) are seasonally adjusted annual rates, not monthly counts. STARTS_TOTAL is the month\'s own count. Every row is one month in record.PERIOD. Pick one with predicates {"PERIOD": "2026-11"}. For permits by state, county or city, use the Building Permits Survey.',
+      'Census Bureau file, no API key. Monthly housing starts, building permits, homes under construction and housing completions, from 1959, for the US and four regions. APERMITS, ASTARTS and ACOMPLETIONS codes (ASTARTS_TOTAL_SA) are seasonally adjusted annual rates, not monthly counts. STARTS_TOTAL is the month\'s own count. Every row is one month in record.PERIOD. Pick one with predicates {"PERIOD": "2026-11"}. For permits by state, county or city, use the Building Permits Survey.',
   },
   {
     datasetId: 'eits/ressales',

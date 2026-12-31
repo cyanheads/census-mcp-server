@@ -43,6 +43,19 @@ export interface NamesakeSubdivision {
 export type NamesakeCheck =
   { kind: 'found'; subdivisions: NamesakeSubdivision[] } | { kind: 'unavailable' };
 
+/** A place that goes by the name a county answered. */
+export interface SameNamePlace {
+  /** TIGERweb name — "Macon-Bibb County", "Evans CDP". */
+  name: string;
+  /** 5-digit place FIPS code, unique within its state. */
+  placeFips: string;
+  /**
+   * 2-digit code of the place's state, when the name gave none: the place can then sit in another
+   * state than the county. Absent when the name's state scoped both.
+   */
+  stateFips?: string;
+}
+
 /**
  * The codes of the areas a street address sits in beside its core geographies (state, county,
  * county subdivision, tract, block group, place): its districts, ZIP Code Tabulation Area, and metro
@@ -144,12 +157,21 @@ export interface ResolvedGeography {
    */
   namesakes?: NamesakeCheck;
   /**
+   * The name searched, without its state, when it matches only part of `name`: inside a word ("Kalb"
+   * for DeKalb city), the start of one ("Cedar Rapid" for Cedar Rapids city), or all but the first
+   * word ("Hollywood" for West Hollywood city). Absent when `respellingUnavailable` is set, which says
+   * the search did not finish.
+   */
+  partialName?: string;
+  /**
    * 5-digit place FIPS code — the resolved place itself, or for a street address the
    * incorporated place it sits in.
    */
   placeFips?: string;
   /** A later spelling could not be resolved, leaving a match only inside a word. */
   respellingUnavailable?: 'deadline' | 'transient' | 'refused' | 'incomplete' | 'unknown';
+  /** Places that go by the same name as the auto-detected county, among the rows already fetched. */
+  sameNamePlaces?: [SameNamePlace, ...SameNamePlace[]];
   /** 5-digit elementary school district a street address sits in, within its state. */
   schoolDistrictElementaryFips?: string;
   /** 5-digit secondary school district a street address sits in, within its state. */

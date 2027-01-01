@@ -740,7 +740,7 @@ it("says which codes are in each year's own dollars, whatever the page (#202)", 
         B19013_001E: { 2018: label(2018), 2020: label(2020), 2024: label(2024) },
       },
       notice: expect.stringContaining(
-        "Dollar amounts and income brackets are in each year's own dollars for B19013_001E (2018, 2020, 2024), so changes between years include inflation.",
+        "Dollar amounts and brackets are in each year's own dollars for B19013_001E (2018, 2020, 2024), so changes between years include inflation.",
       ),
     });
     expect((r.structuredContent as { notice: string }).notice).not.toContain('differ by year');

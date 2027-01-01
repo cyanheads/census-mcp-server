@@ -83,21 +83,31 @@ export function dollarYearOf(code: string, label: string, title: string): string
   return inDollars ? year : undefined;
 }
 
-/** What the text of an ACS rent, home value, housing cost or income column holds. */
-const AMOUNT_TEXT = /\(dollars|\$\d|\b(?:rent|value|costs?|price|taxes|income|earnings)\b/i;
-
-/** Text that names income or rent for a rate: a poverty rate, or rent as a percentage of income. */
-const RATE_TEXT = /percentage of|poverty/i;
-
 /**
- * Whether a column's text reads as an amount and names no dollar year, as ACS rents and home values
- * do. It is read from words alone, so it settles only whether a sentence about such columns belongs,
- * never which code is one.
+ * A dollar bracket changes meaning across ACS vintages even when the cell counts households or
+ * reports their share. The housing subject tables repeat the median itself under "Percent",
+ * whereas a profile's corresponding PE cell is unavailable. Rent burden (B25071) is a rate
+ * even though its title ends in "(Dollars)".
  */
-const readsAsUndatedAmount = (label: string, title: string) => {
-  const text = `${label} ${title}`;
-  return AMOUNT_TEXT.test(text) && !RATE_TEXT.test(text) && !DOLLAR_YEAR.test(text);
-};
+function undatedAmount(code: string, label: string, title: string): boolean {
+  if (!/[EM]$/.test(code) || DOLLAR_YEAR.test(label) || DOLLAR_YEAR.test(title)) return false;
+  if (/\$\d/.test(label)) return !/quality standards metrics/i.test(title);
+  if (/^S250[367]_/.test(code) && /!!Median \(dollars\)$/i.test(label)) return true;
+  // “Top 5 Percent” identifies households in these two tables. The measure is still income.
+  if (
+    /^(?:household income quintile upper limits|mean household income of quintiles)$/i.test(title)
+  )
+    return true;
+  if (/P[EM]$/.test(code) || /\bpercent(?:age)?\b/i.test(label)) return false;
+  if (/\(dollars\)/i.test(label)) return true;
+  if (!/^[BCK]\d/.test(code) || /\b(?:percentage|shares?)\b/i.test(title)) return false;
+  return (
+    /\(dollars\b/i.test(title) ||
+    /\b(?:median (?:gross rent|value|family (?:household )?income)|(?:aggregate|median) earnings|aggregate income)\b/i.test(
+      title,
+    )
+  );
+}
 
 /** The first year of each run of alike entries, or undefined when all of them are alike. */
 function changesIn(entries: Readonly<Record<string, string>>, keyOf: (text: string) => string) {
@@ -188,7 +198,10 @@ function describeRuns(
  * code the query named. A column of a requested table whose only change is that year is counted in
  * the sentence and left out of the maps, since a table can hold hundreds.
  */
-export function describeVintageChanges(vintages: readonly VintageMetadata[]): {
+export function describeVintageChanges(
+  vintages: readonly VintageMetadata[],
+  dataset: string,
+): {
   concepts: ByYear | undefined;
   labels: ByYear | undefined;
   notices: string[];
@@ -222,21 +235,17 @@ export function describeVintageChanges(vintages: readonly VintageMetadata[]): {
   const dollars: ByYear = Object.create(null);
   /** Dollar codes whose own label names the year; for the rest only the title does. */
   const labelled = new Set<string>();
-  let undatedAmounts = false;
+  const acs = dataset.startsWith('acs/');
   for (const [code, entries] of labels) {
     const inTable = columns.has(code) && tableId !== undefined ? titles.get(tableId) : undefined;
     const years: Record<string, string> = Object.create(null);
-    let undated = false;
     for (const [year, label] of Object.entries(entries)) {
       const title = titles.get(code)?.[year] ?? inTable?.[year] ?? '';
       const dollarYear = dollarYearOf(code, label, title);
       if (dollarYear) years[year] = dollarYear;
-      else undated ||= readsAsUndatedAmount(label, title);
+      else if (acs && undatedAmount(code, label, title)) years[year] = year;
     }
-    if (new Set(Object.values(years)).size < 2) {
-      undatedAmounts ||= undated;
-      continue;
-    }
+    if (new Set(Object.values(years)).size < 2) continue;
     dollars[code] = years;
     if (Object.values(entries).some((label) => DOLLAR_YEAR.test(label))) labelled.add(code);
   }
@@ -251,7 +260,7 @@ export function describeVintageChanges(vintages: readonly VintageMetadata[]): {
   const notices: string[] = [];
   if (dollarCodes.length > 0)
     notices.push(
-      `Dollar amounts and income brackets are in each year's own dollars for ${listByYear(dollars, table)}, so changes between years include inflation.${undatedAmounts ? " Amounts whose text names no dollar year, such as rents and home values, are in each year's own dollars too." : ''}`,
+      `Dollar amounts and brackets are in each year's own dollars for ${listByYear(dollars, table)}, so changes between years include inflation.`,
     );
   if (relabelled)
     notices.push(

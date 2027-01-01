@@ -5,10 +5,13 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  describeVintageChanges,
+  describeVintageChanges as changesForDataset,
   dollarYearOf,
   type VintageMetadata,
 } from '@/mcp-server/tools/vintage-changes.js';
+
+const describeVintageChanges = (vintages: VintageMetadata[]) =>
+  changesForDataset(vintages, 'acs/acs5');
 
 const LABELS_TAIL =
   ' Check variable_labels_by_year before comparing estimates. A label change alone does not establish a change in meaning.';
@@ -52,9 +55,7 @@ const s1901 = (year: number) =>
     ? 'Income in the Past 12 Months (in 2024 Inflation-Adjusted Dollars)'
     : `INCOME IN THE PAST 12 MONTHS (IN ${year} INFLATION-ADJUSTED DOLLARS)`;
 const dollarSentence = (codes: string) =>
-  `Dollar amounts and income brackets are in each year's own dollars for ${codes}, so changes between years include inflation.`;
-const UNDATED_AMOUNTS =
-  " Amounts whose text names no dollar year, such as rents and home values, are in each year's own dollars too.";
+  `Dollar amounts and brackets are in each year's own dollars for ${codes}, so changes between years include inflation.`;
 
 describe('dollarYearOf', () => {
   const income = 'INCOME AND BENEFITS (IN 2024 INFLATION-ADJUSTED DOLLARS)';
@@ -234,7 +235,7 @@ describe('dollar years (#202)', () => {
     ]);
   });
 
-  it('says nothing for a code one year publishes, or for text that names no dollar year', () => {
+  it('skips codes seen once and warns about rents without inventing label changes', () => {
     const cprofile = (estimates: string) => (year: number) => ({
       label: `${estimates} Estimates!!INCOME AND BENEFITS (IN ${year} INFLATION-ADJUSTED DOLLARS)!!Total households!!Median household income (dollars)`,
     });
@@ -257,10 +258,94 @@ describe('dollar years (#202)', () => {
         },
       }),
     );
-    expect(plain).toEqual({ notices: [], labels: undefined, concepts: undefined });
+    expect(plain).toEqual({
+      notices: [dollarSentence('B25064_001E (2019, 2024)')],
+      labels: undefined,
+      concepts: undefined,
+    });
   });
 
   const alike = (label: string, title: string) => perYear([2019, 2024], () => ({ label, title }));
+
+  it.each([
+    ['B25064_001M', 'Margin of Error!!Median gross rent', 'Median Gross Rent (Dollars)'],
+    [
+      'B19080_005E',
+      'Estimate!!Lower Limit of Top 5 Percent',
+      'Household Income Quintile Upper Limits',
+    ],
+    ['B19081_006M', 'Margin of Error!!Top 5 Percent', 'Mean Household Income of Quintiles'],
+    ['B25077_001E', 'Estimate!!Median value (dollars)', 'Median Value (Dollars)'],
+    [
+      'B25088_001E',
+      'Estimate!!Median selected monthly owner costs (dollars) --!!Total:',
+      'Median Selected Monthly Owner Costs (Dollars) by Mortgage Status',
+    ],
+    [
+      'B25031_002E',
+      'Estimate!!Median gross rent --!!Total:!!No bedroom',
+      'Median Gross Rent by Bedrooms',
+    ],
+    ['B25107_001E', 'Estimate!!Median value --!!Total:', 'Median Value by Year Structure Built'],
+    [
+      'B19081_001E',
+      'Estimate!!Quintile Means:!!Lowest Quintile',
+      'Mean Household Income of Quintiles',
+    ],
+    [
+      'B26118_001E',
+      'Estimate!!Total:',
+      'Aggregate Earnings in the Past 12 Months by Group Quarters Type (3 Types) by Sex',
+    ],
+    [
+      'DP04_0134E',
+      'Estimate!!GROSS RENT!!Occupied units paying rent!!Median (dollars)',
+      'Selected Housing Characteristics',
+    ],
+    [
+      'DP04_0096PE',
+      'Percent!!SELECTED MONTHLY OWNER COSTS (SMOC)!!Housing units with a mortgage!!$1,000 to $1,499',
+      'Selected Housing Characteristics',
+    ],
+    [
+      'CP04_2019_134E',
+      '2015-2019 Estimates!!GROSS RENT!!Occupied units paying rent!!Median (dollars)',
+      'Comparative Housing Characteristics',
+    ],
+    [
+      'S2503_C04_040E',
+      'Estimate!!Percent owner-occupied housing units!!Occupied housing units!!MONTHLY HOUSING COSTS AS A PERCENTAGE OF HOUSEHOLD INCOME IN THE PAST 12 MONTHS!!$50,000 to $74,999!!30 percent or more',
+      'Financial Characteristics',
+    ],
+    [
+      'S0102_C01_106E',
+      'Estimate!!Total!!Renter-occupied housing units!!GROSS RENT!!Median gross rent (dollars)',
+      'Population 60 Years and Over in the United States',
+    ],
+    ['K202511_001E', 'Estimate!!Median gross rent', 'Median Gross Rent (Dollars)'],
+  ])('reads the unit of %s without a dollar year', (code, label, title) => {
+    const changes = describeVintageChanges(query({ [code]: alike(label, title) }));
+    expect(changes.notices).toEqual([dollarSentence(`${code} (2019, 2024)`)]);
+  });
+  it('counts only brackets in a whole rent table and skips an amount seen once', () => {
+    const vintages = [2019, 2024].map((year) => ({
+      year,
+      variables: year === 2024 ? ['CP04_2024_134E'] : [],
+      group: { id: 'B25063', columns: ['B25063_001E', 'B25063_010E'] },
+      concepts: { B25063: 'Gross Rent' },
+      labels: {
+        B25063_001E: 'Estimate!!Total:',
+        B25063_010E: 'Estimate!!Total:!!With cash rent:!!$400 to $449',
+        ...(year === 2024 && {
+          CP04_2024_134E:
+            '2020-2024 Estimates!!GROSS RENT!!Occupied units paying rent!!Median (dollars)',
+        }),
+      },
+    }));
+    expect(describeVintageChanges(vintages).notices).toEqual([
+      dollarSentence('B25063_010E (2019, 2024)'),
+    ]);
+  });
   it.each([
     ['a rent', 'B25064_001E', 'Estimate!!Median gross rent', 'Median Gross Rent (Dollars)'],
     [
@@ -280,9 +365,22 @@ describe('dollar years (#202)', () => {
       query({ B19013_001E: perYear([2019, 2024], medianIncome), [code]: alike(label, title) }),
     );
     expect(changes.notices).toEqual([
-      `${dollarSentence('B19013_001E (2019, 2024)')}${UNDATED_AMOUNTS}`,
+      dollarSentence(`B19013_001E (2019, 2024); ${code} (2019, 2024)`),
     ]);
     expect(Object.keys(changes.labels ?? {})).toEqual(['B19013_001E']);
+  });
+
+  it('reads the housing median repeated in the subject table’s percent column', () => {
+    const data = query({
+      S2503_C02_024E: alike(
+        'Estimate!!Percent occupied housing units!!Occupied housing units!!MONTHLY HOUSING COSTS!!Median (dollars)',
+        'Financial Characteristics',
+      ),
+    });
+    expect(changesForDataset(data, 'acs/acs5/subject').notices).toEqual([
+      dollarSentence('S2503_C02_024E (2019, 2024)'),
+    ]);
+    expect(changesForDataset(data, 'cbp').notices).toEqual([]);
   });
 
   it('adds nothing about other amounts beside a count, a poverty rate or a rent burden', () => {
@@ -290,6 +388,29 @@ describe('dollar years (#202)', () => {
       query({
         B19013_001E: perYear([2019, 2024], medianIncome),
         B01003_001E: alike('Estimate!!Total', 'Total Population'),
+        B25063_001E: alike('Estimate!!Total:', 'Gross Rent'),
+        B25063_002E: alike('Estimate!!Total:!!With cash rent:', 'Gross Rent'),
+        B25063_027E: alike('Estimate!!Total:!!No cash rent', 'Gross Rent'),
+        B19082_006E: alike(
+          'Estimate!!Top 5 Percent',
+          'Shares of Aggregate Household Income by Quintile',
+        ),
+        B19082_001E: alike(
+          'Estimate!!Quintile Share of Aggregate Income:!!Lowest Quintile',
+          'Shares of Aggregate Household Income by Quintile',
+        ),
+        DP04_0134PE: alike(
+          'Percent!!GROSS RENT!!Occupied units paying rent!!Median (dollars)',
+          'Selected Housing Characteristics',
+        ),
+        S1701_C03_058E: alike(
+          'Estimate!!Percent below poverty level!!UNRELATED INDIVIDUALS FOR WHOM POVERTY STATUS IS DETERMINED!!Mean income deficit for unrelated individuals (dollars)',
+          'Poverty Status in the Past 12 Months',
+        ),
+        S9801_C05_014E: alike(
+          'Estimate!!Median coefficient of variation across tracts!!All persons!!CHARACTERISTIC!!Income and Benefits: Household Income $15,000 to $24,999',
+          'Quality Standards Metrics',
+        ),
         DP03_0119PE: alike(
           'Percent!!PERCENTAGE OF FAMILIES AND PEOPLE WHOSE INCOME IN THE PAST 12 MONTHS IS BELOW THE POVERTY LEVEL!!All families',
           'Selected Economic Characteristics',

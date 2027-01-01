@@ -7,6 +7,7 @@ import { formatYears } from '@/services/census-api/errors.js';
 import type { CensusDataRow } from '@/services/census-api/types.js';
 import type { FileSource } from '@/services/census-files/file-source.js';
 import { isIndicatorDataset } from '@/services/census-files/indicators.js';
+import type { GeoidMember } from './geoid-layout.js';
 import { collectOmissions, describeOmissions, type MissingCodes } from './missing-codes.js';
 import { directVtdNotices, geographyFields, type VtdGap } from './ucgid-scope.js';
 import { describeVintageChanges, type VintageMetadata } from './vintage-changes.js';
@@ -21,6 +22,7 @@ interface VintageResult extends Omit<VintageMetadata, 'year'> {
   rankable: boolean;
   sources?: FileSource[];
   vtd?: { gap: VtdGap | undefined };
+  zctaScope?: { state: string; members: readonly GeoidMember[] };
 }
 
 const GAP_REASONS = [
@@ -113,7 +115,7 @@ function groupVintageNotices(perNotice: ReadonlyMap<string, number[]>) {
 }
 
 /** Bound concurrent downloads and live row sets independently of the shared dictionary cache. */
-async function* loadVintages<T>(
+async function* loadBatches<T>(
   vintages: number[],
   load: (year: number) => Promise<T>,
   signal: AbortSignal,
@@ -122,11 +124,83 @@ async function* loadVintages<T>(
   for (let i = 0; i < vintages.length; i += concurrency) {
     signal.throwIfAborted();
     const batch = vintages.slice(i, i + concurrency);
-    const results = await Promise.allSettled(batch.map(load));
+    const results = await Promise.allSettled(batch.map((year) => load(year)));
+    const entries = [];
     for (const [index, year] of batch.entries()) {
       const result = results[index];
-      if (result) yield { year, result };
+      if (result) entries.push({ year, result });
     }
+    yield entries;
+  }
+}
+
+/** Only a change between a state and no parent can be a ZCTA gap. */
+function zctaParentGap(error: unknown): 'parent_required' | 'parent_not_accepted' | undefined {
+  if (!(error instanceof McpError)) return;
+  const data = error.data;
+  if (data?.geographyLevel !== 'zip code tabulation area') return;
+  const stateOnly = (parents: unknown) =>
+    Array.isArray(parents) && parents.length === 1 && parents[0] === 'state';
+  if (
+    data.reason === 'parent_required' &&
+    !data.unacceptedParents &&
+    stateOnly(data.missingParents)
+  )
+    return data.reason;
+  if (
+    data.reason === 'parent_not_accepted' &&
+    Array.isArray(data.acceptedParents) &&
+    data.acceptedParents.length === 0 &&
+    stateOnly(data.unacceptedParents)
+  )
+    return data.reason;
+  return;
+}
+
+type Load = (year: number, confirmedZctas?: string) => Promise<VintageResult>;
+
+/**
+ * Older vintages nest ZCTAs under state. Only their matched, explicitly requested codes can
+ * cross into a parentless hierarchy. Check the full result before paging, then retry only the
+ * metadata refusals in this batch. The refused years have spent no data request yet.
+ */
+async function* loadVintages(vintages: number[], load: Load, signal: AbortSignal) {
+  const confirmed = new Set<string>();
+  const scoped: number[] = [];
+  let state: string | undefined;
+  for await (const batch of loadBatches(vintages, load, signal)) {
+    for (const { year, result } of batch) {
+      if (result.status !== 'fulfilled' || !result.value.zctaScope) continue;
+      const scope = result.value.zctaScope;
+      const requested = new Set(scope.members.map(({ sent }) => sent));
+      for (const { geographyFips, geographyGeoid } of result.value.ordered) {
+        if (requested.has(geographyFips) && geographyGeoid === scope.state + geographyFips)
+          confirmed.add(geographyFips);
+      }
+      state = scope.state;
+      scoped.push(year);
+    }
+    if (confirmed.size > 0) {
+      const retry = batch.filter(
+        ({ result }) =>
+          result.status === 'rejected' && zctaParentGap(result.reason) === 'parent_not_accepted',
+      );
+      if (retry.length) {
+        signal.throwIfAborted();
+        const codes = [...confirmed].join(',');
+        const answers = await Promise.allSettled(retry.map(({ year }) => load(year, codes)));
+        for (const [index, answer] of answers.entries()) {
+          const entry = retry[index];
+          if (!entry) continue;
+          entry.result = answer;
+          if (answer.status === 'fulfilled')
+            answer.value.notices.push(
+              `Queried without parent_fips for explicit ZCTAs returned under state ${state} in ${scoped.length === 1 ? formatYears(scoped) : `at least one of these years: ${formatYears(scoped)}`}. ZCTA boundaries can differ by year.`,
+            );
+        }
+      }
+    }
+    yield* batch;
   }
 }
 
@@ -145,7 +219,7 @@ export async function queryVintages(options: {
   gapRecoveries?: Record<GapReason, string | undefined>;
   /** The next step, in one vintage, for codes and a table that no returned vintage publishes. */
   missingRecovery: (year: number, missing: MissingCodes, level: string) => Promise<string>;
-  load: (year: number) => Promise<VintageResult>;
+  load: Load;
 }) {
   const { dataset, years, series, offset, limit, signal } = options;
   const page: Array<{ row: CensusDataRow; year: number }> = [];
@@ -168,7 +242,8 @@ export async function queryVintages(options: {
   )) {
     if (outcome.status === 'rejected') {
       const error: unknown = outcome.reason;
-      if (signal.aborted || !years || !(error instanceof McpError) || !isGap(error)) throw error;
+      if (signal.aborted || !years || !(error instanceof McpError)) throw error;
+      if (!isGap(error) && !(options.vintages.length > 1 && zctaParentGap(error))) throw error;
       gaps.push({ year, error });
       continue;
     }
@@ -222,6 +297,24 @@ export async function queryVintages(options: {
   }
   notices.push(...describeGaps(dataset, gaps));
   if (newest === undefined) {
+    const invalidScope = gaps.find(({ error }) => zctaParentGap(error));
+    if (invalidScope) {
+      const { error } = invalidScope;
+      if (
+        zctaParentGap(error) === 'parent_not_accepted' &&
+        gaps.some((gap) => gap.error.data?.reason === 'no_data')
+      ) {
+        const hint =
+          'Check the ZCTA codes in geography_fips against the state in parent_fips for the years that accept a state. Only explicit codes confirmed there can carry over to years without a state parent.';
+        throw new McpError(
+          error.code,
+          notices.join(' '),
+          { ...error.data, recovery: { hint } },
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     // A request that got no answer can succeed on a retry, which the other gaps cannot.
     const first = (gaps.find(({ error }) => !isGapReason(error.data?.reason)) ?? gaps[0])?.error;
     if (!first) throw new Error('Expected a vintage result or a typed Census error.');
@@ -237,20 +330,29 @@ export async function queryVintages(options: {
       { cause: first, ...(literals.length > 0 && { literals }) },
     );
   }
-  const recoveries = gaps.map((gap) => gapRecovery(gap, options.gapRecoveries));
+  const recoveries = gaps.map((gap) =>
+    zctaParentGap(gap.error) === 'parent_not_accepted'
+      ? {
+          year: gap.year,
+          hint: 'To compare only ZCTAs in that state, pass explicit ZCTA codes in geography_fips with a concrete parent_fips. Dropping the parent for "*" would list the whole country.',
+        }
+      : gapRecovery(gap, options.gapRecoveries),
+  );
   const { omitted, unpublished } = collectOmissions(returned, options.requested);
   if (omitted.size > 0) notices.push(describeOmissions(omitted));
   if (unpublished.codes.length > 0 || unpublished.table) {
     const vintagesReturned = returned.map(({ year }) => year);
     const recover = (year: number) => options.missingRecovery(year, unpublished, level);
-    for await (const { year, result } of loadVintages(vintagesReturned, recover, signal)) {
-      if (result.status === 'rejected') throw result.reason;
-      recoveries.push({ year, hint: result.value });
+    for await (const batch of loadBatches(vintagesReturned, recover, signal)) {
+      for (const { year, result } of batch) {
+        if (result.status === 'rejected') throw result.reason;
+        recoveries.push({ year, hint: result.value });
+      }
     }
   }
   notices.push(...groupRecoveries(recoveries));
   notices.push(...groupVintageNotices(vintageNotices));
-  const changes = describeVintageChanges(returned);
+  const changes = describeVintageChanges(returned, dataset);
   notices.push(...changes.notices);
   return {
     page,

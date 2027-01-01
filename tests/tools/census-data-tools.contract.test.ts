@@ -4205,7 +4205,9 @@ describe('census_query_data returns at most limit rows, in GEOID order, paged by
     expect(notice).toContain('MONTH separates them');
     expect(notice).toContain('Rows 1–50 of 60');
     expect(notice).toContain('offset: 50');
+    expect(notice).not.toContain('use census_compare_geographies');
     const text = textOf(result);
+    expect(text).not.toContain('use census_compare_geographies');
     expect(text).toContain('YEAR (Year)');
     expect(text).toContain('Rows 1–50 of 60');
   });

@@ -43,8 +43,8 @@ export interface NamesakeSubdivision {
 export type NamesakeCheck =
   { kind: 'found'; subdivisions: NamesakeSubdivision[] } | { kind: 'unavailable' };
 
-/** A place that goes by the name a county answered. */
-export interface SameNamePlace {
+/** A place listed beside a county answer, with the codes needed to query it. */
+export interface CountyPlace {
   /** TIGERweb name — "Macon-Bibb County", "Evans CDP". */
   name: string;
   /** 5-digit place FIPS code, unique within its state. */
@@ -139,6 +139,8 @@ export interface ResolvedGeography {
   legacyCounty?: true;
   /** Year of the state legislative district plan the chamber codes of a street address come from. */
   legislativeDistrictYear?: number;
+  /** Same-state places whose names extend the county name by City, Town or Village. */
+  longerPlaceNames?: [CountyPlace, ...CountyPlace[]];
   /** Longitude of a street address's matched point, in decimal degrees as the geocoder returns it. */
   longitude?: number;
   /** Canonical name of the resolved geography. */
@@ -168,10 +170,12 @@ export interface ResolvedGeography {
    * incorporated place it sits in.
    */
   placeFips?: string;
+  /** How to query the Census region also named by an unscoped lookup. */
+  regionHint?: string;
   /** A later spelling could not be resolved, leaving a match only inside a word. */
   respellingUnavailable?: 'deadline' | 'transient' | 'refused' | 'incomplete' | 'unknown';
   /** Places that go by the same name as the auto-detected county, among the rows already fetched. */
-  sameNamePlaces?: [SameNamePlace, ...SameNamePlace[]];
+  sameNamePlaces?: [CountyPlace, ...CountyPlace[]];
   /** 5-digit elementary school district a street address sits in, within its state. */
   schoolDistrictElementaryFips?: string;
   /** 5-digit secondary school district a street address sits in, within its state. */

@@ -46,13 +46,13 @@ import {
 import { placeAliases } from './place-aliases.js';
 import type {
   AddressAreaField,
+  CountyPlace,
   GeocoderMatch,
   GeocoderResult,
   GeocoderRow,
   GeographyType,
   NamesakeCheck,
   ResolvedGeography,
-  SameNamePlace,
   TigerwebFeature,
   TigerwebResponse,
 } from './types.js';
@@ -683,6 +683,8 @@ interface SearchTerm {
   alternates?: readonly string[];
   /** Term the exact-name preference compares rows against. */
   exactTerm: string;
+  /** Additional spellings that must match a whole name to count, never a substring. */
+  exactVariants?: { kind: 'prefix' | 'pt'; names: string[] };
   /** Uppercased `LIKE` body, without the surrounding `%`; `_` may stand in for a `WILDCARDED` one. */
   pattern: string;
   /**
@@ -1128,6 +1130,9 @@ const REGION_FIPS: ReadonlyMap<string, string> = new Map([
   ['west', '4'],
 ]);
 
+const regionCode = (name: string) =>
+  REGION_FIPS.get(CENSUS_REGION.exec(name)?.[1]?.toLowerCase() ?? '');
+
 /**
  * A congressional district written as its state's postal code and number, or `AL` for an at-large
  * seat — "WA-07", "wa-7", "WA - 07", "AK-AL". Anchored at both ends, with every quantifier
@@ -1197,6 +1202,24 @@ const wildcardVariants = (name: string) =>
   [...stripMarks(name).toUpperCase().replace(SEPARATORS, ' ')]
     .map((char) => (WILDCARDED.has(char) ? '_' : char))
     .join('');
+
+/**
+ * Joined prefixes in TIGERweb place and county names. Read the boundary from the published
+ * spelling on the way back, so "De Nver" cannot invent a prefix in Denver.
+ */
+const PREFIX = /^(la|le|de|mc|du|mac|sea|wa)([ -]?)(?=\p{L})/iu;
+
+function prefixVariant(name: string): string | undefined {
+  const match = PREFIX.exec(name);
+  if (!match) return;
+  return `${match[1]}${match[2] ? '' : ' '}${name.slice(match[0].length)}`;
+}
+
+/** Point and Port have equal standing, including when the next word is itself abbreviated. */
+function pointAndPort(point: string): string[] {
+  const port = `Port ${point.slice('Point '.length)}`;
+  return [point, ...saintSpellings(point), port, ...saintSpellings(port)];
+}
 
 export class GeographyService {
   /**
@@ -1358,7 +1381,8 @@ export class GeographyService {
   }
 
   /**
-   * Whether a name no county matched is looked up as a place next: an auto-detected name holding
+   * A few CDP names end in "Tract" ("Patterson Tract"). A numbered tract never takes this
+   * fallback. A name no county matched can also be a place: an auto-detected name holding
    * "County" or "Parish", which a merged city-county government's own name does ("Macon-Bibb County,
    * GA", "Augusta-Richmond County consolidated government (balance)"), as do a few places' ("Parish,
    * NY", "County Line, AL"). An ordinary county name ends its lookup at the county level, so only a
@@ -1369,10 +1393,11 @@ export class GeographyService {
     types: GeographyType[],
     { countyFips, requestedType, split }: NameLookup,
   ): boolean {
+    if (requestedType || countyFips || types.length !== 1) return false;
+    if (types[0] === 'tract') {
+      return / tract(?: cdp)?$/i.test(split.placeName) && !/\d|\bcensus\b/i.test(split.placeName);
+    }
     return (
-      requestedType === undefined &&
-      !countyFips &&
-      types.length === 1 &&
       types[0] === 'county' &&
       COUNTY_WORD.test(split.placeName) &&
       !unnamedLevelShown(split.placeName)
@@ -1628,35 +1653,58 @@ export class GeographyService {
     types: GeographyType[],
     lookup: NameLookup,
   ): Promise<ResolvedGeography> {
+    const region =
+      !lookup.requestedType && !lookup.countyFips && !lookup.split.state
+        ? regionCode(lookup.split.placeName)
+        : undefined;
+    const regionHint = region
+      ? `For the Census region, query geography_level "region" with geography_fips "${region}".`
+      : undefined;
+    if (match.features.length > 1) {
+      throw this.ambiguousName(match.name, match.geographyType, match.features, regionHint);
+    }
     const result = await this.settle(match, lookup.ctx);
+    if (regionHint) result.regionHint = regionHint;
     if (match.partOfName) result.partialName = lookup.split.placeName;
     if (this.checksNamesakes(match, result, types, lookup)) {
       const namesakes = await this.namesakeSubdivisions(match.term, lookup);
       if (namesakes) result.namesakes = namesakes;
     }
-    const [place, ...others] = this.sameNamePlaces(match, lookup);
-    if (place) result.sameNamePlaces = [place, ...others];
+    if (match.placeRows) this.addCountyPlaces(result, match.placeRows, match.term, lookup);
     return result;
   }
 
   /**
-   * The places a county answer shares its name with, out of the rows the place level already
-   * returned for it ({@link LevelMatch.placeRows}): "Evans, GA" is Evans County, and Evans CDP goes
-   * by the name too. A row's names ({@link placeAliases}) are read the way the lookup matched it.
+   * Only aliases can cross state lines. Lake City shares a prefix with Lake County, but that
+   * alone says nothing about what people call the city or which county it lies in.
    */
-  private sameNamePlaces(
-    { placeRows = [], term }: LevelMatch,
+  private addCountyPlaces(
+    result: ResolvedGeography,
+    placeRows: LayerFeature[],
+    term: SearchTerm,
     { split }: NameLookup,
-  ): SameNamePlace[] {
+  ): void {
     const read = term.wildcarded ? foldAlike : fold;
     const asked = read(term.exactTerm);
-    return placeRows.flatMap(({ attributes }) => {
-      if (!placeAliases(attributes).some((alias) => read(alias) === asked)) return [];
+    const aliases: CountyPlace[] = [];
+    const longer: CountyPlace[] = [];
+    for (const { attributes } of placeRows) {
       const placeFips = this.levelCode(attributes, 'PLACE', 5);
       const stateFips = this.levelCode(attributes, 'STATE', 2);
-      if (!placeFips || !stateFips) return [];
-      return [{ name: attributes.NAME, placeFips, ...(!split.state && { stateFips }) }];
-    });
+      if (!placeFips || !stateFips) continue;
+      if (placeAliases(attributes).some((alias) => read(alias) === asked)) {
+        aliases.push({ name: attributes.NAME, placeFips, ...(!split.state && { stateFips }) });
+      } else if (stateFips === result.stateFips && attributes.BASENAME) {
+        const base = read(attributes.BASENAME);
+        if (base === `${asked} city` || base === `${asked} town` || base === `${asked} village`) {
+          longer.push({ name: attributes.NAME, placeFips });
+        }
+      }
+    }
+    const [alias, ...others] = aliases;
+    const [prefix, ...more] = longer;
+    if (alias) result.sameNamePlaces = [alias, ...others];
+    if (prefix) result.longerPlaceNames = [prefix, ...more];
   }
 
   /**
@@ -1919,9 +1967,12 @@ export class GeographyService {
 
     const spelledOut = spelledOutFirstWord(placeName);
     const base = spelledOut ?? placeName;
-    const spellings = spelledOut
-      ? [spelledOut, ...saintSpellings(spelledOut)]
-      : saintSpellings(base);
+    const pt = spelledOut?.startsWith('Point ');
+    const spellings = pt
+      ? []
+      : spelledOut
+        ? [spelledOut, ...saintSpellings(spelledOut)]
+        : saintSpellings(base);
     const terms: SearchTerm[] = spellings.map((spelling) => ({
       pattern: spelling.toUpperCase(),
       exactTerm: spelling,
@@ -1930,13 +1981,21 @@ export class GeographyService {
     const wildcarded = wildcardVariants(base);
     // The ʻokina is a letter to the blank-name check but folds away here, so a name with no other
     // letter or digit would read every row in scope back as the name.
-    if (wildcarded.includes('_') && LETTER_OR_DIGIT.test(foldAlike(base))) {
+    const variant = prefixVariant(base);
+    if ((wildcarded.includes('_') || variant) && LETTER_OR_DIGIT.test(foldAlike(base))) {
       const unmarked = base.replace(OKINA_OR_APOSTROPHE, '');
+      const exactVariants = pt ? pointAndPort(base) : variant ? [variant] : [];
+      const patterns = new Set(exactVariants.map(wildcardVariants));
+      patterns.delete(wildcarded);
+      if (unmarked !== base) patterns.add(wildcardVariants(unmarked));
       terms.push({
         pattern: wildcarded,
         exactTerm: base,
         wildcarded: true,
-        alternates: [...(unmarked === base ? [] : [wildcardVariants(unmarked)]), ...MATCHED_ALONE],
+        alternates: [...patterns, ...MATCHED_ALONE],
+        ...(exactVariants.length > 0 && {
+          exactVariants: { kind: pt ? 'pt' : 'prefix', names: exactVariants },
+        }),
       });
     }
 
@@ -2073,6 +2132,20 @@ export class GeographyService {
     );
     const fetched = perLayer.flat();
     const inState = nameStateAbbr ? this.filterByStateInName(fetched, nameStateAbbr) : fetched;
+    if (term.exactVariants) {
+      const exact = this.exactVariants(inState, term, term.exactVariants, geographyType);
+      if (exact) {
+        return {
+          ...exact,
+          name,
+          geographyType,
+          held: inState,
+          exact: true,
+          midWord: false,
+          cdpOnly: exact.features.every((f) => f.layer === spec.cdpLayer),
+        };
+      }
+    }
     // A wildcard stands for any character, not only the one it replaced, so "D_n_" also matches
     // "Dina" — only a row whose folded name holds the term is the name asked for.
     const folded = term.wildcarded ? foldAlike(term.exactTerm) : undefined;
@@ -2134,17 +2207,44 @@ export class GeographyService {
     };
   }
 
+  /**
+   * Keep each expansion's best exact rows. Point Isabel CDP and Port Isabel city are different
+   * names, so the latter's incorporation must not break the tie between expansions.
+   */
+  private exactVariants(
+    rows: LayerFeature[],
+    term: SearchTerm,
+    variants: NonNullable<SearchTerm['exactVariants']>,
+    level: GeographyType,
+  ) {
+    const features = new Set<LayerFeature>();
+    let matched: SearchTerm | undefined;
+    for (const exactTerm of variants.names) {
+      const variant = { ...term, exactTerm };
+      const exact = this.preferExactMatches(rows, variant, level);
+      if (!exact.exact) continue;
+      for (const row of exact.features) {
+        if (variants.kind === 'prefix') {
+          const published = row.attributes.BASENAME ?? row.attributes.NAME;
+          const boundary = PREFIX.exec(published);
+          if (
+            !boundary ||
+            (!boundary[2] && !/\p{Lu}/u.test(published.charAt(boundary[0].length)))
+          ) {
+            continue;
+          }
+        }
+        features.add(row);
+        matched = variant;
+      }
+    }
+    return matched && { features: [...features], term: matched };
+  }
+
   /** Resolve a level's match to its geography. */
   private async settle(match: LevelMatch, ctx: Context): Promise<ResolvedGeography> {
     const { features, geographyType, name } = match;
     const spec: TigerwebLayerSpec = TIGERWEB_LAYERS[geographyType];
-
-    // Any surviving row is a distinct geography, so picking the first of several is a
-    // coin flip between real places — "Boston" alone matches towns in IN, GA, and MA.
-    // Report every candidate instead and let the caller choose.
-    if (features.length > 1) {
-      throw this.ambiguousName(name, geographyType, features);
-    }
 
     // biome-ignore lint/style/noNonNullAssertion: a match is never built from an empty row set
     const row = features[0]!;
@@ -2565,7 +2665,12 @@ export class GeographyService {
   }
 
   /** Build the `ambiguous_name` error over the rows a name matched ({@link listCandidates}). */
-  private ambiguousName(name: string, geographyType: GeographyType, matches: TigerwebFeature[]) {
+  private ambiguousName(
+    name: string,
+    geographyType: GeographyType,
+    matches: TigerwebFeature[],
+    regionHint?: string,
+  ) {
     const { candidates, listed, literals } = this.listCandidates(geographyType, matches);
     const countySeparated = COUNTY_SEPARATED.has(geographyType);
 
@@ -2586,7 +2691,9 @@ export class GeographyService {
       {
         reason: 'ambiguous_name',
         candidates,
-        recovery: { hint: `Re-query with one of: ${listed}${next}.` },
+        recovery: {
+          hint: `Re-query with one of: ${listed}${next}.${regionHint ? ` ${regionHint}` : ''}`,
+        },
       },
       { literals },
     );
@@ -2642,8 +2749,7 @@ export class GeographyService {
     const { placeName, unrecognizedSuffix } = split;
     const stateLabel = split.state?.label;
     const attempted = LEVEL_LIST.format(types);
-    const region = CENSUS_REGION.exec(spelling)?.[1]?.toLowerCase() ?? '';
-    const regionFips = REGION_FIPS.get(region);
+    const regionFips = regionCode(spelling);
     if (regionFips)
       return {
         message: `No ${attempted} matched "${name}".`,

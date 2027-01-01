@@ -19,6 +19,9 @@ import type { GeographyType } from '@/services/geography/types.js';
 import { latestYearOf } from '@/services/variable-cache/variable-cache-service.js';
 import { readNotice, readParagraphs } from '../../helpers/markdown-readback.js';
 
+const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
+  result.content.map((c) => c.text ?? '').join('\n');
+
 /** One TIGERweb feature. */
 const feature = (attributes: Record<string, string>) => ({ attributes });
 
@@ -5047,6 +5050,269 @@ describe('GeographyService.resolveGeography — the places a county shares its n
     });
   });
 
+  it.each([
+    ['La Due, MO', '39638'],
+    ['Ladue, MO', '39656'],
+    ['La Porte, IN', '42246'],
+    ['LaPorte, IN', '091'],
+  ])('preserves the literal spelling of %s before trying a prefix variant', async (name, code) => {
+    table(
+      INCORPORATED,
+      row('La Due village', 'La Due', '29', '39638'),
+      row('Ladue city', 'Ladue', '29', '39656'),
+      row('La Porte city', 'La Porte', '18', '42246'),
+    );
+    table(COUNTIES, county('LaPorte', '18', '091'));
+    await expect(resolve(name)).resolves.toMatchObject({ fipsSummary: code });
+  });
+
+  it.each([
+    ['Harding Gill Tract', 'TX', '48', '32246'],
+    ['Patterson Tract', 'CA', '06', '56120'],
+    ['Monterey Park Tract', 'CA', '06', '48916'],
+    ['McClenney Tract', 'CA', '06', '44770'],
+  ])('finds %s as a place after a tract miss', async (base, abbr, state, place) => {
+    table(CDPS, row(`${base} CDP`, base, state, place));
+    for (const spelling of new Set([base, `${base} CDP`, base.replace(/^Mc/, 'Mc ')])) {
+      const result = await runToolContract(censusResolveGeography, {
+        name: `${spelling}, ${abbr}`,
+      });
+      expect(result.structuredContent).toMatchObject({
+        geography_type: 'place',
+        place_fips: place,
+        census_designated_place: true,
+      });
+      expect(textOf(result)).toContain(place);
+    }
+  });
+
+  it('keeps the address reading of an identifier-first name', async () => {
+    await expect(resolve('001200 Tract, CA', 'tract')).rejects.toMatchObject({
+      data: { reason: 'no_match', address: '001200 Tract, CA' },
+    });
+    expect(requestedUrls).toHaveLength(1);
+  });
+
+  it.each([
+    ['Census Tract 12, CA', undefined, undefined],
+    ['12.01 Tract, CA', undefined, undefined],
+    ['Census Tract, CA', undefined, undefined],
+    ['Patterson Tract, CA', 'tract', undefined],
+    ['Patterson Tract, CA', undefined, '001'],
+  ] as const)('keeps the tract scope of %s with %s and %s', async (name, type, code) => {
+    table(CDPS, row('Patterson Tract CDP', 'Patterson Tract', '06', '56120'));
+    await expect(resolve(name, type, code)).rejects.toMatchObject({
+      data: { reason: 'no_match', attemptedTypes: ['tract'] },
+    });
+    expect(requestedUrls).toHaveLength(1);
+  });
+
+  describe('prefix variants', () => {
+    beforeEach(() => {
+      table(
+        INCORPORATED,
+        row('LaSalle city', 'LaSalle', '17', '42184'),
+        row('DeSoto city', 'DeSoto', '48', '20092'),
+        row('McAllen city', 'McAllen', '48', '45384'),
+        row('Le Sueur city', 'Le Sueur', '27', '36746'),
+        row('La Crosse city', 'La Crosse', '55', '40775'),
+        row('Port Arthur city', 'Port Arthur', '48', '58820'),
+        row('Point Hope city', 'Point Hope', '02', '61630'),
+        row('Port Hope village', 'Port Hope', '26', '65800'),
+        row('Port St. Lucie city', 'Port St. Lucie', '12', '58715'),
+        row('Port Isabel city', 'Port Isabel', '48', '58892'),
+        row('SeaTac city', 'SeaTac', '53', '62288'),
+        row('DuPont city', 'DuPont', '53', '18965'),
+        row('WaKeeney city', 'WaKeeney', '20', '74450'),
+        row('Denver city', 'Denver', '08', '20000'),
+        row('La Cañada Flintridge city', 'La Cañada Flintridge', '06', '39003'),
+      );
+      table(
+        CDPS,
+        row('Point Isabel CDP', 'Point Isabel', '18', '60894'),
+        row('MacArthur CDP', 'MacArthur', '54', '49564'),
+        row("Port O'Connor CDP", "Port O'Connor", '48', '58952'),
+        row('Port Hadlock-Irondale CDP', 'Port Hadlock-Irondale', '53', '55620'),
+      );
+      table(
+        COUNTIES,
+        county('LaPorte', '18', '091'),
+        county('DeKalb', '13', '089'),
+        county('Le Sueur', '27', '079'),
+      );
+    });
+
+    it.each([
+      ['La Salle, IL', '42184'],
+      ['La Salle city, IL', '42184'],
+      ['De Soto, TX', '20092'],
+      ['Mc Allen, TX', '45384'],
+      ['La Porte County, IN', '091'],
+      ['De Kalb County, GA', '089'],
+      ['LeSueur, MN', '36746'],
+      ['lacrosse, WI', '40775'],
+      ['Pt Arthur, TX', '58820'],
+      ['Pt. Hope, MI', '65800'],
+      ['Pt Hope, AK', '61630'],
+      ['PT ST LUCIE, FL', '58715'],
+      ['Pt. Saint Lucie, FL', '58715'],
+      ['Sea Tac, WA', '62288'],
+      ['Du Pont, WA', '18965'],
+      ['Wa Keeney, KS', '74450'],
+      ['Mac Arthur, WV', '49564'],
+      ['LaCanada Flintridge, Calif.', '39003'],
+      ['Pt OConnor, TX', '58952'],
+      ['Pt Hadlock Irondale, WA', '55620'],
+    ])('finds the full name for %s on both surfaces', async (name, code) => {
+      const result = await runToolContract(censusResolveGeography, { name });
+      expect(result.structuredContent).toMatchObject({ fips_summary: code });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(textOf(result)).toContain(code);
+    });
+
+    it.each(['De Nver, CO', 'La Sall, IL', 'Pt Arthu, TX'])(
+      'does not invent a boundary or accept part of a new spelling for %s',
+      async (name) => {
+        await expect(resolve(name)).rejects.toMatchObject({ data: { reason: 'no_match' } });
+      },
+    );
+
+    it('honors an explicit level when the place and county both use a space', async () => {
+      await expect(resolve('LeSueur, MN', 'county')).resolves.toMatchObject({ countyFips: '079' });
+    });
+
+    it.each([
+      ['Pt Hope', 'Point Hope city', 'Port Hope village'],
+      ['Pt. Isabel', 'Point Isabel CDP', 'Port Isabel city'],
+    ])('retains both expansions of %s in the ambiguity', async (name, point, port) => {
+      const result = await runToolContract(censusResolveGeography, { name });
+      const text = textOf(result);
+      for (const candidate of [point, port]) {
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'ambiguous_name',
+              candidates: expect.arrayContaining([expect.objectContaining({ name: candidate })]),
+              recovery: { hint: expect.stringContaining(candidate) },
+            },
+          },
+        });
+        expect(text).toContain(candidate);
+      }
+    });
+  });
+
+  it.each([
+    ['Boise', 'ID', '16', '015', 'Boise City city', '08830'],
+    ['Salt Lake', 'UT', '49', '035', 'Salt Lake City city', '67000'],
+    ['Oklahoma', 'OK', '40', '109', 'Oklahoma City city', '55000'],
+    ['Atlantic', 'NJ', '34', '001', 'Atlantic City city', '02080'],
+    ['Grant', 'WV', '54', '023', 'Grant Town town', '32908'],
+  ])('names the longer place alongside %s County', async (base, abbr, state, code, name, place) => {
+    table(COUNTIES, county(base, state, code));
+    table(INCORPORATED, row(name, name.slice(0, -5), state, place));
+    const result = await runToolContract(censusResolveGeography, { name: `${base}, ${abbr}` });
+    const notice = `${name} (place ${place}) starts with this name. Use ${place} as geography_fips and ${state} as parent_fips at geography_level "place".`;
+    expect(result.structuredContent).toMatchObject({ county_fips: code, notice });
+    expect(readNotice(result)).toBe(notice);
+    expect(requestedUrls).toHaveLength(abbr === 'NJ' ? 4 : 3);
+  });
+
+  it('keeps only the same-state longer names even with no state in the input', async () => {
+    table(COUNTIES, county('Sierra', '06', '091'));
+    table(
+      CDPS,
+      row('Sierra City CDP', 'Sierra City', '06', '71778'),
+      row('Sierra Village CDP', 'Sierra Village', '06', '71834'),
+      row('Sierra Town CDP', 'Sierra Town', '12', '11111'),
+      row('Sierra City East CDP', 'Sierra City East', '06', '11112'),
+    );
+    const result = await runToolContract(censusResolveGeography, { name: 'Sierra' });
+    expect(readNotice(result)).toBe(
+      'Sierra City CDP (place 71778) and Sierra Village CDP (place 71834) start with this name. Use one of these place codes as geography_fips and 06 as parent_fips at geography_level "place".',
+    );
+  });
+
+  it('keeps subdivision, alias and prefix advice together without another request', async () => {
+    table(COUNTIES, county('Union', '34', '039'));
+    table(INCORPORATED, row('Union City city', 'Union City', '34', '74630'));
+    table(CDPS, row('Union CDP', 'Union', '34', '74478'));
+    table(SUBDIVISIONS, {
+      NAME: 'Union township',
+      BASENAME: 'Union',
+      STATE: '34',
+      COUNTY: '039',
+      COUSUB: '74480',
+      FUNCSTAT: 'A',
+    });
+    const result = await runToolContract(censusResolveGeography, { name: 'Union, NJ' });
+    const notice = readNotice(result);
+    expect(notice).toContain('Union township');
+    expect(notice).toContain('Union CDP (place 74478) also goes by this name.');
+    expect(notice).toContain('Union City city (place 74630) starts with this name.');
+    expect(result.structuredContent).toMatchObject({ notice });
+    expect(requestedUrls).toHaveLength(4);
+  });
+
+  it('lists an established Town alias only once', async () => {
+    table(COUNTIES, county('Franklin', '25', '011'));
+    table(INCORPORATED, row('Franklin Town city', 'Franklin Town', '25', '25172'));
+    const result = await runToolContract(censusResolveGeography, { name: 'Franklin, MA' });
+    expect(readNotice(result)).toBe(one('Franklin Town city', '25172', '25'));
+  });
+
+  it.each(['Midwest', 'mIDWeST.'])(
+    'preserves the place for %s with a region alternative',
+    async (name) => {
+      table(INCORPORATED, row('Midwest town', 'Midwest', '56', '52445'));
+      const result = await runToolContract(censusResolveGeography, { name });
+      expect(result.structuredContent).toMatchObject({
+        name: 'Midwest town',
+        notice: expect.stringContaining('geography_level "region" with geography_fips "2"'),
+      });
+      expect(result.structuredContent).toMatchObject({ notice: readNotice(result) });
+      expect(requestedUrls).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    ['Midwest, WY', undefined],
+    ['Northwest', undefined],
+    ['Midwest', 'place'],
+  ] as const)('adds no region advice to %s at %s', async (name, type) => {
+    table(
+      INCORPORATED,
+      row('Midwest town', 'Midwest', '56', '52445'),
+      row('Northwest city', 'Northwest', '37', '11111'),
+    );
+    await expect(resolve(name, type)).resolves.not.toHaveProperty('regionHint');
+  });
+
+  it.each([
+    ['Northeast', '1'],
+    ['South', '3'],
+    ['West', '4'],
+  ])('keeps candidates and adds the region code for %s', async (name, code) => {
+    table(
+      INCORPORATED,
+      row(`${name} city`, name, '48', '77332'),
+      row(`${name} town`, name, '28', '78680'),
+    );
+    const result = await runToolContract(censusResolveGeography, { name });
+    const hint = `geography_level "region" with geography_fips "${code}"`;
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'ambiguous_name',
+          candidates: [{ name: `${name} city` }, { name: `${name} town` }],
+          recovery: { hint: expect.stringContaining(hint) },
+        },
+      },
+    });
+    expect(textOf(result)).toContain(hint);
+    expect(requestedUrls).toHaveLength(2);
+  });
+
   const one = (name: string, code: string, state: string) =>
     `${name} (place ${code}) also goes by this name. Use ${code} as geography_fips and ${state} as parent_fips at geography_level "place".`;
 
@@ -7875,9 +8141,6 @@ describe('GeographyService.resolveGeography — Connecticut counties before 2022
 describe('census_resolve_geography over the real GeographyService', () => {
   const COUNTIES = 'State_County/MapServer/1';
 
-  const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
-    result.content.map((c) => c.text ?? '').join('\n');
-
   beforeEach(() => {
     route(COUNTIES, "UPPER(NAME) LIKE '%KINGS%' AND STATE='36'", {
       features: [feature({ NAME: 'Kings County', BASENAME: 'Kings', STATE: '36', COUNTY: '047' })],
@@ -8023,9 +8286,6 @@ describe('census_resolve_geography over the real GeographyService', () => {
 });
 
 describe('census_resolve_geography over the real GeographyService — subdivisions and Connecticut counties', () => {
-  const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
-    result.content.map((c) => c.text ?? '').join('\n');
-
   const servePlymouth = () => {
     route(COUNTY_LAYER, likeClause('PLYMOUTH', '25'), {
       features: [countyRow('Plymouth', '25', '023')],
@@ -10307,9 +10567,6 @@ describe('GeographyService — malformed TIGERweb feature rows (#161)', () => {
     ['primitive attributes', { features: [{ attributes: 'bad' }] }],
     ['a valid row mixed with null', { features: [WEST_HARTFORD_TOWN, null] }],
   ];
-
-  const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
-    result.content.map((c) => c.text ?? '').join('\n');
 
   describe('characterization — valid rows and empty responses stay intact', () => {
     it('replays the live-captured 9-request W Hartford, CT trace cleanly without warning', async () => {

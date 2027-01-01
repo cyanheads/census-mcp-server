@@ -230,6 +230,25 @@ describe('censusResolveGeography', () => {
     });
   });
 
+  it('names the workforce exception for a CBSA without guessing the state', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: 'Kansas City, MO-KS',
+      geographyType: 'metropolitan statistical area/micropolitan statistical area',
+      fipsSummary: '28140',
+    });
+    const result = await runToolContract(censusResolveGeography, {
+      name: 'Kansas City, KS',
+      geography_type: 'msa',
+    });
+    expect(result.structuredContent).toMatchObject({ fips_summary: '28140' });
+    expect(result.structuredContent).not.toHaveProperty('state_fips');
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    expect(text).toContain('timeseries/qwi/sa');
+    expect(text).toContain('one state the area sits in as `parent_fips`');
+  });
+
   it('format names the level to query at and reports no parent for a statistical area', () => {
     const blocks = censusResolveGeography.format!({
       name: 'Seattle-Tacoma, WA CSA',
@@ -241,6 +260,7 @@ describe('censusResolveGeography', () => {
     expect(text).toContain('geography_level');
     expect(text).toContain('combined statistical area');
     expect(text).toContain('without `parent_fips`');
+    expect(text).not.toContain('timeseries/qwi/sa');
     expect(text).not.toContain('State FIPS');
   });
 
@@ -303,7 +323,9 @@ describe('censusResolveGeography', () => {
 
     for (const form of [
       'a space for a hyphen ("Winston Salem, NC")',
-      '"Ft.", "Mt.", "Pt.", "N.", "S.", "E.", or "W." for Fort, Mount, Point, North, South, East, or West',
+      '"Ft.", "Mt.", "Pt.", "N.", "S.", "E.", or "W." for Fort, Mount, Point or Port, North, South, East, or West',
+      'joined or separated prefixes ("La Salle, IL", "LeSueur, MN")',
+      'region code in the notice or ambiguity hint',
       '("Mt. Bullion, CA") still resolves as written',
       'Curly apostrophes, every dash, and runs of spaces',
       '% and _ as spaces rather than wildcards',
@@ -444,6 +466,16 @@ describe('censusResolveGeography', () => {
     expect(text).not.toContain('more than one county');
   });
 
+  it('distinguishes the ACS and QWI parents for the Seattle metro code', () => {
+    const summary = censusResolveGeography.output.shape.fips_summary.description;
+    expect(summary).toContain('acs/acs5 2024');
+    expect(summary).toContain('parent_fips "53" on timeseries/qwi/sa');
+  });
+
+  it('describes the place fallback for names ending in Tract', () => {
+    expect(censusResolveGeography.input.shape.geography_type.description).toContain('Tract CDP');
+  });
+
   it('describes economic place as never auto-detected, with its 8-digit code', () => {
     const level = censusResolveGeography.input.shape.geography_type.description ?? '';
     expect(level).toContain('"economic place"');
@@ -560,7 +592,7 @@ describe('censusResolveGeography', () => {
       '**School district (elementary) FIPS:** `06300` — use as `geography_fips` at `geography_level` "school district (elementary)" with `state_fips` as `parent_fips`',
       '**School district (secondary) FIPS:** `06330` — use as `geography_fips` at `geography_level` "school district (secondary)" with `state_fips` as `parent_fips`',
       '**ZCTA FIPS:** `98109` — use as `geography_fips` at `geography_level` "zip code tabulation area", with no `parent_fips` on acs/acs5 from 2020',
-      '**Metro/micro area FIPS:** `42660` — use as `geography_fips` at `geography_level` "metropolitan statistical area/micropolitan statistical area", with no `parent_fips`',
+      '**Metro/micro area FIPS:** `42660` — use as `geography_fips` at `geography_level` "metropolitan statistical area/micropolitan statistical area", with no `parent_fips` except on timeseries/qwi/sa, which takes one state the area sits in as `parent_fips`',
       '**Coordinates:** latitude `47.619822816651`, longitude `-122.348868336565`',
     ]) {
       expect(text).toContain(line);
@@ -1020,6 +1052,24 @@ describe('censusResolveGeography', () => {
     expect(starts).toEqual([...starts].sort((a, b) => a - b));
     expect(starts[0]).toBe(0);
     expect(starts).not.toContain(-1);
+  });
+
+  it('distinguishes same-name places from longer place names without exposing either list', async () => {
+    mockResolveGeography.mockResolvedValue({
+      name: 'Alpine County',
+      geographyType: 'county',
+      stateFips: '06',
+      countyFips: '003',
+      fipsSummary: '003',
+      sameNamePlaces: [{ name: 'Alpine CDP', placeFips: '01192' }],
+      longerPlaceNames: [{ name: 'Alpine Village CDP', placeFips: '01228' }],
+    });
+    const result = await runToolContract(censusResolveGeography, { name: 'Alpine, CA' });
+    const notice = readNotice(result);
+    expect(notice).toContain('Alpine CDP (place 01192) also goes by this name.');
+    expect(notice).toContain('Alpine Village CDP (place 01228) starts with this name.');
+    expect(result.structuredContent).toMatchObject({ notice });
+    expect(result.structuredContent).not.toHaveProperty('longerPlaceNames');
   });
 
   it('lists several same-named places with one instruction', async () => {

@@ -1,6 +1,6 @@
 # census-mcp-server - Directory Structure
 
-Generated on: 2026-12-31 09:27:05
+Generated on: 2027-01-01 06:29:51
 
 ```text
 census-mcp-server/
@@ -314,6 +314,7 @@ census-mcp-server/
 │   │   ├── population-releases.test.ts
 │   │   ├── query-predicate-schema.test.ts
 │   │   ├── query-years-tracts.test.ts
+│   │   ├── query-years-zcta.test.ts
 │   │   ├── remainder-rows.test.ts
 │   │   ├── share-estimate.test.ts
 │   │   ├── territory-coverage.test.ts

@@ -2420,6 +2420,15 @@ describe('CensusApiService — one deadline across the data request’s attempts
         ctx,
       );
 
+  const interval = {
+    dataset: 'dec/dhc',
+    year: 2020,
+    variables: ['P13H_002N'],
+    annotationColumns: { P13H_002N: 'P13H_002NA' },
+    geographyLevel: 'zip code tabulation area',
+    geographyFips: '*',
+  };
+
   /** A call's settlement, observable without awaiting it. */
   const track = (promise: Promise<unknown>) => {
     const state: { done: boolean; error?: unknown } = { done: false };
@@ -2445,8 +2454,8 @@ describe('CensusApiService — one deadline across the data request’s attempts
   });
 
   /**
-   * Each attempt gets 15 s, or what is left of the budget when less: two full attempts and their
-   * backoff fit in 40 s, and the third is cut off at the deadline rather than running its own 15 s.
+   * Two ordinary attempts or one widened decennial attempt fit in 40 s with backoff.
+   * The last attempt in either case gets only the time remaining.
    */
   const RETRY_HINT =
     'Retry the request; if it persists, the Census API is temporarily unavailable for this dataset and year.';
@@ -2460,6 +2469,22 @@ describe('CensusApiService — one deadline across the data request’s attempts
 
   it.each([
     ['queryData', queryState, 'acs/acs5 (2023)', 40_000, 3, NARROW_HINT],
+    [
+      'decennial interval with an extra annotation column',
+      (ctx) => service.queryData(interval, ctx),
+      'dec/dhc (2020)',
+      40_000,
+      2,
+      NARROW_HINT,
+    ],
+    [
+      'decennial interval with its annotation already requested',
+      (ctx) => service.queryData({ ...interval, variables: ['P13H_002N', 'P13H_002NA'] }, ctx),
+      'dec/dhc (2020)',
+      40_000,
+      3,
+      NARROW_HINT,
+    ],
     ['fetchPredicateValues', enumerate(), 'cbp (2023)', 40_000, 3, RETRY_HINT],
     [
       'fetchPredicateValues with a caller-set deadline',
@@ -2469,7 +2494,7 @@ describe('CensusApiService — one deadline across the data request’s attempts
       2,
       RETRY_HINT,
     ],
-  ] as const)(
+  ] satisfies [string, Call, string, number, number, string][])(
     '%s settles a hung endpoint at its deadline as a retryable upstream_error',
     async (_m, call, scope, deadlineMs, attempts, hint) => {
       const { state, settled } = track(call(createMockContext()));
@@ -2497,6 +2522,19 @@ describe('CensusApiService — one deadline across the data request’s attempts
       expect(vi.getTimerCount()).toBe(0);
     },
   );
+
+  it('keeps a widened decennial read alive through 22 s and cancels it on request', async () => {
+    const controller = new AbortController();
+    const { state, settled } = track(
+      service.queryData(interval, createMockContext({ signal: controller.signal })),
+    );
+    await vi.advanceTimersByTimeAsync(22_000);
+    controller.abort();
+    await settled;
+    expect(state.error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it('a caller cancelling mid-attempt gets the cancellation, not the deadline', async () => {
     const controller = new AbortController();
@@ -3308,24 +3346,51 @@ describe('CensusApiService.parseResponse — open-ended annotations (#142)', () 
     });
   });
 
-  it('reads no annotation outside ACS', async () => {
+  it.each([
+    ['dec/dhc', 2020, 'P13H_002N', '06475', 'Big Bend CDP', '115.1', '115+', 115.1],
+    ['dec/sf1', 2000, 'P013E003', '23616', 'Farmersville city', '0.5', '1.0-', 0.5],
+    ['dec/sf3', 2000, 'PCT074H006', '00212', 'Acton CDP', '2499', '2,500-', 2499],
+  ] as const)(
+    'flags %s intervals without pairing a margin',
+    async (dataset, year, code, place, name, raw, mark, estimate) => {
+      queue([
+        ['NAME', code, `${code}A`, 'state', 'place'],
+        [name, raw, mark, '06', place],
+      ]);
+      const [row] = await service.queryData(
+        {
+          variables: [code],
+          annotationColumns: { [code]: `${code}A` },
+          geographyLevel: 'place',
+          geographyFips: place,
+          parentFips: '06',
+          dataset,
+          year,
+        },
+        createMockContext(),
+      );
+      expect(row?.variables).toEqual({ [code]: { estimate, suppressed: false, openEnded: true } });
+    },
+  );
+
+  it('ignores an interval-shaped annotation outside ACS and the decennial censuses', async () => {
     queue([
-      ['NAME', 'P13_001N', 'P13_001NA', 'state'],
+      ['NAME', 'POP', 'POPA', 'state'],
       ['Washington', '85', '85.0+', '53'],
     ]);
     const [row] = await service.queryData(
       {
-        variables: ['P13_001N'],
-        annotationColumns: { P13_001N: 'P13_001NA' },
+        variables: ['POP'],
+        annotationColumns: { POP: 'POPA' },
         geographyLevel: 'state',
         geographyFips: '53',
-        dataset: 'dec/dhc',
-        year: 2020,
+        dataset: 'pep/charv',
+        year: 2023,
       },
       createMockContext(),
     );
 
-    expect(row?.variables).toEqual({ P13_001N: { estimate: 85, suppressed: false } });
+    expect(row?.variables).toEqual({ POP: { estimate: 85, suppressed: false } });
   });
 });
 
@@ -5012,6 +5077,20 @@ describe('column-limit wording', () => {
       }),
     ).toBeUndefined();
   });
+
+  it.each(['CP04_2024_134E', 'DP4_0104C', 'HBG50_001N'])(
+    'omits the margin warning for %s',
+    (code) => {
+      const notice = describeColumnBudget({
+        uncheckedFlags: [],
+        unlabelledWildcards: [],
+        uncheckedAnnotations: [code],
+        codeRoom: 49,
+      });
+      expect(notice).toContain(`Open-ended intervals were not checked for ${code}`);
+      expect(notice).not.toContain('margin of error');
+    },
+  );
 
   it('names the estimates whose open-ended interval went unchecked (#142)', () => {
     expect(

@@ -128,11 +128,12 @@ export function renderVariable(code: string, entry: VariableEntry): string {
   } else {
     const formatEstimate = MEDIAN_YEAR_ESTIMATES.has(code) ? String : formatNumber;
     const moe = entry.moe != null ? ` ± ${formatNumber(entry.moe)}` : '';
-    const openEnded = entry.open_ended
-      ? ' (open-ended: it falls in the lowest or highest interval of its distribution, so this figure stands for that interval rather than an exact value)'
-      : '';
     const flag = entry.flag ? ` [flag ${entry.flag.code}: ${entry.flag.meaning}]` : '';
-    text = `${entry.estimate === null ? 'N/A' : formatEstimate(entry.estimate)}${moe}${openEnded}${flag}`;
+    text = `${entry.estimate === null ? 'N/A' : formatEstimate(entry.estimate)}${moe}${flag}`;
+  }
+  if (entry.open_ended) {
+    text +=
+      ' (open-ended: it falls in the lowest or highest interval of its distribution, so this figure stands for that interval rather than an exact value)';
   }
   return `- **${code}:** ${text}`;
 }

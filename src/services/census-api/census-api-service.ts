@@ -38,6 +38,7 @@ import {
   getVariableCacheService,
   isAcsDataset,
   knownAppliedFilterDefaults,
+  usesDecennialSentinels,
 } from '@/services/variable-cache/variable-cache-service.js';
 import { CODE_CHARACTERS, stripAroundCode } from '@/services/variable-cache/variable-search.js';
 import { WorkforceQueries, type WorkforceResult } from '@/services/workforce/workforce-queries.js';
@@ -66,6 +67,7 @@ import {
   ACS_SENTINEL_REASONS,
   ACS_SYMBOL_SENTINELS,
   CENSUS_FLAGS,
+  DECENNIAL_SENTINEL_REASONS,
 } from './types.js';
 
 /**
@@ -230,8 +232,9 @@ export function needsDirectVtd(dataset: string, year: number, ucgid?: string): b
   );
 }
 
-/** Longest one data-endpoint attempt may run, response body included. */
 const DATA_ATTEMPT_TIMEOUT_MS = 15_000;
+// Decennial interval checks can double the columns returned before paging.
+const DECENNIAL_INTERVAL_ATTEMPT_MS = 30_000;
 
 /**
  * Time a data-endpoint request gets, every attempt and backoff included. Without it a hung
@@ -450,7 +453,7 @@ export interface WildcardColumn {
 /** Every family of column a data query can put in `get=`, beyond `NAME`. */
 export interface QueryColumns {
   /**
-   * Annotation column per ACS median, quartile, or quintile upper limit (`openEndedColumnsFor`),
+   * Annotation column per ACS or decennial interval statistic (`openEndedColumnsFor`),
    * read to tell an estimate standing for an open-ended interval ("2,000,000+") from an exact one,
    * and never returned. Keyed by the estimate's code, or by its margin of error's when the margin
    * was listed without it, since the margin beside such an estimate is no margin; for such a
@@ -545,7 +548,7 @@ function writesIntervalInEstimate(vintage: { dataset: string; year: number }): b
 }
 
 /**
- * The columns a query reads to tell an open-ended ACS estimate from an exact one
+ * The columns a query reads to tell an open-ended ACS or decennial estimate from an exact one
  * (`QueryColumns.annotationColumns`), in the order `codes` lists them: each qualifying estimate's
  * own annotation column (`annotationColumnsFor`), and for a margin of error listed without its
  * estimate, the column that names the estimate's interval, keyed by the margin. The margin alone
@@ -833,8 +836,12 @@ export function describeColumnBudget(plan: {
   }
   const unchecked = plan.uncheckedAnnotations ?? [];
   if (unchecked.length > 0) {
+    // Only ACS E/M pairs have margins. Comparison profiles (CP) and decennial lines do not.
+    const margin = unchecked.some((code) => pairHalfOf(code) && !code.startsWith('CP'))
+      ? ', and its margin of error as a number the Census did not compute'
+      : '';
     parts.push(
-      `Open-ended intervals were not checked for ${unchecked.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for the columns that name their intervals, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure, and its margin of error as a number the Census did not compute. ${recipe('the column that names its interval')}`,
+      `Open-ended intervals were not checked for ${unchecked.join(', ')}: the Census API accepts ${GET_COLUMN_LIMIT} columns per request and this one had no room left for the columns that name their intervals, so where an estimate stands for an open-ended interval such as "250,000+" it can read as an exact figure${margin}. ${recipe('the column that names its interval')}`,
     );
   }
   if (plan.unlabelledWildcards.length > 0) {
@@ -872,7 +879,7 @@ export function observeRecordValues(
 }
 
 /**
- * An ACS cell naming the open-ended interval its estimate stands for: digits, with any thousands
+ * A cell naming the open-ended interval its estimate stands for: digits, with any thousands
  * commas and decimal point, then `+` for the top interval or `-` for the bottom one —
  * "2,000,000+", "2000000+" (the comparison profiles), "50.0+", "10.0-", "1939-". Written in an
  * estimate's annotation column, and by acs/acs1 and acs/acs5 2010 in the estimate cell itself. The
@@ -935,15 +942,23 @@ function cellNumber(rawValue: string | null | undefined, symbols: boolean): numb
  * A number below −100,000,000 is a Census sentinel, never a measurement. On ACS it resolves by
  * numeric value against the Census table, so the float form the subject and profile percent
  * columns use (`-666666666.0`) reads like the integer one, and the controlled-estimate MOE
- * (`-555555555`) is the number zero the Census says to treat it as. Outside ACS the value is still
- * withheld, but carries no reason: that table is ACS's, and the other families withhold through
- * flag columns instead.
+ * (`-555555555`) is the number zero the Census says to treat it as. Island Areas tables have a
+ * separate symbol key, including on their text-valued median years.
  */
 function readValue(
   rawValue: string | null,
-  column: { acs: boolean; code: boolean; half?: PairHalf | undefined },
+  column: {
+    acs: boolean;
+    code: boolean;
+    half?: PairHalf | undefined;
+    decennialSentinels?: boolean;
+  },
 ): CensusVariableValue {
   const text = rawValue?.trim() ?? '';
+  if (column.decennialSentinels && text.startsWith('-')) {
+    const suppressionReason = DECENNIAL_SENTINEL_REASONS.get(Number(text));
+    if (suppressionReason) return { estimate: null, suppressed: true, suppressionReason };
+  }
   if (column.code) {
     return { estimate: null, suppressed: false, ...(text !== '' && { value: text }) };
   }
@@ -1266,7 +1281,7 @@ export class CensusApiService {
      * from applying one default to enumerating every category); both columns of each record
      * dimension (`MONTH`, `MONTH_DESC`), which name the record a row is without changing which
      * rows come back; the label column of each wildcarded dimension, whose code the API already
-     * echoes; each measure's flag column; each ACS median's, quartile's, or quintile upper limit's
+     * echoes; each measure's flag column; each ACS or decennial interval statistic's
      * annotation column a requested table does not already return; and `group(<ID>)` for a table
      * requested whole. On the workforce series it also names each dimension set to `*`.
      */
@@ -1324,12 +1339,22 @@ export class CensusApiService {
     });
 
     const rows: CensusDataRow[] = [];
+    const widened =
+      params.dataset.startsWith('dec/') &&
+      Object.values(params.annotationColumns ?? {}).some(
+        (column) => !params.variables.includes(column) && !params.group?.columns.includes(column),
+      );
     const deadline = Date.now() + (params.deadlineMs ?? DATA_REQUEST_DEADLINE_MS);
     for (const url of urls) {
       const raw = await this.requestData(
         url,
         params,
-        { operation: 'CensusApiService.queryData', deadline, signal: ctx.signal },
+        {
+          operation: 'CensusApiService.queryData',
+          deadline,
+          signal: ctx.signal,
+          ...(widened && { attemptTimeoutMs: DECENNIAL_INTERVAL_ATTEMPT_MS }),
+        },
         ctx,
       ).catch(async (error: unknown) => {
         throw params.siblingLookup === false
@@ -1355,7 +1380,8 @@ export class CensusApiService {
       operation,
       deadline,
       signal: callerSignal,
-    }: { operation: string; deadline: number; signal: AbortSignal },
+      attemptTimeoutMs = DATA_ATTEMPT_TIMEOUT_MS,
+    }: { operation: string; deadline: number; signal: AbortSignal; attemptTimeoutMs?: number },
     ctx: Context,
   ): Promise<CensusRawResponse> {
     return withCensusRetry(
@@ -1364,7 +1390,7 @@ export class CensusApiService {
         try {
           response = await fetchWithTimeout(
             url,
-            Math.min(DATA_ATTEMPT_TIMEOUT_MS, remainingMs),
+            Math.min(attemptTimeoutMs, remainingMs),
             ctx as unknown as RequestContext,
             { signal },
           );
@@ -1741,6 +1767,8 @@ export class CensusApiService {
 
     const headers = raw[0] as string[];
     const acs = isAcsDataset(params.dataset);
+    const decennial = params.dataset.startsWith('dec/');
+    const decennialSentinels = usesDecennialSentinels(params.dataset);
     const defaultLabelColumns = params.defaultLabelColumns ?? {};
     const recordColumns = params.recordColumns ?? {};
     const flagColumns = params.flagColumns ?? {};
@@ -1787,7 +1815,7 @@ export class CensusApiService {
           code,
           headers.indexOf(code),
           flagColumn ? headers.indexOf(flagColumn) : -1,
-          { acs, code: codeColumns.has(code), half: pairHalfOf(code) },
+          { acs, decennialSentinels, code: codeColumns.has(code), half: pairHalfOf(code) },
         ] as const;
       })
       .filter(([, idx]) => idx >= 0);
@@ -1806,7 +1834,10 @@ export class CensusApiService {
     const appliedFilterIdxs = presentColumns(Object.entries(defaultLabelColumns));
     // The annotation column of each median, quartile, or quintile upper limit, sent or returned by
     // a requested table, read only to tell an open-ended estimate from an exact one.
-    const annotationIdxs = presentColumns(Object.entries(params.annotationColumns ?? {}));
+    const annotations =
+      acs || decennial ? presentColumns(Object.entries(params.annotationColumns ?? {})) : [];
+    const ownAnnotations = annotations.filter(([code, idx]) => headers[idx] === `${code}A`);
+    const marginAnnotations = annotations.filter(([code, idx]) => headers[idx] !== `${code}A`);
     const knownDefaults = knownAppliedFilterDefaults(
       params.dataset,
       params.year,
@@ -1897,6 +1928,17 @@ export class CensusApiService {
         margins.set(code, readValue(rawValue, { acs, code: false, half: pairHalfOf(code) }));
       }
 
+      // Island Areas tables publish median years as text, including "2020" for "2019+".
+      for (const [code, idx] of ownAnnotations) {
+        const value = variables[code];
+        if (
+          value &&
+          (value.estimate !== null || (decennial && value.value !== undefined)) &&
+          OPEN_INTERVAL.test(row[idx]?.trim() ?? '')
+        )
+          value.openEnded = true;
+      }
+
       // Pair each requested estimate with its margin of error. Only ACS uses the E/M suffix
       // for that relationship — elsewhere an E-final code is just a code, so pairing two of
       // them would attach a margin of error to a value that has none.
@@ -1908,18 +1950,10 @@ export class CensusApiService {
           const raw = rawValues.get(code)?.trim();
           return raw !== undefined && raw !== '' && Number(raw) === 0;
         };
-        // The annotation names the open-ended interval an estimate stands for, with or without
-        // its margin requested, and on the comparison profiles, which publish no margin at all.
-        for (const [code, idx] of annotationIdxs) {
-          const value = variables[code];
-          if (!value) continue;
+        for (const [code, idx] of marginAnnotations) {
+          if (!variables[code]) continue;
           const annotation = row[idx]?.trim() ?? '';
-          // An estimate's own annotation column is its code plus A.
-          if (headers[idx] === `${code}A`) {
-            if (value.estimate !== null && OPEN_INTERVAL.test(annotation)) value.openEnded = true;
-            continue;
-          }
-          // Any other is the estimate's annotation column, or on the 2010 year columns the estimate
+          // The estimate's annotation column, or on the 2010 year columns the estimate
           // cell itself, read for a margin listed without it (`openEndedColumnsFor`): beside an
           // open-ended estimate, or as a 0 beside one annotated "-" (not computed), that margin is
           // the sentinel its cell stands in for, as below.

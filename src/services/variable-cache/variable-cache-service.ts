@@ -45,9 +45,10 @@ import { checkIndicatorPredicates } from '@/services/census-files/indicator-year
 import { indicatorYears, isIndicatorDataset } from '@/services/census-files/indicators.js';
 import { POPULATION_FILES } from '@/services/census-files/population.js';
 import {
+  CATEGORY_DIMENSIONS,
+  DEFAULT_DIMENSIONS,
   describeWorkforceDefaults,
   describeWorkforceRows,
-  offersCategories,
   readQuarters,
   TIME_COLUMNS,
 } from '@/services/workforce/workforce-dimensions.js';
@@ -660,6 +661,15 @@ const ISLAND_AREA_FILES: ReadonlyArray<readonly [profile: string, tables: string
   ['dec/dpmp', 'dec/dhcmp'],
 ];
 
+/** 2020 profiles and detailed tables use negative sentinels beside their annotation symbols. */
+export function usesDecennialSentinels(dataset: string): boolean {
+  return (
+    dataset === 'dec/dp' ||
+    dataset === 'dec/dhc' ||
+    ISLAND_AREA_FILES.some((files) => files.includes(dataset))
+  );
+}
+
 /** Most tables one failed lookup probes siblings for. */
 const SIBLING_LOOKUP_TABLE_LIMIT = 5;
 
@@ -843,10 +853,11 @@ const PERCENT_SEGMENT = /^percent\b/i;
 const HOUSING_UNITS = /\bhousing units\b/i;
 
 /**
- * Map each requested ACS estimate that can stand for an open-ended interval to its annotation
+ * Map each requested ACS or decennial statistic that can stand for an open-ended interval to its annotation
  * column (`QueryColumns.annotationColumns`), which writes the interval ("2,000,000+", "2,500-",
- * "1939-"). A code qualifies when its label names an `INTERVAL_STATISTIC`, or, on a detailed (`B` or
- * `C`) table, when its concept does: `B19080_005E` is labelled "Lower Limit of Top 5 Percent" in
+ * "1939-"). A code qualifies when its label names an `INTERVAL_STATISTIC`, or, on a detailed
+ * table (ACS `B` or `C`, decennial `P` or `H`), when its concept does. `B19080_005E` is labelled
+ * "Lower Limit of Top 5 Percent" in
  * "Household Income Quintile Upper Limits". A profile or subject table's concept spans its count
  * columns — `S1903`'s "Median Income…" covers `S1903_C01`, household counts — so it qualifies none.
  *
@@ -867,7 +878,7 @@ export function annotationColumnsFor(
       if (!variable || !column) return [];
       const named =
         INTERVAL_STATISTIC.test(variable.label) ||
-        (DETAILED_TABLE.test(variable.group ?? '') &&
+        ((/^[PH]/.test(code) || DETAILED_TABLE.test(variable.group ?? '')) &&
           INTERVAL_STATISTIC.test(variable.concept ?? ''));
       const percent = variable.label
         .split('!!')
@@ -2321,8 +2332,7 @@ export class VariableCacheService {
       const variable = hydrateVariable(entry, code, stored);
       if (!isFilterDimension(variable)) continue;
       filterDimensions.push(code);
-      // Naming a dimension published at one value would offer a choice the dataset lacks.
-      const fixed = isWorkforceDataset(params.dataset) && !offersCategories(code);
+      const fixed = isWorkforceDataset(params.dataset) && !DEFAULT_DIMENSIONS.includes(code);
       if (!supplied.has(code) && !fixed) {
         unset.push({
           code,
@@ -2452,6 +2462,7 @@ export class VariableCacheService {
     const dimensions: CensusVariable[] = [];
     for (const [code, stored] of entry.variables) {
       if ((stored.flags & VAR_FLAG_REQUIRED) === 0) continue;
+      if (isWorkforceDataset(dataset) && !CATEGORY_DIMENSIONS.includes(code)) continue;
       const variable = hydrateVariable(entry, code, stored);
       if (isFilterDimension(variable)) dimensions.push(variable);
     }
@@ -2845,6 +2856,7 @@ export class VariableCacheService {
     // it elsewhere, or on the ACS comparison profiles, invents codes the dataset does not have.
     const inferMargins = publishesMarginsOfError(dataset);
     const workforce = isWorkforceDataset(dataset);
+    const decennial = dataset.startsWith('dec/');
 
     for (const [code, entry] of Object.entries(rawVars)) {
       if (code === 'for' || code === 'in' || code === 'ucgid' || code === 'time') continue;
@@ -2892,10 +2904,11 @@ export class VariableCacheService {
         if (Object.hasOwn(rawVars, description)) labelAttribute = description;
       }
 
-      // Every ACS dataset lists an estimate's annotation column beside it, from acs/acs1 2005 on; a
-      // column it does not list is a 400 when requested, so only a listed one is recorded.
-      const annotationAttribute = `${code}A`;
-      if (isAcsDataset(dataset) && code.endsWith('E') && attributes.includes(annotationAttribute)) {
+      // On decennial profiles, a median's C column holds the figure and its P column is inapplicable.
+      const canHaveInterval = decennial
+        ? !code.endsWith('P')
+        : isAcsDataset(dataset) && code.endsWith('E');
+      if (canHaveInterval && attributes.includes(`${code}A`)) {
         flags |= VAR_FLAG_HAS_ANNOTATION;
       }
 

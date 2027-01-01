@@ -202,7 +202,7 @@ describe('unknownPredicateHint', () => {
 
   it('names the filters of the workforce series for any unknown key', async () => {
     expect(await unknownPredicateHint(['TIME'], workforce, ctx())).toBe(
-      'Choose the period with year or years, and one quarter with predicates {"quarter": "4"}. The filters here are industry, ownercode, sex, agegrp, firmage, firmsize, seasonadj, and quarter. census_list_predicate_values lists the codes each one takes.',
+      'Choose the period with year or years, and one quarter with predicates {"quarter": "4"}. The filters here are industry, ownercode, sex, agegrp, firmage, firmsize, and quarter. census_list_predicate_values lists the codes each one takes.',
     );
     expect(await unknownPredicateHint(['NAICS2022'], workforce, ctx())).toMatch(
       /^The filters here are industry, /,

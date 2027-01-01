@@ -121,15 +121,15 @@ export interface CensusVariableValue {
   /** Margin of error if the corresponding MOE variable was requested. */
   moe?: number | null;
   /**
-   * True on an ACS median, quartile, or quintile upper limit in the lowest or highest interval of
+   * True on an ACS or decennial median, quartile, or quintile upper limit in the lowest or highest interval of
    * an open-ended distribution, so the figure stands for that interval rather than an exact value —
    * usually its boundary (`250001` for "250,000+", `9999` for "10,000-"), though acs/acs5 2019 and
    * 2021 write `0` for `B25035_001E`'s "1939-". Read from the estimate's annotation column, from a
    * requested margin of `-333333333`, or from the estimate's own cell where acs/acs1 and acs/acs5
-   * 2010 write the interval there ("1939-" reads as 1939); `moe` is then null.
+   * 2010 write the interval there ("1939-" reads as 1939). Island Areas median years are text.
    */
   openEnded?: boolean;
-  /** Whether this value was withheld — an ACS negative sentinel, or a withholding flag. */
+  /** Whether this value was withheld by a negative sentinel or a withholding flag. */
   suppressed: boolean;
   /** Human-readable explanation when suppressed, where the Census publishes one. */
   suppressionReason?: string;
@@ -178,8 +178,7 @@ export const ACS_NOT_APPLICABLE = -888888888;
  * which covers the 1-year and 5-year surveys alike, one row per ACS negative sentinel: the number,
  * the annotation symbol that stands for it, and what it means, worded from the table. The
  * controlled-estimate sentinel reads as the number zero (`ACS_CONTROLLED_MOE`), so it has no
- * reason. ACS only: the other families withhold through flag columns, and a value this low there
- * has no published meaning.
+ * reason. The Island Areas use a separate key for the three symbols they share with ACS.
  */
 const ACS_SENTINELS: ReadonlyArray<{ sentinel: number; symbol: string; reason?: string }> = [
   {
@@ -217,6 +216,17 @@ export const ACS_SENTINEL_REASONS: ReadonlyMap<number, string> = new Map(
     ({ sentinel, reason }): Array<[number, string]> => (reason ? [[sentinel, reason]] : []),
   ),
 );
+
+/**
+ * 2020 Island Areas Censuses, Explanation of Symbols (data.census.gov/table/DECENNIALDPMP2020.DP4).
+ * The files pair these numbers with "-", "N" and "(X)" respectively. N alone cannot distinguish
+ * a reliability concern from a small number of cases.
+ */
+export const DECENNIAL_SENTINEL_REASONS: ReadonlyMap<number, string> = new Map([
+  [-666666666, 'Statistic not computed because there were too few observations'],
+  [-999999999, 'Not displayed because of statistical reliability concerns or too few cases'],
+  [-888888888, 'Not applicable'],
+]);
 
 /**
  * The sentinel each annotation symbol stands for, keyed by the symbol exactly as written. Some

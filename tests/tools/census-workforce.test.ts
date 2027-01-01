@@ -25,6 +25,7 @@ beforeEach(() => {
   initVariableCacheService();
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -61,7 +62,193 @@ const errorOf = ({ out }: { out: Record<string, any> }) => ({
   hint: out.error?.data?.recovery?.hint,
 });
 
+describe('optional workforce lookups', () => {
+  it.each([
+    ['204', NOTHING],
+    ['header only', () => Response.json([['NAME', 'state', 'county']])],
+    [
+      'no usable name',
+      () =>
+        Response.json([
+          ['NAME', 'state', 'county'],
+          [' ', '22', '071'],
+        ]),
+    ],
+    [
+      'invalid code',
+      () =>
+        Response.json([
+          ['NAME', 'state', 'county'],
+          ['Orleans Parish, Louisiana', '22', '???'],
+        ]),
+    ],
+  ] as const)('retries a county directory with %s on the next tool call', async (_, empty) => {
+    stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+    const upstream = fetch;
+    let attempts = 0;
+    vi.stubGlobal('fetch', (input: string, init: RequestInit) =>
+      new URL(input).pathname.endsWith('/geoinfo') && ++attempts === 1
+        ? empty()
+        : upstream(input, init),
+    );
+    const first = await query({ predicates: quarter('4'), years: [2024, 2025] });
+    expect(attempts).toBe(1);
+    expect(first.out.rows[0].geography_name).toBe('22071');
+    expect(first.notice).toContain('names of these geographies could not be read');
+    expect(first.text).toContain('names of these geographies could not be read');
+    const second = await compare({
+      geography_level: 'county',
+      within: '22',
+      variables: ['EmpEnd'],
+      predicates: quarter('4'),
+    });
+    expect(second.out.rows[0].geography_name).toBe('Orleans Parish, Louisiana');
+    expect(second.text).toContain('Orleans Parish, Louisiana');
+    expect((await query({ predicates: quarter('4') })).out.rows[0].geography_name).toBe(
+      'Orleans Parish, Louisiana',
+    );
+    expect(attempts).toBe(2);
+  });
+
+  it('preserves no_data when a history has no usable record', async () => {
+    stubWorkforceUpstream(NOTHING);
+    const result = await query({
+      geography_level: 'state',
+      geography_fips: '26',
+      parent_fips: undefined,
+      predicates: {},
+    });
+    expect(errorOf(result).reason).toBe('no_data');
+    expect(errorOf(result).hint).toContain('quarters for Michigan (26) could not be read');
+    expect(result.text).toContain('quarters for Michigan (26) could not be read');
+  });
+
+  const predicates = {
+    industry: '999999',
+    ownercode: 'A05',
+    sex: '0',
+    agegrp: 'A00',
+    firmage: '0',
+    firmsize: '0',
+    quarter: '4',
+  };
+
+  it.each([200, 500])(
+    'bounds stalled HTTP %i bodies across labels and explanations',
+    async (status) => {
+      vi.useFakeTimers();
+      stubWorkforceUpstream((url) =>
+        url.searchParams.getAll('industry').includes('722')
+          ? captured.orleansFoodPrivate2025Q4
+          : NOTHING(),
+      );
+      const upstream = fetch;
+      const pending: AbortSignal[] = [];
+      vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+        if (new URL(input).hostname !== 'lehd.ces.census.gov') return upstream(input, init);
+        const signal = init.signal;
+        if (!signal) throw new Error('Missing signal');
+        pending.push(signal);
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              signal.addEventListener('abort', () => controller.error(signal.reason), {
+                once: true,
+              });
+            },
+          }),
+          { status },
+        );
+      });
+      const calls = Promise.all([
+        query({ predicates: { ...predicates, industry: ['722', '999999'] } }),
+        query({ predicates }),
+        compare({ geography_level: 'county', within: '22', variables: ['EmpEnd'], predicates }),
+      ]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pending.length).toBeGreaterThan(0);
+      expect(pending.every((signal) => signal.aborted)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      const [matched, ...empty] = await calls;
+      expect(matched.out.rows[0].variables.EmpEnd.estimate).toBe(26242);
+      expect(matched.out.rows[0].record.industry).toEqual({ code: '722', label: '722' });
+      expect(matched.notice).toContain('could not be read');
+      expect(matched.text).toContain('26,242');
+      expect(matched.text).toContain('could not be read');
+      for (const result of empty) {
+        expect(errorOf(result).reason).toBe('no_data');
+        expect(errorOf(result).hint).toContain(
+          'Five- and six-digit industries are published for states only',
+        );
+        expect(result.text).toContain(
+          'Five- and six-digit industries are published for states only',
+        );
+        expect(errorOf(result).hint).not.toContain('Use "9999"');
+        expect(result.text).not.toContain('Use "9999"');
+      }
+    },
+  );
+});
+
 describe('census_query_data', () => {
+  it('checks for repeated GEOIDs before slicing the first quarter onto its own page', async () => {
+    stubWorkforceUpstream(() => captured.orleansFoodPrivate2025);
+    const { out, notice, text } = await query({ limit: 1 });
+    expect(out.totalCount).toBe(4);
+    expect(notice).toContain('offset: 1');
+    expect(notice).not.toContain('use census_compare_geographies');
+    expect(text).not.toContain('use census_compare_geographies');
+  });
+
+  it.each(['firmage', 'firmsize'])(
+    'advises private ownership only where %s needs it',
+    async (dimension) => {
+      const args = {
+        geography_level: 'state',
+        geography_fips: '22',
+        parent_fips: undefined,
+        variables: ['EmpEnd', 'ownercode', dimension],
+      };
+      const header = ['EmpEnd', 'sEmpEnd', 'time', 'ownercode', dimension, 'state'];
+      const total = ['12', '1', '2024-Q4', 'A00', '0', '22'];
+      const privateRow = ['5', '1', '2024-Q4', 'A05', '1', '22'];
+      stubWorkforceUpstream(() => [header, total, privateRow]);
+      for (const predicates of [
+        { quarter: '4' },
+        { quarter: '4', ownercode: '*' },
+        { quarter: '4', ownercode: ['A00', 'A05'] },
+      ]) {
+        const { out, notice, text } = await query({ ...args, year: 2024, predicates });
+        expect(out.rows[1].record.ownercode.code).toBe('A05');
+        expect(notice).not.toContain('add ownercode');
+        expect(text).not.toContain('add ownercode');
+      }
+      stubWorkforceUpstream(() => [header, total]);
+      for (const ownercode of ['A00', ['A00', 'A01']]) {
+        const { notice, text } = await query({
+          ...args,
+          year: 2024,
+          predicates: { quarter: '4', ownercode },
+        });
+        expect(notice).toContain('add ownercode "A05"');
+        expect(text).toContain('add ownercode "A05"');
+      }
+    },
+  );
+
+  it('still offers ranking on a page of single-quarter states', async () => {
+    stubWorkforceUpstream(() => captured.statesWithoutMichigan2025Q4);
+    const { notice, text } = await query({
+      geography_level: 'state',
+      geography_fips: '*',
+      parent_fips: undefined,
+      predicates: quarter('4'),
+      limit: 1,
+    });
+    expect(notice).toContain('use census_compare_geographies to rank');
+    expect(text).toContain('use census_compare_geographies to rank');
+  });
+
   it('returns the published figures on both surfaces, with the quarter in the record', async () => {
     stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
     const { out, text } = await query({
@@ -489,6 +676,20 @@ describe('census_list_predicate_values', () => {
       message: 'The LEHD label file label_sex.csv could not be read.',
     });
   });
+});
+
+it('suggests only selectable filters on a miss without hiding explicit single-code lists', async () => {
+  stubWorkforceUpstream(NOTHING);
+  const { notice, text } = await read(censusSearchVariables, { dataset, query: 'hispanic' });
+  for (const surface of [notice, text]) {
+    for (const code of ['agegrp', 'firmage', 'firmsize', 'industry', 'ownercode', 'sex'])
+      expect(surface).toContain(code);
+    for (const code of ['race', 'ethnicity', 'education', 'periodicity', 'seasonadj'])
+      expect(surface).not.toContain(code);
+  }
+  const explicit = await list({ predicate: 'seasonadj' });
+  expect(explicit.out.values).toEqual([{ code: 'U', label: 'Not seasonally adjusted' }]);
+  expect(explicit.text).toContain('Not seasonally adjusted');
 });
 
 it('finds a measure ahead of the status flag that describes it', async () => {

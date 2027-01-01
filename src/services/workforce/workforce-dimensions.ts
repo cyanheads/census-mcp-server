@@ -38,16 +38,13 @@ export function isWorkforceDimension(code: string): boolean {
   return DIMENSIONS.has(code);
 }
 
-/** Whether a dimension has a category to choose. Race, for one, is published here as all races. */
-export function offersCategories(code: string): boolean {
-  const dimension = DIMENSIONS.get(code);
-  return dimension !== undefined && !dimension.totalOnly;
-}
-
-/** The dimensions with a category to choose, in the order a row lists them. */
-export const CATEGORY_DIMENSIONS: readonly string[] = [...DIMENSIONS.keys()].filter(
-  offersCategories,
+/** Defaults to report, including the seasonal adjustment even though only U is published. */
+export const DEFAULT_DIMENSIONS: readonly string[] = [...DIMENSIONS.keys()].filter(
+  (code) => !DIMENSIONS.get(code)?.totalOnly,
 );
+
+/** The subset with more than one published value, for search and predicate guidance. */
+export const CATEGORY_DIMENSIONS = DEFAULT_DIMENSIONS.filter((code) => code !== 'seasonadj');
 
 /** The code the Census API applies to a dimension the query leaves unset. */
 export function totalCodeOf(code: string): string | undefined {

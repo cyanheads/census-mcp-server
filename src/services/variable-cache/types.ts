@@ -6,10 +6,9 @@
 /** A single variable entry from Census variables.json. */
 export interface CensusVariable {
   /**
-   * Annotation column published beside this ACS estimate (e.g. "B25077_001EA"), as its
+   * Annotation column published beside this ACS or decennial estimate (e.g. "B25077_001EA"), as its
    * variables.json `attributes` lists it. Beside a median, quartile, or quintile upper limit it
-   * writes the open-ended interval the estimate stands for ("2,000,000+", "1939-"). ACS estimates
-   * only.
+   * writes the open-ended interval the estimate stands for ("2,000,000+", "1939-").
    */
   annotationAttribute?: string;
   /**

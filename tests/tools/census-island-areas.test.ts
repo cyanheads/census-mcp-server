@@ -70,6 +70,7 @@ const LEVELS = [
 const ESTATE = level('estate', '06V', ['state', 'county']);
 const TRACT_LEVELS = [
   level('tract', '140', ['state', 'county'], ['county']),
+  level('block group', '150', ['state', 'county', 'tract'], ['county', 'tract']),
   level('block', '100', ['state', 'county', 'tract'], ['county', 'tract']),
 ];
 
@@ -79,7 +80,41 @@ const count = (label: string, concept: string, group: string) => ({
   group,
   predicateType: 'int',
 });
+const countCodes = Array.from({ length: 48 }, (_, i) => `DP1_${String(i + 1).padStart(4, '0')}C`);
 const PROFILE = {
+  ...Object.fromEntries(
+    countCodes.map((code) => [
+      code,
+      {
+        ...count('Number!!SEX AND AGE', 'GENERAL DEMOGRAPHIC CHARACTERISTICS', 'DP1'),
+        attributes: `${code}A`,
+      },
+    ]),
+  ),
+  DP4_0104C: {
+    ...count(
+      'Number!!VALUE!!Owner-occupied housing units!!Median (dollars)',
+      'SELECTED HOUSING CHARACTERISTICS',
+      'DP4',
+    ),
+    attributes: 'DP4_0104CA',
+  },
+  DP4_0104P: {
+    ...count(
+      'Percent!!VALUE!!Owner-occupied housing units!!Median (dollars)',
+      'SELECTED HOUSING CHARACTERISTICS',
+      'DP4',
+    ),
+    attributes: 'DP4_0104PA',
+  },
+  DP3_0134C: {
+    ...count(
+      'Number!!INCOME IN 2019!!Nonfamily households!!Median nonfamily income (dollars)',
+      'SELECTED ECONOMIC CHARACTERISTICS',
+      'DP3',
+    ),
+    attributes: 'DP3_0134CA',
+  },
   DP1_0001C: count(
     'Number!!SEX AND AGE!!Total population',
     'GENERAL DEMOGRAPHIC CHARACTERISTICS',
@@ -87,6 +122,21 @@ const PROFILE = {
   ),
 };
 const TABLES = {
+  HBG50_001N: {
+    ...count(
+      ' !!Upper contract rent quartile (dollars)',
+      'UPPER CONTRACT RENT QUARTILE (DOLLARS)',
+      'HBG50',
+    ),
+    attributes: 'HBG50_001NA',
+  },
+  HBG23_003N: {
+    label: ' !!Median year householder moved into unit --!!Renter occupied',
+    concept: 'MEDIAN YEAR HOUSEHOLDER MOVED INTO UNIT BY TENURE',
+    group: 'HBG23',
+    predicateType: 'string',
+    attributes: 'HBG23_003NA',
+  },
   P1_001N: count(' !!Total', 'TOTAL POPULATION', 'P1'),
   P12_001N: count(' !!Total:', 'HOUSEHOLD TYPE', 'P12'),
   H1_001N: count(' !!Total', 'HOUSING UNITS', 'H1'),
@@ -134,6 +184,79 @@ beforeEach(() => {
     data.push(url);
     const get = (url.searchParams.get('get') ?? '').split(',');
     const [asked = '', codes = ''] = (url.searchParams.get('for') ?? '').split(':');
+    if (asked === 'place' && dataset === 'dec/dpmp') {
+      const columns = get.flatMap((code) =>
+        code === 'group(DP4)' ? ['DP4_0104C', 'DP4_0104CA', 'DP4_0104P', 'DP4_0104PA'] : [code],
+      );
+      const places: Record<string, string>[] = [
+        { place: '00300', NAME: `Achugao village, ${MP}`, DP4_0104C: '241667', DP3_0134C: '26250' },
+        {
+          place: '00400',
+          NAME: `Afatung village, ${MP}`,
+          DP4_0104C: '-666666666',
+          DP4_0104CA: '-',
+          DP3_0134C: '-666666666',
+          DP3_0134CA: '-',
+        },
+        {
+          place: '22430',
+          NAME: `Marpi village, ${MP}`,
+          DP4_0104C: '1000001',
+          DP4_0104CA: '1000000+',
+          DP3_0134C: '2499',
+          DP3_0134CA: '2500-',
+        },
+      ];
+      const header = [...columns, 'state', 'place'];
+      return Response.json([
+        header,
+        ...places
+          .filter((row) => codes === '*' || row.place === codes)
+          .map((row) => {
+            const cells: Record<string, string> = {
+              ...row,
+              state: '69',
+              DP4_0104P: '-888888888',
+              DP4_0104PA: '(X)',
+            };
+            return header.map((column) => cells[column] ?? null);
+          }),
+      ]);
+    }
+    if (asked === 'block group' && dataset === 'dec/dhcgu') {
+      const columns = [...get, 'state', 'county', 'tract', 'block group'];
+      const rows: Record<string, string>[] = [
+        {
+          NAME: 'Block Group 1, Census Tract 9507.01, Guam, Guam',
+          tract: '950701',
+          HBG50_001N: '2001',
+          HBG50_001NA: '2000+',
+          HBG23_003N: '2020',
+          HBG23_003NA: '2019+',
+        },
+        {
+          NAME: 'Block Group 1, Census Tract 9516, Guam, Guam',
+          tract: '951600',
+          HBG50_001N: '-999999999',
+          HBG50_001NA: 'N',
+          HBG23_003N: '-999999999',
+          HBG23_003NA: 'N',
+        },
+        { NAME: 'Block Group 1, Census Tract 9535, Guam, Guam', tract: '953500' },
+      ];
+      return Response.json([
+        columns,
+        ...rows.map((row) => {
+          const cells: Record<string, string> = {
+            ...row,
+            state: '66',
+            county: '010',
+            'block group': '1',
+          };
+          return columns.map((column) => cells[column] ?? null);
+        }),
+      ]);
+    }
     if (asked === 'block')
       return Response.json([
         [...get, 'state', 'county', 'tract', 'block'],
@@ -187,6 +310,137 @@ const query = (dataset: string, input: Record<string, unknown>) =>
     variables: [dataset.startsWith('dec/dp') ? 'DP1_0001C' : 'P1_001N'],
     ...input,
   });
+
+describe('Island Areas annotations (#222)', () => {
+  const place = { geography_level: 'place', parent_fips: '69', geography_fips: '22430' };
+  it('keeps an explicitly requested annotation verbatim and an exact median numeric', async () => {
+    const result = await query('dec/dpmp', {
+      ...place,
+      geography_fips: '*',
+      variables: ['DP4_0104C', 'DP4_0104CA'],
+    });
+    const [exact, , top] = structured(result).rows;
+    expect(exact?.variables.DP4_0104C).toEqual({ estimate: 241667, suppressed: false });
+    expect(top?.variables.DP4_0104CA).toEqual({
+      estimate: null,
+      suppressed: false,
+      value: '1000000+',
+    });
+    expect(textOf(result)).toContain('**DP4_0104CA:** 1000000+');
+  });
+
+  it('checks both ends and reads an annotation only once even when named explicitly', async () => {
+    const result = await query('dec/dpmp', {
+      ...place,
+      variables: ['dp4_0104c, DP4_0104CA', 'DP3_0134C'],
+    });
+    expect(structured(result).rows[0]?.variables).toEqual({
+      DP4_0104C: { estimate: 1000001, suppressed: false, open_ended: true },
+      DP4_0104CA: { estimate: null, suppressed: false, value: '1000000+' },
+      DP3_0134C: { estimate: 2499, suppressed: false, open_ended: true },
+    });
+    expect(data[0]?.searchParams.get('get')).toBe('NAME,DP4_0104C,DP4_0104CA,DP3_0134C,DP3_0134CA');
+    expect(textOf(result)).toContain('1,000,001 (open-ended');
+    expect(textOf(result)).toContain('2,499 (open-ended');
+  });
+
+  it('names an unchecked profile interval without suggesting the file publishes a margin', async () => {
+    for (const [tool, scope] of [
+      [censusQueryData, place],
+      [censusCompareGeographies, { geography_level: 'place', within: 'MP', sort_by: 'DP4_0104C' }],
+    ] as const) {
+      const input = { ...scope, dataset: 'dec/dpmp', variables: [...countCodes, 'DP4_0104C'] };
+      const full = await runToolContract(tool, input);
+      expect(structured(full).notice).toContain(
+        'Open-ended intervals were not checked for DP4_0104C',
+      );
+      expect(textOf(full)).toContain('DP4_0104C');
+      expect(textOf(full)).not.toContain('margin of error');
+      const spare = await runToolContract(tool, { ...input, variables: input.variables.slice(1) });
+      expect(structured(spare).rows[0]?.variables.DP4_0104C).toMatchObject({ open_ended: true });
+      expect(structured(spare).notice ?? '').not.toContain('not checked');
+    }
+  });
+
+  it('uses a profile group’s own annotation and explains an inapplicable percent', async () => {
+    const result = await runToolContract(censusQueryData, {
+      ...place,
+      dataset: 'dec/dpmp',
+      group: 'DP4',
+    });
+    expect(data[0]?.searchParams.get('get')).toBe('NAME,group(DP4)');
+    expect(structured(result).rows[0]?.variables).toEqual({
+      DP4_0104C: { estimate: 1000001, suppressed: false, open_ended: true },
+      DP4_0104P: { estimate: null, suppressed: true, suppression_reason: 'Not applicable' },
+    });
+    expect(textOf(result)).toContain('Suppressed (Not applicable)');
+  });
+
+  it('keeps the numeric rank, excludes open-ended shares and distinguishes a standalone dash', async () => {
+    const input = {
+      dataset: 'dec/dpmp',
+      geography_level: 'place',
+      within: 'MP',
+      variables: ['DP4_0104C'],
+    };
+    const ranked = await runToolContract(censusCompareGeographies, input);
+    expect(structured(ranked).rows).toMatchObject([
+      {
+        rank: 1,
+        geography_geoid: '6922430',
+        variables: { DP4_0104C: { estimate: 1000001, open_ended: true } },
+      },
+      { rank: 2, geography_geoid: '6900300', variables: { DP4_0104C: { estimate: 241667 } } },
+      {
+        geography_geoid: '6900400',
+        variables: {
+          DP4_0104C: {
+            estimate: null,
+            suppressed: true,
+            suppression_reason: expect.stringContaining('too few observations'),
+          },
+        },
+      },
+    ]);
+    expect(textOf(ranked)).toContain('1,000,001 (open-ended');
+    expect(textOf(ranked)).toContain('too few observations');
+    const shares = await runToolContract(censusCompareGeographies, {
+      ...input,
+      denominator: 'DP3_0134C',
+    });
+    expect(structured(shares).rows.find((r) => r.geography_geoid === '6922430')).toMatchObject({
+      share: { percent: null, reason: expect.stringContaining('open-ended') },
+    });
+    expect(textOf(shares)).toContain('falls in an open-ended interval');
+  });
+
+  it('marks detailed quartiles and text years, leaving blanks distinct from withheld values', async () => {
+    const result = await query('dec/dhcgu', {
+      geography_level: 'block group',
+      parent_fips: 'GU',
+      county_fips: '010',
+      geography_fips: '*',
+      variables: ['HBG50_001N', 'HBG23_003N'],
+    });
+    const [open, withheld, blank] = structured(result).rows;
+    expect(open?.variables).toEqual({
+      HBG50_001N: { estimate: 2001, suppressed: false, open_ended: true },
+      HBG23_003N: { estimate: null, suppressed: false, value: '2020', open_ended: true },
+    });
+    expect(textOf(result)).toContain('2020 (open-ended');
+    expect(textOf(result)).toContain('2,001 (open-ended');
+    for (const code of ['HBG50_001N', 'HBG23_003N']) {
+      expect(withheld?.variables[code]).toEqual({
+        estimate: null,
+        suppressed: true,
+        suppression_reason: expect.stringContaining('reliability'),
+      });
+      expect(blank?.variables[code]).toEqual({ estimate: null, suppressed: false });
+    }
+    expect(textOf(result)).toContain('reliability');
+    expect(textOf(result)).not.toContain('-999999999');
+  });
+});
 
 describe('the 2020 Island Areas files (#210)', () => {
   it.each([

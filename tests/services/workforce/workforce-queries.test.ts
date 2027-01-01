@@ -316,6 +316,159 @@ describe('rows', () => {
 });
 
 describe('lookups that fail', () => {
+  it('propagates caller cancellation during an optional explanation after the row arrived', async () => {
+    const caller = new AbortController();
+    ctx = censusCallContext(createMockContext({ signal: caller.signal }));
+    const requests = stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+    const upstream = fetch;
+    const reason = new Error('client is gone');
+    vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+      if (!String(input).endsWith('/label_ownercode.csv')) return upstream(input, init);
+      return new Promise<Response>((_, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        caller.abort(reason);
+      });
+    });
+    await expect(
+      run({
+        predicates: { ...orleans.predicates, industry: ['722', '999999'] },
+        wildcardColumns: [{ code: 'industry' }],
+      }),
+    ).rejects.toBe(reason);
+    expect(dataRequests(requests)).toHaveLength(1);
+  });
+
+  it('gives late optional work less than the remaining call budget', async () => {
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(47_000);
+    stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+    const upstream = fetch;
+    vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+      if (!new URL(input).pathname.endsWith('/geoinfo')) return upstream(input, init);
+      return new Promise<Response>((_, reject) =>
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true }),
+      );
+    });
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(vi.getTimerCount()).toBe(0);
+    expect((await pending).rows[0]?.geographyName).toBe('22071');
+  });
+
+  it('does not keep late name responses even if the transport ignores the abort', async () => {
+    vi.useFakeTimers();
+    const requests = stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+    const upstream = fetch;
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const response = await upstream(input, init);
+      if (new URL(input).pathname.endsWith('/geoinfo')) vi.advanceTimersByTime(10_001);
+      return response;
+    });
+    expect((await run()).rows[0]?.geographyName).toBe('22071');
+    vi.stubGlobal('fetch', upstream);
+    ctx = censusCallContext(createMockContext());
+    expect((await run()).rows[0]?.geographyName).toBe('Orleans Parish, Louisiana');
+    expect(requests.filter((url) => url.pathname.endsWith('/geoinfo'))).toHaveLength(2);
+  });
+
+  it('shares one optional budget over years without shortening the primary request', async () => {
+    vi.useFakeTimers();
+    stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+    const upstream = fetch;
+    let reads = 0;
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const path = new URL(input).pathname;
+      if (path.endsWith('/geoinfo')) {
+        reads++;
+        return new Promise<Response>((_, reject) =>
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true }),
+        );
+      }
+      if (path.endsWith('/sa')) await new Promise((resolve) => setTimeout(resolve, 11_000));
+      return upstream(input, init);
+    });
+    const pending = Promise.all([run(), run({ year: 2024 })]);
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(reads).toBe(1);
+    for (const { rows } of await pending) {
+      expect(rows[0]?.geographyName).toBe('22071');
+      expect(rows[0]?.variables.EmpEnd?.estimate).toBe(26242);
+      expect(rows[0]?.record?.quarter?.label).toContain('4th Quarter');
+    }
+  });
+
+  it('keeps total expiry fatal during optional publication checks', async () => {
+    vi.useFakeTimers();
+    stubWorkforceUpstream(NOTHING);
+    vi.advanceTimersByTime(50_001);
+    await expect(explain({ predicates: {} })).rejects.toMatchObject({
+      data: { reason: 'upstream_error', callDeadlineExceeded: true },
+    });
+  });
+
+  it.each(['cancel', 'expire'])(
+    'never returns a late successful primary response after %s',
+    async (mode) => {
+      vi.useFakeTimers();
+      const caller = new AbortController();
+      ctx = censusCallContext(createMockContext({ signal: caller.signal }));
+      stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+      await run();
+      const upstream = fetch;
+      const reason = new Error('request withdrawn');
+      vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+        const response = await upstream(input, init);
+        if (mode === 'cancel') caller.abort(reason);
+        else vi.advanceTimersByTime(50_001);
+        return response;
+      });
+      ctx = censusCallContext(createMockContext({ signal: caller.signal }));
+      if (mode === 'cancel') await expect(run()).rejects.toBe(reason);
+      else
+        await expect(run()).rejects.toMatchObject({
+          data: { reason: 'upstream_error', callDeadlineExceeded: true },
+        });
+    },
+  );
+
+  it('uses the usable names in a partial directory and retains its missing-entry notice', async () => {
+    stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4);
+    const upstream = fetch;
+    let reads = 0;
+    vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+      if (!new URL(input).pathname.endsWith('/geoinfo')) return upstream(input, init);
+      reads++;
+      return Response.json([
+        ['NAME', 'state', 'county'],
+        ['Jefferson Parish, Louisiana', '22', '051'],
+        [null, '22', '071'],
+      ]);
+    });
+    for (const year of [2024, 2025]) {
+      ctx = censusCallContext(createMockContext());
+      const result = await run({ year });
+      expect(result.rows[0]?.geographyName).toBe('22071');
+      expect(result.notices?.[0]).toContain('No name is published for 22071');
+    }
+    expect(reads).toBe(1);
+  });
+
+  it('keeps a missing member of a populated history distinct from a failed lookup', async () => {
+    const requests = stubWorkforceUpstream(() => captured.michiganPeriod);
+    const states = {
+      geographyLevel: 'state',
+      geographyFips: '22,26',
+      parentFips: undefined,
+      predicates: {},
+    };
+    const hint = await explain(states);
+    expect(hint).toContain('No published quarter was found for Louisiana (22).');
+    expect(hint).toContain('Michigan (26) is published from 2000-Q3 through 2021-Q3.');
+    ctx = censusCallContext(createMockContext());
+    expect(await explain(states)).toBe(hint);
+    expect(dataRequests(requests)).toHaveLength(1);
+  });
+
   it('leaves the GEOID as the name and codes as labels, and says so', async () => {
     stubWorkforceUpstream(() => captured.orleansFoodPrivate2025Q4, ['geoinfo', 'quarter', 'sex']);
     const { rows, notices } = await run();
@@ -514,11 +667,38 @@ describe('explainEmpty', () => {
     ).toBe('');
   });
 
-  it('offers no range for a state with no published quarter', async () => {
-    stubWorkforceUpstream(NOTHING);
-    expect(await explain({ predicates: {} })).toBe(
-      'No published quarter was found for Louisiana (22).',
+  it.each([
+    ['204', NOTHING],
+    ['header only', () => Response.json([captured.michiganPeriod[0]])],
+    [
+      'no usable quarter',
+      () => Response.json([captured.michiganPeriod[0], [null, '-1', '2021-Q4', '26']]),
+    ],
+    [
+      'another state',
+      () => Response.json([captured.michiganPeriod[0], ['100', '1', '2021-Q4', '22']]),
+    ],
+    [
+      'another period',
+      () => Response.json([captured.michiganPeriod[0], ['100', '1', '1980-Q4', '26']]),
+    ],
+  ] as const)('retries a history with %s on the next call', async (_, empty) => {
+    let attempts = 0;
+    stubWorkforceUpstream(() => (++attempts === 1 ? empty() : captured.michiganPeriod));
+    const state = {
+      geographyLevel: 'state',
+      geographyFips: '26',
+      parentFips: undefined,
+      predicates: {},
+    };
+    for (const hint of await Promise.all([explain(state), explain({ ...state, year: 2024 })]))
+      expect(hint).toContain('quarters for Michigan (26) could not be read');
+    expect(attempts).toBe(1);
+    ctx = censusCallContext(createMockContext());
+    expect(await explain(state)).toContain(
+      'Michigan (26) is published from 2000-Q3 through 2021-Q3.',
     );
+    expect(attempts).toBe(2);
   });
 
   it('says the period is unknown when it cannot be read', async () => {

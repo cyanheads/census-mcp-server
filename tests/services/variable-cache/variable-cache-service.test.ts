@@ -3039,9 +3039,21 @@ describe('VariableCacheService.lookupVariables', () => {
       undefined,
     ],
     [
-      'a decennial count, whose annotation is no ACS one',
+      'a 2020 decennial median',
       ['dec/dhc', 2020],
       entry(' !!Median age --!!Total', 'P13_001N', 'P13_001NA'),
+      'P13_001NA',
+    ],
+    [
+      'a summary-file median',
+      ['dec/sf1', 2000],
+      entry('Median age!!Female', 'P013E003', 'P013E003A'),
+      'P013E003A',
+    ],
+    [
+      'a decennial profile percent on a median row',
+      ['dec/dp', 2020],
+      entry('Percent!!MEDIAN AGE BY SEX!!Male', 'DP1_0074P', 'DP1_0074PA'),
       undefined,
     ],
   ] as const)(

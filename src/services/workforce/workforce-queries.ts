@@ -8,6 +8,7 @@
 import type { CensusApiService } from '@/services/census-api/census-api-service.js';
 import {
   type CensusRequestContext as Context,
+  censusRemainingMs,
   isCensusCallDeadline,
 } from '@/services/census-api/census-request.js';
 import type { CensusDataRow, CensusPredicateValue } from '@/services/census-api/types.js';
@@ -18,10 +19,10 @@ import {
   describeNaicsSectorRange,
   latestYearOf,
 } from '@/services/variable-cache/variable-cache-service.js';
-import { fetchLehdLabels, LABEL_DEADLINE_MS } from './lehd-labels.js';
+import { fetchLehdLabels } from './lehd-labels.js';
 import { LookupCache } from './lookup-cache.js';
 import {
-  CATEGORY_DIMENSIONS,
+  DEFAULT_DIMENSIONS,
   isWorkforceDimension,
   namedCodes,
   publishesCategory,
@@ -110,7 +111,9 @@ function firmRule(query: WorkforceQuery): Unpublished | undefined {
   );
   if (asked.length === 0) return;
   const { ownercode } = predicates;
-  if (ownercode !== '*' && !namedCodes(ownercode).includes('A05'))
+  const enumerated =
+    ownercode === '*' || (ownercode === undefined && query.variables.includes('ownercode'));
+  if (!enumerated && !namedCodes(ownercode).includes('A05'))
     return {
       empties: asked.some(withoutTotal),
       text: `${AND.format(asked)} ${asked.length === 1 ? 'is' : 'are'} published only for private employers, so add ownercode "A05" to predicates.`,
@@ -150,7 +153,7 @@ export class WorkforceQueries {
     const codes = await this.targets(query, ctx);
     if (codes.length === 0) return { rows: [], notices: [], missingStates: [] };
 
-    const defaulted = CATEGORY_DIMENSIONS.filter(
+    const defaulted = DEFAULT_DIMENSIONS.filter(
       (code) => predicates[code] === undefined && !brokenDown(query, code),
     );
     const labelled = [
@@ -160,14 +163,15 @@ export class WorkforceQueries {
     ];
     const [rows, names, tables] = await Promise.all([
       this.api.queryData({ ...query, geographyFips: codes.join(',') }, ctx),
-      this.optional(this.names(query, ctx), ctx),
+      this.optional(this.names(query, ctx), ctx, query),
       Promise.all(
         labelled.map(
-          async (code) =>
-            [code, await this.optional(this.dimension(code, query, ctx), ctx)] as const,
+          async (code) => [code, await this.optionalDimension(code, query, ctx)] as const,
         ),
       ),
     ]);
+    ctx.signal.throwIfAborted();
+    censusRemainingMs(ctx, query);
     if (rows.length === 0) return { rows, notices: [], missingStates: [] };
 
     const labels = new Map(tables);
@@ -281,7 +285,7 @@ export class WorkforceQueries {
     if (unlisted) reasons.push(unlisted.text);
     if (unlisted?.empties) return reasons.join(' ');
 
-    const periods = await this.optional(this.publishedPeriods(states, query, ctx), ctx);
+    const periods = await this.optional(this.publishedPeriods(states, query, ctx), ctx, query);
     const advice =
       'A valid category can also be unpublished for this geography or beside the other predicates, so try fewer predicates.';
     if (!periods)
@@ -334,7 +338,7 @@ export class WorkforceQueries {
           'States start and stop publishing at different quarters, so a state can lack some of these years.',
       };
     if (!TIME_COLUMNS.has(code) && !isWorkforceDimension(code)) return;
-    const labels = await this.dimension(code, scope, ctx);
+    const labels = await this.dimension(code, scope, ctx, 'required');
     const values = [...labels]
       .filter(([value]) => TIME_COLUMNS.has(code) || publishesCategory(code, value))
       .map(([value, label]) => ({ code: value, label }))
@@ -357,7 +361,7 @@ export class WorkforceQueries {
     if (!STATES.has(parentFips)) return [];
     if (!every) return codes;
     if (level === 'county') return ['*'];
-    return this.areaCodes(await this.areas(parentFips, query, ctx), level);
+    return this.areaCodes(await this.areas(parentFips, query, ctx, 'required'), level);
   }
 
   /** The level codes in a state's area file, told apart by the width of the full code. */
@@ -378,7 +382,7 @@ export class WorkforceQueries {
     const { parentFips = '' } = query;
     const width = AREA_WIDTHS.get(level);
     if (width === undefined || codes.includes('*')) return;
-    const areas = await this.optional(this.areas(parentFips, query, ctx), ctx);
+    const areas = await this.optional(this.areas(parentFips, query, ctx, 'optional'), ctx, query);
     if (!areas) return;
     const listed = new Set(this.areaCodes(areas, level));
     const unlisted = codes.filter((code) => !listed.has(code));
@@ -401,7 +405,7 @@ export class WorkforceQueries {
     for (const [dimension, value] of Object.entries(predicates)) {
       if (!isWorkforceDimension(dimension)) continue;
       const codes = namedCodes(value);
-      const known = await this.optional(this.dimension(dimension, query, ctx), ctx);
+      const known = await this.optionalDimension(dimension, query, ctx);
       const reasons: string[] = [];
       const unknown = codes.filter((code) => known !== undefined && !known.has(code));
       const ranges = unknown.map((code) =>
@@ -427,10 +431,16 @@ export class WorkforceQueries {
       const detailed = rest.filter(
         (code) => statesOnly && /^\d{5,6}$/.test(code) && !withheld.includes(code),
       );
-      if (detailed.length > 0)
+      if (detailed.length > 0) {
+        const parents = new Set(detailed.map((code) => code.slice(0, 4)));
+        const alternative =
+          known && [...parents].every((code) => known.has(code))
+            ? OR.format([...parents].map(quote))
+            : 'a published industry with at most four digits';
         reasons.push(
-          `Five- and six-digit industries are published for states only. Use ${OR.format(new Set(detailed.map((code) => quote(code.slice(0, 4)))))}, or query the state.`,
+          `Five- and six-digit industries are published for states only. Use ${alternative}, or query the state.`,
         );
+      }
       if (reasons.length > 0)
         found.push({
           empties: unknown.length + withheld.length + detailed.length === codes.length,
@@ -448,9 +458,10 @@ export class WorkforceQueries {
     ctx: Context,
   ): Promise<ReadonlyMap<string, readonly [string, string]>> {
     const { dataset } = scope;
-    const [first] = DATASET_AVAILABLE_YEARS[dataset] ?? [];
+    const years = DATASET_AVAILABLE_YEARS[dataset] ?? [];
+    const [first] = years;
     const last = latestYearOf(dataset);
-    return this.periods.read(states.join(','), ctx, async () => {
+    return this.periods.read(states.join(','), ctx, 'optional', async (deadlineMs) => {
       const rows = await this.api.queryData(
         {
           dataset,
@@ -459,17 +470,27 @@ export class WorkforceQueries {
           geographyLevel: 'state',
           geographyFips: states.join(','),
           variables: ['EmpEnd'],
-          deadlineMs: LABEL_DEADLINE_MS,
+          deadlineMs,
+          siblingLookup: false,
         },
         ctx,
       );
       const periods = new Map<string, readonly [string, string]>();
+      const requested = new Set(states);
       for (const { geographyFips, record, variables } of rows) {
-        if (variables.EmpEnd?.estimate == null || !record?.year || !record.quarter) continue;
+        if (
+          !requested.has(geographyFips) ||
+          variables.EmpEnd?.estimate == null ||
+          !record?.year ||
+          !record.quarter ||
+          !years.includes(Number(record.year.code))
+        )
+          continue;
         const quarter = `${record.year.code}-Q${record.quarter.code}`;
         const [from, to] = periods.get(geographyFips) ?? [quarter, quarter];
         periods.set(geographyFips, [quarter < from ? quarter : from, quarter > to ? quarter : to]);
       }
+      if (!periods.size) throw new Error('No usable state publication history');
       return periods;
     });
   }
@@ -480,12 +501,12 @@ export class WorkforceQueries {
     const { parentFips = '' } = query;
     if (level === 'state') return STATES;
     if (level !== 'county') {
-      const areas = await this.areas(parentFips, query, ctx);
+      const areas = await this.areas(parentFips, query, ctx, 'optional');
       return level === WORKFORCE_AREA
         ? new Map([...areas].map(([geoid, name]) => [geoid, nameWithState(name, geoid)]))
         : areas;
     }
-    return this.labels.read(`county|${parentFips}`, ctx, async () => {
+    return this.labels.read(`county|${parentFips}`, ctx, 'optional', async (deadlineMs) => {
       const counties = await this.api.queryData(
         {
           dataset: 'geoinfo',
@@ -494,11 +515,22 @@ export class WorkforceQueries {
           geographyFips: '*',
           parentFips,
           variables: [],
-          deadlineMs: LABEL_DEADLINE_MS,
+          deadlineMs,
+          siblingLookup: false,
         },
         ctx,
       );
-      return new Map(counties.map((row) => [row.geographyGeoid, row.geographyName]));
+      const names = new Map<string, string>();
+      for (const { geographyGeoid, geographyName } of counties) {
+        if (
+          geographyGeoid.startsWith(parentFips) &&
+          /^\d{5}$/.test(geographyGeoid) &&
+          geographyName.trim()
+        )
+          names.set(geographyGeoid, geographyName);
+      }
+      if (!names.size) throw new Error('No usable county directory');
+      return names;
     });
   }
 
@@ -506,9 +538,10 @@ export class WorkforceQueries {
     state: string,
     scope: { dataset: string; year: number },
     ctx: Context,
+    kind: 'required' | 'optional',
   ): Promise<Labels> {
-    return this.labels.read(`areas|${state}`, ctx, () =>
-      fetchLehdLabels({ stateAbbr: STATE_FIPS_TO_ABBR[state] ?? state }, scope, ctx),
+    return this.labels.read(`areas|${state}`, ctx, kind, (deadlineMs) =>
+      fetchLehdLabels({ stateAbbr: STATE_FIPS_TO_ABBR[state] ?? state }, scope, ctx, deadlineMs),
     );
   }
 
@@ -516,18 +549,29 @@ export class WorkforceQueries {
     code: string,
     scope: { dataset: string; year: number },
     ctx: Context,
+    kind: 'required' | 'optional',
   ): Promise<Labels> {
-    return this.labels.read(`dimension|${code}`, ctx, () =>
-      fetchLehdLabels({ dimension: code }, scope, ctx),
+    return this.labels.read(`dimension|${code}`, ctx, kind, (deadlineMs) =>
+      fetchLehdLabels({ dimension: code }, scope, ctx, deadlineMs),
     );
   }
 
+  private optionalDimension(code: string, query: WorkforceQuery, ctx: Context) {
+    return this.optional(this.dimension(code, query, ctx, 'optional'), ctx, query);
+  }
+
   /** A lookup the numbers stand without. The caller's cancellation and the call budget still end it. */
-  private async optional<T>(lookup: Promise<T>, ctx: Context): Promise<T | undefined> {
+  private async optional<T>(
+    lookup: Promise<T>,
+    ctx: Context,
+    scope: WorkforceQuery,
+  ): Promise<T | undefined> {
     try {
       return await lookup;
     } catch (error) {
-      if (ctx.signal.aborted || isCensusCallDeadline(error)) throw error;
+      ctx.signal.throwIfAborted();
+      if (isCensusCallDeadline(error)) throw error;
+      censusRemainingMs(ctx, scope);
       return;
     }
   }

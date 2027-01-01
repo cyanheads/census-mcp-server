@@ -16,12 +16,6 @@ import {
 
 const SCHEMA_URL = 'https://lehd.ces.census.gov/data/schema/latest';
 
-/**
- * Time one file gets, retries included. The largest is 104 KB, and it is read beside a data request
- * that can take longer.
- */
-export const LABEL_DEADLINE_MS = 10_000;
-
 /** An area file expands `*` and names areas. Codes the caller lists need neither. */
 function unreadable(file: string, cause?: unknown): McpError {
   const retryable = isRetryableFileFailure(cause);
@@ -61,6 +55,7 @@ export function fetchLehdLabels(
   source: { dimension: string } | { stateAbbr: string },
   scope: { dataset: string; year: number },
   ctx: Context,
+  deadlineMs: number,
 ): Promise<ReadonlyMap<string, string>> {
   const [file, column] =
     'dimension' in source
@@ -89,7 +84,7 @@ export function fetchLehdLabels(
       context: ctx as unknown as RequestContext,
       baseDelayMs: 500,
       signal: ctx.signal,
-      deadlineMs: LABEL_DEADLINE_MS,
+      deadlineMs,
     },
     ctx,
     { ...scope, fileServer: 'The LEHD file server' },

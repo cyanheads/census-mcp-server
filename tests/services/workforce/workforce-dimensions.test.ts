@@ -5,7 +5,7 @@
 
 import { expect, it } from 'vitest';
 import {
-  CATEGORY_DIMENSIONS,
+  DEFAULT_DIMENSIONS,
   describeWorkforceDefaults,
   describeWorkforceRows,
   namedCodes,
@@ -17,8 +17,8 @@ import {
 
 const dataset = 'timeseries/qwi/sa';
 
-it('offers the seven dimensions with a category to choose, each with its total', () => {
-  expect(CATEGORY_DIMENSIONS.map((code) => [code, totalCodeOf(code)])).toEqual([
+it('reports the defaults including the single seasonal adjustment code', () => {
+  expect(DEFAULT_DIMENSIONS.map((code) => [code, totalCodeOf(code)])).toEqual([
     ['industry', '00'],
     ['ownercode', 'A00'],
     ['sex', '0'],
@@ -144,7 +144,5 @@ it('points a time predicate at year and quarter, and any other at the filters', 
   );
   const other = workforcePredicateHint(['NAICS2017']);
   expect(other).not.toContain('Choose the period');
-  expect(other).toContain(
-    'industry, ownercode, sex, agegrp, firmage, firmsize, seasonadj, and quarter',
-  );
+  expect(other).toContain('industry, ownercode, sex, agegrp, firmage, firmsize, and quarter');
 });

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.4](changelog/0.11.x/0.11.4.md) — 2027-01-01
+
+Widened decennial requests now cap response-header waits at 15 s while keeping 30 s for started replies, and QWI optional lookups charge their 10 s budget only while in flight so slow data requests keep diagnostics.
+
 ## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-31
 
 Place lookups flag alternative matches, and queries across years preserve ZCTA state scope and identify ACS amounts in each vintage’s dollars.

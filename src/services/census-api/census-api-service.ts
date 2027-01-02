@@ -245,17 +245,25 @@ const DECENNIAL_INTERVAL_ATTEMPT_MS = 30_000;
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 20;
 
+const redactApiKey = (text: string): string =>
+  text.replace(/([?&]key=)[^&\s"'`<>]+/gi, '$1REDACTED');
+
 /** Redact any `key=` query parameter from a runtime error (and nested causes) before chaining. */
 function redactErrorCause(error: Error, depth = 0): Error {
-  const redacted = error.message.replace(/([?&]key=)[^&\s"'`<>]+/gi, '$1REDACTED');
+  const redacted = redactApiKey(error.message);
   const cause =
-    depth < 4 && error.cause instanceof Error
-      ? redactErrorCause(error.cause, depth + 1)
-      : error.cause;
+    error.cause instanceof Error
+      ? depth < 4
+        ? redactErrorCause(error.cause, depth + 1)
+        : undefined
+      : typeof error.cause === 'string'
+        ? redactApiKey(error.cause)
+        : error.cause;
   if (redacted === error.message && cause === error.cause) return error;
   const copy = new Error(redacted, cause === undefined ? undefined : { cause });
   copy.name = error.name;
-  return copy;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? Object.assign(copy, { code }) : copy;
 }
 
 const isTimeoutReason = (reason: unknown): boolean =>
@@ -305,11 +313,12 @@ async function fetchTextWithHeaderTimeout(
           })
         : requestCancelled('Census API request was aborted.', { errorSource: 'FetchAborted' });
     }
+    const safeCause = cause instanceof Error ? { cause: redactErrorCause(cause) } : undefined;
     if (headerAbort.signal.reason === headerReason) {
-      return timeout(headerReason.message, { errorSource: 'FetchTimeout' }, { cause });
+      return timeout(headerReason.message, { errorSource: 'FetchTimeout' }, safeCause);
     }
     if (totalAbort.signal.reason === totalReason) {
-      return timeout(totalReason.message, { errorSource: 'FetchTimeout' }, { cause });
+      return timeout(totalReason.message, { errorSource: 'FetchTimeout' }, safeCause);
     }
     return;
   };
@@ -355,7 +364,7 @@ async function fetchTextWithHeaderTimeout(
       throw httpError;
     }
 
-    const text = await readCensusText(response, ctx);
+    const text = await response.text();
     return { status: response.status, text };
   } catch (error) {
     if (error instanceof McpError && error.data?.errorSource === 'FetchHttpError') {

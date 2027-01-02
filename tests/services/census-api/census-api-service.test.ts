@@ -2980,6 +2980,47 @@ describe('CensusApiService — one deadline across the data request’s attempts
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('redacts the API key and preserves transport code on widened decennial body read failures (#225)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        const href = String(url);
+        requestedUrls.push(href);
+        const bodyError = Object.assign(new TypeError(`Connection reset reading "${href}"`), {
+          code: 'ECONNRESET',
+        });
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(bodyError);
+          },
+        });
+        return Promise.resolve(new Response(body, { status: 200 }));
+      }),
+    );
+
+    const { state, settled } = track(service.queryData(dpCounty, createMockContext()));
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+
+    expect(state.error).toBeInstanceOf(McpError);
+    expect((state.error as McpError).data).toMatchObject({
+      reason: 'upstream_error',
+      retryable: true,
+      retryAttempts: 4,
+    });
+    const causes: Error[] = [];
+    let current: unknown = state.error;
+    while (current instanceof Error) {
+      causes.push(current);
+      current = current.cause;
+    }
+    expect(causes.some((err) => err.message.includes('test-key'))).toBe(false);
+    expect(causes.some((err) => err.message.includes('key=REDACTED'))).toBe(true);
+    expect(causes.some((err) => (err as { code?: unknown }).code === 'ECONNRESET')).toBe(true);
+    expect(requestedUrls).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('a caller cancelling mid-attempt gets the cancellation, not the deadline', async () => {
     const controller = new AbortController();
     const { state, settled } = track(queryState(createMockContext({ signal: controller.signal })));

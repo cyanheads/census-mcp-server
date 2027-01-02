@@ -30,6 +30,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -748,5 +749,255 @@ describe('listDimension', () => {
     await expect(service.workforce.listDimension('sex', scope, ctx)).rejects.toMatchObject({
       data: { reason: 'upstream_error' },
     });
+  });
+});
+
+describe('optional lookup active budget (#226)', () => {
+  /** Stall the first data request for 15 s before answering normally on retry. */
+  const stallFirstData = (answer: Parameters<typeof stubWorkforceUpstream>[0]) => {
+    const requests = stubWorkforceUpstream(answer);
+    const upstream = fetch;
+    let stalled = false;
+    vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const isData =
+        url.pathname === '/data/timeseries/qwi/sa' &&
+        !url.searchParams.get('time')?.startsWith('from ');
+      if (isData && !stalled) {
+        stalled = true;
+        requests.push(url);
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }
+      return upstream(input, init);
+    });
+    return requests;
+  };
+
+  it('preserves publishedPeriods in explainEmpty after a 15 s data stall and retry', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    ctx = censusCallContext(createMockContext());
+    const requests = stallFirstData((url) =>
+      url.searchParams.get('time')?.startsWith('from ') ? captured.michiganPeriod : NOTHING(),
+    );
+    const michigan: Overrides = {
+      geographyLevel: 'state',
+      geographyFips: '26',
+      parentFips: undefined,
+      predicates: { quarter: '4' },
+    };
+
+    const queryPromise = run(michigan);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect((await queryPromise).rows).toEqual([]);
+
+    const hint = await explain(michigan);
+    expect(hint).toBe(
+      'Michigan (26) is published from 2000-Q3 through 2021-Q3. Choose a quarter in that range.',
+    );
+    expect(
+      dataRequests(requests).filter((url) => url.searchParams.get('time')?.startsWith('from ')),
+    ).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('preserves unlistedAreas and unpublishedCategories in explainEmpty after a 15 s data stall', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    ctx = censusCallContext(createMockContext());
+    stallFirstData(NOTHING);
+    const unlistedQuery: Overrides = { geographyFips: '999', predicates: { quarter: '4' } };
+    const unlistedRun = run(unlistedQuery);
+    await vi.advanceTimersByTimeAsync(16_000);
+    await unlistedRun;
+    expect(await explain(unlistedQuery)).toContain('Louisiana (22) has no county coded "999".');
+
+    service = new CensusApiService();
+    ctx = censusCallContext(createMockContext());
+    stallFirstData(NOTHING);
+    const unknownIndQuery: Overrides = { predicates: { industry: '9999', quarter: '4' } };
+    const unknownRun = run(unknownIndQuery);
+    await vi.advanceTimersByTimeAsync(16_000);
+    await unknownRun;
+    expect(await explain(unknownIndQuery)).toContain(
+      'industry has no code "9999". census_list_predicate_values lists its codes.',
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('preserves post-data unpublishedCategories inside query() when a listed category is dropped after a 15 s stall', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    ctx = censusCallContext(createMockContext());
+    stallFirstData(() => captured.orleansFoodPrivate2025Q4);
+
+    const pending = run({
+      predicates: { industry: ['722', '999999'], sex: '9', quarter: '4' },
+    });
+    await vi.advanceTimersByTimeAsync(16_000);
+    const result = await pending;
+    expect(result.rows).toHaveLength(1);
+    expect(result.notices?.join(' ')).toContain('sex has no code "9".');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('counts concurrent optional reads once and caps later hung reads to the remaining active budget', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    ctx = censusCallContext(createMockContext());
+    stubWorkforceUpstream(NOTHING);
+    const upstream = fetch;
+
+    const pendingSignals: AbortSignal[] = [];
+    let stalledData = false;
+    vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/data/timeseries/qwi/sa') {
+        if (url.searchParams.get('time')?.startsWith('from ')) {
+          if (!init?.signal) throw new Error('Missing signal');
+          pendingSignals.push(init.signal);
+          return new Promise<Response>((_, reject) => {
+            init.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }
+        if (!stalledData) {
+          stalledData = true;
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }
+      }
+      // Every initial LEHD file takes 4 s concurrently -> active time spent is 4 s, not 4 s * N.
+      if (url.host === 'lehd.ces.census.gov') {
+        return new Promise<Response>((resolve, reject) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(init?.signal?.reason);
+          };
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          const timer = setTimeout(() => {
+            init?.signal?.removeEventListener('abort', onAbort);
+            resolve(upstream(input, init));
+          }, 4_000);
+        });
+      }
+      return upstream(input, init);
+    });
+
+    const michigan: Overrides = {
+      geographyLevel: 'state',
+      geographyFips: '26',
+      parentFips: undefined,
+      predicates: { quarter: '4' },
+    };
+    const queryPromise = run(michigan);
+    await vi.advanceTimersByTimeAsync(16_000);
+    await queryPromise;
+
+    // 4 s active optional time spent in initial query -> 6 s remaining for hung publishedPeriods.
+    let done = false;
+    const explainPromise = explain(michigan).then((text) => {
+      done = true;
+      return text;
+    });
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const hint = await explainPromise;
+    expect(done).toBe(true);
+    expect(pendingSignals.length).toBeGreaterThan(0);
+    expect(pendingSignals.every((signal) => signal.aborted)).toBe(true);
+    expect(hint).toContain('the quarters for Michigan (26) could not be read');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('still bounds late post-data optional reads by the call deadline reserve and keeps 50 s fatal', async () => {
+    vi.useFakeTimers();
+    ctx = censusCallContext(createMockContext());
+    stubWorkforceUpstream(NOTHING);
+    const upstream = fetch;
+
+    vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.searchParams.get('time')?.startsWith('from ')) {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }
+      return upstream(input, init);
+    });
+
+    const michigan: Overrides = {
+      geographyLevel: 'state',
+      geographyFips: '26',
+      parentFips: undefined,
+      predicates: { quarter: '4' },
+    };
+    // Simulate 44 s already elapsed in the 50 s call budget -> expiresAtMs - 1_000 leaves 5 s, not 10 s.
+    await vi.advanceTimersByTimeAsync(44_000);
+    let done = false;
+    const explainPromise = explain(michigan).then((text) => {
+      done = true;
+      return text;
+    });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await explainPromise).toContain('the quarters for Michigan (26) could not be read');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Past the 50 s call budget, optional lookups surface the fatal call deadline error.
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(explain({ ...michigan, geographyFips: '22' })).rejects.toMatchObject({
+      data: { reason: 'upstream_error', callDeadlineExceeded: true },
+    });
+  });
+
+  it('does not leak active budget when an initial lookup fails before a slow data request', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    ctx = censusCallContext(createMockContext());
+    const requests = stallFirstData((url) =>
+      url.searchParams.get('time')?.startsWith('from ') ? captured.michiganPeriod : NOTHING(),
+    );
+    const upstream = fetch;
+    vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/label_sex.csv')) {
+        return Promise.resolve(new Response('Not Found', { status: 404 }));
+      }
+      return upstream(input, init);
+    });
+
+    const michigan: Overrides = {
+      geographyLevel: 'state',
+      geographyFips: '26',
+      parentFips: undefined,
+      predicates: { quarter: '4' },
+    };
+    const runPromise = run(michigan);
+    await vi.advanceTimersByTimeAsync(16_000);
+    await runPromise;
+
+    // Failed label_sex.csv did not stick the active clock open during the 15 s data stall.
+    const hint = await explain(michigan);
+    expect(hint).toBe(
+      'Michigan (26) is published from 2000-Q3 through 2021-Q3. Choose a quarter in that range.',
+    );
+    expect(
+      dataRequests(requests).filter((url) => url.searchParams.get('time')?.startsWith('from ')),
+    ).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

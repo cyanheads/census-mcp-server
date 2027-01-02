@@ -26,6 +26,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -188,6 +189,121 @@ describe('optional workforce lookups', () => {
       }
     },
   );
+
+  it('preserves Michigan published quarters after a 15 s data stall in query and compare (#226)', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const range =
+      'Michigan (26) is published from 2000-Q3 through 2021-Q3. Choose a quarter in that range.';
+
+    for (const runCase of [
+      () =>
+        query({
+          geography_level: 'state',
+          geography_fips: '26',
+          parent_fips: undefined,
+          predicates: { quarter: '4' },
+        }),
+      () =>
+        compare({
+          geography_level: 'county',
+          within: '26',
+          variables: ['EmpEnd'],
+          predicates: { quarter: '4' },
+        }),
+    ]) {
+      initCensusApiService();
+      initVariableCacheService();
+      const requests = stubWorkforceUpstream((url) =>
+        url.searchParams.get('time')?.startsWith('from ') ? captured.michiganPeriod : NOTHING(),
+      );
+      const upstream = fetch;
+      let stalled = false;
+      vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const isData =
+          url.pathname === '/data/timeseries/qwi/sa' &&
+          !url.searchParams.get('time')?.startsWith('from ');
+        if (isData && !stalled) {
+          stalled = true;
+          requests.push(url);
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }
+        return upstream(input, init);
+      });
+
+      const pending = runCase();
+      await vi.advanceTimersByTimeAsync(16_000);
+      const result = await pending;
+      expect(errorOf(result).reason).toBe('no_data');
+      expect(errorOf(result).hint).toBe(range);
+      expect(result.text).toContain(range);
+      expect(
+        dataRequests(requests).filter((url) => url.searchParams.get('time')?.startsWith('from ')),
+      ).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it('preserves Michigan published quarters across years 2003-2025 when year 2010 stalls once (#226)', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const years = Array.from({ length: 23 }, (_, i) => 2003 + i);
+    const requests = stubWorkforceUpstream((url) => {
+      const time = url.searchParams.get('time') ?? '';
+      if (time.startsWith('from ')) return captured.michiganPeriod;
+      const year = Number(time);
+      if (year >= 2003 && year <= 2021) {
+        return [
+          ['EmpEnd', 'sEmpEnd', 'time', 'state'],
+          ['4000000', '1', `${year}-Q3`, '26'],
+        ];
+      }
+      return NOTHING();
+    });
+    const upstream = fetch;
+    let stalled2010 = false;
+    vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (
+        url.pathname === '/data/timeseries/qwi/sa' &&
+        url.searchParams.get('time') === '2010' &&
+        !stalled2010
+      ) {
+        stalled2010 = true;
+        requests.push(url);
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }
+      return upstream(input, init);
+    });
+
+    const pending = query({
+      years,
+      geography_level: 'state',
+      geography_fips: '26',
+      parent_fips: undefined,
+      predicates: {},
+    });
+    await vi.advanceTimersByTimeAsync(16_000);
+    const result = await pending;
+    const range =
+      'Michigan (26) is published from 2000-Q3 through 2021-Q3. Choose a quarter in that range.';
+    expect(result.out.rows).toHaveLength(19);
+    expect(result.notice).toContain(`For 2022-2025: ${range}`);
+    expect(result.text).toContain(`For 2022-2025: ${range}`);
+    expect(
+      dataRequests(requests).filter((url) => url.searchParams.get('time')?.startsWith('from ')),
+    ).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe('census_query_data', () => {

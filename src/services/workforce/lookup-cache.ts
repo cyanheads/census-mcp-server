@@ -8,18 +8,60 @@ import { getDiscoveryConfig } from '@/config/server-config.js';
 import type { CensusRequestContext as Context } from '@/services/census-api/census-request.js';
 
 const LOOKUP_MS = 10_000;
-const optionalDeadlines = new WeakMap<Context, number>();
 
-/** All uncached optional reads share one window, leaving time to return the primary answer. */
-function optionalDeadline(ctx: Context): number {
-  const existing = optionalDeadlines.get(ctx);
-  if (existing !== undefined) return existing;
-  const until = Math.min(
-    Date.now() + LOOKUP_MS,
-    ctx.censusBudget ? ctx.censusBudget.expiresAtMs - 1_000 : Number.POSITIVE_INFINITY,
+interface OptionalBudget {
+  activeSinceMs: number | undefined;
+  inFlight: number;
+  spentMs: number;
+}
+
+const optionalBudgets = new WeakMap<Context, OptionalBudget>();
+
+/** Elapsed optional-lookup wall time for `ctx`, ticking only while an uncached lookup runs. */
+function activeElapsedMs(budget: OptionalBudget, now: number): number {
+  return (
+    budget.spentMs +
+    (budget.activeSinceMs === undefined ? 0 : Math.max(0, now - budget.activeSinceMs))
   );
-  optionalDeadlines.set(ctx, until);
-  return until;
+}
+
+/**
+ * Reserve a slot in `ctx`'s shared optional-lookup window, leaving at least one second of the call
+ * budget to return the primary answer. Returns `undefined` once the 10 s active budget or call
+ * reserve is spent.
+ */
+function acquireOptionalWindow(
+  ctx: Context,
+):
+  | { readonly remainingMs: number; readonly until: number; readonly release: () => void }
+  | undefined {
+  let budget = optionalBudgets.get(ctx);
+  if (!budget) {
+    budget = { spentMs: 0, activeSinceMs: undefined, inFlight: 0 };
+    optionalBudgets.set(ctx, budget);
+  }
+  const now = Date.now();
+  const optionalRemainingMs = LOOKUP_MS - activeElapsedMs(budget, now);
+  const callRemainingMs = ctx.censusBudget
+    ? ctx.censusBudget.expiresAtMs - 1_000 - now
+    : Number.POSITIVE_INFINITY;
+  const remainingMs = Math.min(optionalRemainingMs, callRemainingMs);
+  if (remainingMs <= 0) return;
+
+  if (budget.inFlight === 0) budget.activeSinceMs = now;
+  budget.inFlight += 1;
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    budget.inFlight -= 1;
+    if (budget.inFlight === 0 && budget.activeSinceMs !== undefined) {
+      budget.spentMs += Math.max(0, Date.now() - budget.activeSinceMs);
+      budget.activeSinceMs = undefined;
+    }
+  };
+  return { remainingMs, until: now + remainingMs, release };
 }
 
 /**
@@ -53,17 +95,21 @@ export class LookupCache<V extends object> {
     this.calls.set(ctx, lookups);
     const started = lookups.get(key);
     if (started) return started;
-    const until = kind === 'optional' ? optionalDeadline(ctx) : undefined;
-    const remainingMs = until === undefined ? LOOKUP_MS : until - Date.now();
-    if (remainingMs <= 0)
+    const window = kind === 'optional' ? acquireOptionalWindow(ctx) : undefined;
+    if (kind === 'optional' && !window)
       return Promise.reject(new DOMException('Lookup window expired', 'TimeoutError'));
-    const lookup = load(remainingMs).then((table) => {
-      ctx.signal.throwIfAborted();
-      if (until !== undefined && Date.now() >= until)
-        throw new DOMException('Lookup window expired', 'TimeoutError');
-      this.tables.set(key, table);
-      return table;
-    });
+    const lookup = (async () => {
+      try {
+        const table = await load(window?.remainingMs ?? LOOKUP_MS);
+        ctx.signal.throwIfAborted();
+        if (window && Date.now() >= window.until)
+          throw new DOMException('Lookup window expired', 'TimeoutError');
+        this.tables.set(key, table);
+        return table;
+      } finally {
+        window?.release();
+      }
+    })();
     lookups.set(key, lookup);
     return lookup;
   }

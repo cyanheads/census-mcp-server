@@ -41,6 +41,8 @@ it('catalogs summary files with distinct vintages and sampling guidance', async 
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -156,3 +158,108 @@ it('rejects the missing SF3 vintage before a network request', async () => {
   });
   expect(JSON.stringify(result.content)).toContain('2000');
 });
+
+it.each([
+  [
+    'census_query_data on dec/dp DP1_0073C',
+    () =>
+      runToolContract(censusQueryData, {
+        dataset: 'dec/dp',
+        year: 2020,
+        variables: ['DP1_0073C'],
+        geography_level: 'county',
+        geography_fips: '033',
+        parent_fips: '53',
+      }),
+    'DP1_0073C',
+    'DP1_0073CA',
+  ],
+  [
+    'census_compare_geographies on dec/dhc P13_001N',
+    () =>
+      runToolContract(censusCompareGeographies, {
+        dataset: 'dec/dhc',
+        year: 2020,
+        variables: ['P13_001N'],
+        geography_level: 'county',
+        within: '53',
+      }),
+    'P13_001N',
+    'P13_001NA',
+  ],
+] as const)(
+  'recovers from two pre-header stalls on widened decennial medians in %s (#225)',
+  async (_label, runTool, code, annotation) => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    initCensusApiService();
+    initVariableCacheService();
+    vi.stubEnv('CENSUS_API_KEY', 'fake');
+
+    let dataAttempts = 0;
+    vi.stubGlobal('fetch', (rawUrl: string | URL, init?: RequestInit) => {
+      const url = new URL(String(rawUrl));
+      if (url.pathname.endsWith('/geography.json')) {
+        return Promise.resolve(
+          Response.json({
+            fips: [
+              {
+                name: 'county',
+                geoLevelDisplay: '050',
+                requires: ['state'],
+                wildcard: ['state'],
+                optionalWithWCFor: 'state',
+              },
+            ],
+          }),
+        );
+      }
+      if (url.pathname.endsWith('/variables.json')) {
+        return Promise.resolve(
+          Response.json({
+            variables: {
+              [code]: {
+                label: 'Count!!MEDIAN AGE BY SEX!!Both sexes',
+                concept: 'MEDIAN AGE BY SEX',
+                predicateType: 'float',
+                group: code.split('_')[0],
+                attributes: annotation,
+              },
+            },
+          }),
+        );
+      }
+      dataAttempts += 1;
+      if (dataAttempts <= 2) {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }
+      return Promise.resolve(
+        Response.json([
+          ['NAME', code, annotation, 'state', 'county'],
+          ['King County, Washington', '36.9', null, '53', '033'],
+        ]),
+      );
+    });
+
+    const pending = runTool();
+    await vi.advanceTimersByTimeAsync(33_000);
+    const result = await pending;
+
+    expect(dataAttempts).toBe(3);
+    expect(result.structuredContent).toMatchObject({
+      rows: [
+        {
+          geography_geoid: '53033',
+          geography_name: 'King County, Washington',
+          variables: { [code]: { estimate: 36.9, suppressed: false } },
+        },
+      ],
+    });
+    expect(JSON.stringify(result.content)).toContain('36.9');
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);

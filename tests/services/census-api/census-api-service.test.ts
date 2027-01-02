@@ -2446,16 +2446,18 @@ describe('CensusApiService — one deadline across the data request’s attempts
 
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     hang();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   /**
-   * Two ordinary attempts or one widened decennial attempt fit in 40 s with backoff.
-   * The last attempt in either case gets only the time remaining.
+   * Two full 15 s attempts fit in 40 s with backoff, leaving 7 s for a third.
+   * Widened decennial requests also cap time to headers at 15 s before allowing up to 30 s for the body.
    */
   const RETRY_HINT =
     'Retry the request; if it persists, the Census API is temporarily unavailable for this dataset and year.';
@@ -2474,7 +2476,7 @@ describe('CensusApiService — one deadline across the data request’s attempts
       (ctx) => service.queryData(interval, ctx),
       'dec/dhc (2020)',
       40_000,
-      2,
+      3,
       NARROW_HINT,
     ],
     [
@@ -2523,16 +2525,458 @@ describe('CensusApiService — one deadline across the data request’s attempts
     },
   );
 
-  it('keeps a widened decennial read alive through 22 s and cancels it on request', async () => {
+  /** Abort-aware streaming response whose headers arrive after `headersMs`. */
+  const streamingResponse = (
+    signal: AbortSignal | null | undefined,
+    headersMs: number,
+    bodyMs: number | 'hang',
+    payload: unknown,
+    init: ResponseInit = { status: 200 },
+  ) =>
+    new Promise<Response>((resolve, reject) => {
+      const onPreHeaderAbort = () => {
+        clearTimeout(headerTimer);
+        reject(signal?.reason);
+      };
+      signal?.addEventListener('abort', onPreHeaderAbort, { once: true });
+      const headerTimer = setTimeout(() => {
+        signal?.removeEventListener('abort', onPreHeaderAbort);
+        const body = new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              const onBodyAbort = () => {
+                clearTimeout(bodyTimer);
+                controller.error(signal?.reason);
+              };
+              if (signal?.aborted) {
+                controller.error(signal.reason);
+                return;
+              }
+              signal?.addEventListener('abort', onBodyAbort, { once: true });
+              const bodyTimer =
+                bodyMs === 'hang'
+                  ? undefined
+                  : setTimeout(() => {
+                      signal?.removeEventListener('abort', onBodyAbort);
+                      const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+                      controller.enqueue(new TextEncoder().encode(text));
+                      controller.close();
+                    }, bodyMs - headersMs);
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        resolve(new Response(body, init));
+      }, headersMs);
+    });
+
+  const dpCounty = {
+    dataset: 'dec/dp',
+    year: 2020,
+    variables: ['DP1_0073C'],
+    annotationColumns: { DP1_0073C: 'DP1_0073CA' },
+    geographyLevel: 'county',
+    geographyFips: '033',
+    parentFips: '53',
+  };
+  const dpKingCountyFixture = [
+    ['NAME', 'DP1_0073C', 'DP1_0073CA', 'state', 'county'],
+    ['King County, Washington', '36.9', null, '53', '033'],
+  ];
+  const dhcCounty = {
+    dataset: 'dec/dhc',
+    year: 2020,
+    variables: ['P13_001N'],
+    annotationColumns: { P13_001N: 'P13_001NA' },
+    geographyLevel: 'county',
+    geographyFips: '033',
+    parentFips: '53',
+  };
+  const dhcKingCountyFixture = [
+    ['NAME', 'P13_001N', 'P13_001NA', 'state', 'county'],
+    ['King County, Washington', '36.9', null, '53', '033'],
+  ];
+
+  it('keeps a widened decennial body alive through 22 s once headers arrive and cancels it on request (#225)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL, init?: RequestInit) => {
+        requestedUrls.push(String(url));
+        return streamingResponse(init?.signal, 6_000, 'hang', dhcKingCountyFixture);
+      }),
+    );
     const controller = new AbortController();
     const { state, settled } = track(
       service.queryData(interval, createMockContext({ signal: controller.signal })),
     );
     await vi.advanceTimersByTimeAsync(22_000);
+    expect(state.done).toBe(false);
+    expect(requestedUrls).toHaveLength(1);
     controller.abort();
     await settled;
     expect(state.error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
     expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['1 stall on dec/dp', dpCounty, dpKingCountyFixture, 'DP1_0073C', 1, 16_000],
+    ['2 stalls on dec/dhc', dhcCounty, dhcKingCountyFixture, 'P13_001N', 2, 33_000],
+  ] as const)(
+    'retries widened decennial pre-header hangs at 15 s (%s) (#225)',
+    async (_label, params, fixture, code, stalls, answerAtMs) => {
+      let attempt = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string | URL, init?: RequestInit) => {
+          requestedUrls.push(String(url));
+          if (++attempt <= stalls) {
+            return new Promise<Response>((_, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+                once: true,
+              });
+            });
+          }
+          return Promise.resolve(Response.json(fixture));
+        }),
+      );
+
+      const pending = service.queryData(params, createMockContext());
+      const { state, settled } = track(pending);
+
+      await vi.advanceTimersByTimeAsync(answerAtMs - 1);
+      expect(state.done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await settled;
+
+      expect(state.error).toBeUndefined();
+      const rows = await pending;
+      expect(rows[0]?.variables[code]?.estimate).toBe(36.9);
+      expect(requestedUrls).toHaveLength(stalls + 1);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('allows a widened decennial response to finish up to 30 s once headers arrive before 15 s (#225)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL, init?: RequestInit) => {
+        requestedUrls.push(String(url));
+        return streamingResponse(init?.signal, 14_000, 28_000, dpKingCountyFixture);
+      }),
+    );
+
+    const pending = service.queryData(dpCounty, createMockContext());
+    const { state, settled } = track(pending);
+
+    await vi.advanceTimersByTimeAsync(27_999);
+    expect(state.done).toBe(false);
+    expect(requestedUrls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await settled;
+
+    expect(state.error).toBeUndefined();
+    expect((await pending)[0]?.variables.DP1_0073C?.estimate).toBe(36.9);
+    expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('aborts a widened decennial body stalled past 30 s and retries within the 40 s deadline (#225)', async () => {
+    let attempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL, init?: RequestInit) => {
+        requestedUrls.push(String(url));
+        if (++attempt === 1) {
+          return streamingResponse(init?.signal, 2_000, 'hang', dhcKingCountyFixture);
+        }
+        return Promise.resolve(Response.json(dhcKingCountyFixture));
+      }),
+    );
+
+    const pending = service.queryData(dhcCounty, createMockContext());
+    const { state, settled } = track(pending);
+
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(state.done).toBe(false);
+    expect(requestedUrls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await settled;
+
+    expect(state.error).toBeUndefined();
+    expect((await pending)[0]?.variables.P13_001N?.estimate).toBe(36.9);
+    expect(requestedUrls).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('propagates caller cancellation before headers on a widened decennial request (#225)', async () => {
+    const controller = new AbortController();
+    const { state, settled } = track(
+      service.queryData(dpCounty, createMockContext({ signal: controller.signal })),
+    );
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    controller.abort();
+    await settled;
+
+    expect(state.error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('preserves HTTP error classification before 15 s on a widened decennial request (#225)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(
+          new Response("error: unknown variable 'DP1_0073C'", { status: 400 }),
+        );
+      }),
+    );
+    await expect(
+      service.queryData({ ...dpCounty, siblingLookup: false }, createMockContext()),
+    ).rejects.toMatchObject({ data: { reason: 'variable_not_found' } });
+    expect(requestedUrls).toHaveLength(1);
+
+    requestedUrls.length = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(new Response('error: unsupported', { status: 400 }));
+      }),
+    );
+    await expect(service.queryData(dpCounty, createMockContext())).rejects.toMatchObject({
+      data: { reason: 'upstream_error', retryable: false },
+    });
+    expect(requestedUrls).toHaveLength(1);
+
+    requestedUrls.length = 0;
+    let attempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        requestedUrls.push(String(url));
+        return Promise.resolve(
+          ++attempt === 1
+            ? new Response('server error', { status: 500 })
+            : Response.json(dpKingCountyFixture),
+        );
+      }),
+    );
+    const pending = service.queryData(dpCounty, createMockContext());
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await pending)[0]?.variables.DP1_0073C?.estimate).toBe(36.9);
+    expect(requestedUrls).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [
+      'non-widened decennial (explicit annotation)',
+      { ...dhcCounty, variables: ['P13_001N', 'P13_001NA'] },
+      dhcKingCountyFixture,
+    ],
+    [
+      'non-widened decennial (group)',
+      {
+        ...dhcCounty,
+        group: { id: 'P13', columns: ['P13_001N', 'P13_001NA'] },
+      },
+      dhcKingCountyFixture,
+    ],
+    [
+      'non-decennial (acs/acs5)',
+      {
+        dataset: 'acs/acs5',
+        year: 2023,
+        variables: ['B19013_001E'],
+        annotationColumns: { B19013_001E: 'B19013_001EA' },
+        geographyLevel: 'state',
+        geographyFips: '53',
+      },
+      [
+        ['NAME', 'B19013_001E', 'B19013_001EA', 'state'],
+        ['Washington', '94605', null, '53'],
+      ],
+    ],
+  ] satisfies [string, Parameters<CensusApiService['queryData']>[0], (string | null)[][]][])(
+    'keeps the 15 s body timeout on %s (#225)',
+    async (_label, params, fixture) => {
+      let attempt = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string | URL, init?: RequestInit) => {
+          requestedUrls.push(String(url));
+          if (++attempt === 1) {
+            return streamingResponse(init?.signal, 2_000, 'hang', fixture);
+          }
+          return Promise.resolve(Response.json(fixture));
+        }),
+      );
+
+      const pending = service.queryData(params, createMockContext());
+      const { state, settled } = track(pending);
+
+      await vi.advanceTimersByTimeAsync(15_999);
+      expect(state.done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await settled;
+
+      expect(state.error).toBeUndefined();
+      expect(requestedUrls).toHaveLength(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('caps a widened decennial request by a tighter remaining deadline (#225)', async () => {
+    const { state, settled } = track(
+      service.queryData({ ...dpCounty, deadlineMs: 12_000 }, createMockContext()),
+    );
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(state.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await settled;
+
+    expect(state.error).toBeInstanceOf(McpError);
+    expect((state.error as McpError).data).toMatchObject({
+      reason: 'upstream_error',
+      deadlineMs: 12_000,
+      retryAttempts: 1,
+    });
+    expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [
+      'HTTP 400 with stalled error body',
+      { status: 400 },
+      { reason: 'upstream_error', status: 400, retryable: false },
+    ],
+    [
+      'HTTP 429 Retry-After: 60 with stalled error body',
+      { status: 429, headers: { 'retry-after': '60' } },
+      { reason: 'upstream_error', status: 429, retryable: true, retryAfter: 60 },
+    ],
+    [
+      'HTTP 501 with stalled error body',
+      { status: 501 },
+      { reason: 'upstream_error', status: 501, retryable: false },
+    ],
+  ] as const)(
+    'preserves non-2xx classification without retrying when %s stalls past 15 s on a widened decennial request (#225)',
+    async (_label, responseInit, expectedData) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string | URL, init?: RequestInit) => {
+          requestedUrls.push(String(url));
+          return streamingResponse(init?.signal, 2_000, 'hang', '', responseInit);
+        }),
+      );
+
+      const { state, settled } = track(service.queryData(dpCounty, createMockContext()));
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(state.done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.done).toBe(true);
+      await settled;
+
+      expect(state.error).toBeInstanceOf(McpError);
+      expect((state.error as McpError).data).toMatchObject(expectedData);
+      expect(requestedUrls).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('captures a slow non-2xx error body finishing after 15 s on a widened decennial request (#225)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL, init?: RequestInit) => {
+        requestedUrls.push(String(url));
+        return streamingResponse(
+          init?.signal,
+          14_000,
+          16_000,
+          "error: unknown variable 'DP1_0073C'",
+          { status: 400 },
+        );
+      }),
+    );
+
+    const { state, settled } = track(
+      service.queryData({ ...dpCounty, siblingLookup: false }, createMockContext()),
+    );
+    await vi.advanceTimersByTimeAsync(15_999);
+    expect(state.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.done).toBe(true);
+    await settled;
+
+    expect(state.error).toBeInstanceOf(McpError);
+    expect((state.error as McpError).data).toMatchObject({ reason: 'variable_not_found' });
+    expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('propagates caller cancellation during a stalled non-2xx error body on a widened decennial request (#225)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL, init?: RequestInit) => {
+        requestedUrls.push(String(url));
+        return streamingResponse(init?.signal, 2_000, 'hang', '', { status: 400 });
+      }),
+    );
+    const controller = new AbortController();
+    const { state, settled } = track(
+      service.queryData(dpCounty, createMockContext({ signal: controller.signal })),
+    );
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    controller.abort();
+    await settled;
+
+    expect(state.error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(requestedUrls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('aborts a redirect chain stalling before final headers at 15 s and retries on a widened decennial request (#225)', async () => {
+    let attempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL, init?: RequestInit) => {
+        requestedUrls.push(String(url));
+        const parsed = new URL(String(url));
+        if (attempt === 0 && !parsed.searchParams.has('hop2')) {
+          attempt = 1;
+          parsed.searchParams.set('hop2', '1');
+          return Promise.resolve(
+            new Response(null, { status: 302, headers: { location: parsed.toString() } }),
+          );
+        }
+        if (attempt === 1 && parsed.searchParams.has('hop2')) {
+          attempt = 2;
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }
+        return Promise.resolve(Response.json(dpKingCountyFixture));
+      }),
+    );
+
+    const pending = service.queryData(dpCounty, createMockContext());
+    const { state, settled } = track(pending);
+    await vi.advanceTimersByTimeAsync(15_999);
+    expect(state.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await settled;
+
+    expect(state.error).toBeUndefined();
+    expect((await pending)[0]?.variables.DP1_0073C?.estimate).toBe(36.9);
     expect(vi.getTimerCount()).toBe(0);
   });
 

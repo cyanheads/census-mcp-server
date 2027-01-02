@@ -6,11 +6,18 @@
 
 import {
   McpError,
+  requestCancelled,
   serviceUnavailable,
+  timeout,
   unauthorized,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { BoundedCache, fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
+import {
+  BoundedCache,
+  fetchWithTimeout,
+  httpErrorFromResponse,
+  type RequestContext,
+} from '@cyanheads/mcp-ts-core/utils';
 import { getDiscoveryConfig, getServerConfig } from '@/config/server-config.js';
 import {
   canonicalGeoid,
@@ -233,8 +240,143 @@ export function needsDirectVtd(dataset: string, year: number, ucgid?: string): b
 }
 
 const DATA_ATTEMPT_TIMEOUT_MS = 15_000;
-// Decennial interval checks can double the columns returned before paging.
+// Widened decennial interval checks cap headers at 15 s, then allow up to 30 s for the body.
 const DECENNIAL_INTERVAL_ATTEMPT_MS = 30_000;
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 20;
+
+/** Redact any `key=` query parameter from a runtime error (and nested causes) before chaining. */
+function redactErrorCause(error: Error, depth = 0): Error {
+  const redacted = error.message.replace(/([?&]key=)[^&\s"'`<>]+/gi, '$1REDACTED');
+  const cause =
+    depth < 4 && error.cause instanceof Error
+      ? redactErrorCause(error.cause, depth + 1)
+      : error.cause;
+  if (redacted === error.message && cause === error.cause) return error;
+  const copy = new Error(redacted, cause === undefined ? undefined : { cause });
+  copy.name = error.name;
+  return copy;
+}
+
+const isTimeoutReason = (reason: unknown): boolean =>
+  typeof reason === 'object' &&
+  reason !== null &&
+  'name' in reason &&
+  reason.name === 'TimeoutError';
+
+/**
+ * Fetch a Census GET request whose response headers are capped at `headerTimeoutMs` while a
+ * started reply (2xx body or non-2xx error body) gets up to `totalTimeoutMs` total. Disarms the
+ * header timer as soon as final non-redirect headers arrive so a slow or stalled non-2xx error
+ * body still preserves its HTTP status, retryability, and `Retry-After` instead of aborting as a
+ * retryable header timeout.
+ */
+async function fetchTextWithHeaderTimeout(
+  url: string,
+  headerTimeoutMs: number,
+  totalTimeoutMs: number,
+  signal: AbortSignal,
+  ctx: Context,
+): Promise<{ status: number; text: string }> {
+  const headerAbort = new AbortController();
+  const headerReason = new DOMException(
+    `Census API response headers timed out after ${headerTimeoutMs}ms.`,
+    'TimeoutError',
+  );
+  const totalAbort = new AbortController();
+  const totalReason = new DOMException(
+    `Census API response timed out after ${totalTimeoutMs}ms.`,
+    'TimeoutError',
+  );
+  const headerTimer = setTimeout(() => headerAbort.abort(headerReason), headerTimeoutMs);
+  const totalTimer = setTimeout(() => totalAbort.abort(totalReason), totalTimeoutMs);
+  const fetchSignal = AbortSignal.any([signal, totalAbort.signal, headerAbort.signal]);
+
+  const classifyAbort = (cause: unknown): McpError | undefined => {
+    if (ctx.signal.aborted) {
+      return isTimeoutReason(ctx.signal.reason)
+        ? timeout('Census API request timed out.', { errorSource: 'FetchSignalTimeout' })
+        : requestCancelled('Census API request was aborted.', { errorSource: 'FetchAborted' });
+    }
+    if (signal.aborted) {
+      return isTimeoutReason(signal.reason)
+        ? timeout('Census API request exceeded its retry deadline.', {
+            errorSource: 'FetchSignalTimeout',
+          })
+        : requestCancelled('Census API request was aborted.', { errorSource: 'FetchAborted' });
+    }
+    if (headerAbort.signal.reason === headerReason) {
+      return timeout(headerReason.message, { errorSource: 'FetchTimeout' }, { cause });
+    }
+    if (totalAbort.signal.reason === totalReason) {
+      return timeout(totalReason.message, { errorSource: 'FetchTimeout' }, { cause });
+    }
+    return;
+  };
+
+  try {
+    let target = url;
+    let currentUrl = new URL(url);
+    let redirects = 0;
+    let response: Response;
+    for (;;) {
+      response = await fetch(target, { redirect: 'manual', signal: fetchSignal });
+      const location = REDIRECT_STATUS.has(response.status)
+        ? response.headers.get('location')
+        : null;
+      if (!location) break;
+      await response.body?.cancel().catch(() => undefined);
+      redirects += 1;
+      if (redirects > MAX_REDIRECTS) {
+        throw validationError(`Too many redirects (${MAX_REDIRECTS}) — possible redirect loop`, {
+          maxRedirects: MAX_REDIRECTS,
+          reason: 'too_many_redirects',
+        });
+      }
+      const next = new URL(location, currentUrl);
+      if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+        throw validationError('Only HTTP and HTTPS URLs are allowed.', { reason: 'invalid_url' });
+      }
+      currentUrl = next;
+      target = next.href;
+    }
+
+    // Final headers arrived: disarm the 15 s header timer before reading either a 2xx or non-2xx body.
+    clearTimeout(headerTimer);
+
+    if (!response.ok) {
+      const httpError = await httpErrorFromResponse(response, {
+        service: 'Census API',
+        data: { errorSource: 'FetchHttpError' },
+      });
+      // Caller cancellation and retry-deadline expiry outrank the HTTP status (matching
+      // `fetchWithTimeout`), whereas a per-attempt body timeout preserves the HTTP status.
+      if (signal.aborted) throw classifyAbort(httpError) ?? httpError;
+      throw httpError;
+    }
+
+    const text = await readCensusText(response, ctx);
+    return { status: response.status, text };
+  } catch (error) {
+    if (error instanceof McpError && error.data?.errorSource === 'FetchHttpError') {
+      throw error;
+    }
+    const aborted = classifyAbort(error);
+    if (aborted) throw aborted;
+    if (error instanceof McpError) throw error;
+    throw serviceUnavailable(
+      'Network error during Census API request.',
+      {
+        originalErrorName: error instanceof Error ? error.name : 'UnknownError',
+        errorSource: 'FetchNetworkErrorWrapper',
+      },
+      error instanceof Error ? { cause: redactErrorCause(error) } : undefined,
+    );
+  } finally {
+    clearTimeout(headerTimer);
+    clearTimeout(totalTimer);
+  }
+}
 
 /**
  * Time a data-endpoint request gets, every attempt and backoff included. Without it a hung
@@ -1386,14 +1528,28 @@ export class CensusApiService {
   ): Promise<CensusRawResponse> {
     return withCensusRetry(
       async ({ signal, remainingMs }) => {
-        let response: Response;
+        const totalTimeoutMs = Math.min(attemptTimeoutMs, remainingMs);
+        let status: number;
+        let text: string;
         try {
-          response = await fetchWithTimeout(
-            url,
-            Math.min(attemptTimeoutMs, remainingMs),
-            ctx as unknown as RequestContext,
-            { signal },
-          );
+          if (totalTimeoutMs > DATA_ATTEMPT_TIMEOUT_MS) {
+            ({ status, text } = await fetchTextWithHeaderTimeout(
+              url,
+              DATA_ATTEMPT_TIMEOUT_MS,
+              totalTimeoutMs,
+              signal,
+              ctx,
+            ));
+          } else {
+            const response = await fetchWithTimeout(
+              url,
+              totalTimeoutMs,
+              ctx as unknown as RequestContext,
+              { signal },
+            );
+            status = response.status;
+            text = await readCensusText(response, ctx);
+          }
         } catch (error) {
           throw censusHttpError(error, {
             dataset: scope.dataset,
@@ -1402,7 +1558,7 @@ export class CensusApiService {
             ...(scope.variables && { requestedCodes: scope.variables }),
           });
         }
-        return parseDataBody(response.status, await readCensusText(response, ctx));
+        return parseDataBody(status, text);
       },
       {
         operation,
